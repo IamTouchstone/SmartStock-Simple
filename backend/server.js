@@ -97,17 +97,20 @@ async function callGroq(messages, imageBase64) {
   const key = process.env.GROQ_API_KEY || '';
   if (!key) throw new Error('NO_GROQ_KEY');
   if (imageBase64) throw new Error('GROQ_NO_VISION_MODEL');
-  const models = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+  const models = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
   let lastErr = null;
   for (const model of models) {
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 1200 }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) return data.choices?.[0]?.message?.content || '';
-    lastErr = new Error(data?.error?.message || `GROQ_FAILED_${res.status}`);
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 1200 }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return data.choices?.[0]?.message?.content || '';
+      lastErr = new Error(data?.error?.message || `GROQ_FAILED_${res.status}`);
+      console.warn(`[SmartStock] Groq model ${model} failed:`, lastErr.message);
+    } catch (e) { lastErr = e; console.warn(`[SmartStock] Groq model ${model} error:`, e.message); }
   }
   throw lastErr || new Error('GROQ_FAILED');
 }
@@ -117,30 +120,52 @@ async function callGemini(messages, imageBase64) {
   if (!key) throw new Error('NO_GEMINI_KEY');
   const cleanImage = imageBase64 ? String(imageBase64).replace(/^data:image\/\w+;base64,/, '').trim() : null;
   const prompt = messages.map(m => typeof m.content === 'string' ? `${m.role}: ${m.content}` : `${m.role}: ${JSON.stringify(m.content)}`).join('\n');
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`;
-  const parts = [{ text: prompt }];
-  const body = cleanImage
-    ? { contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: cleanImage } }] }] }
-    : { contents: [{ parts }] };
-  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message || `GEMINI_FAILED_${res.status}`);
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  if (!text) throw new Error('GEMINI_EMPTY');
-  return text;
+  // FIX: Fallback chain - if Google retires one model, try the next instead of dying.
+  const models = ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-1.5-flash', 'gemini-2.5-flash-lite'];
+  let lastErr = null;
+  for (const model of models) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+      const parts = [{ text: prompt }];
+      const body = cleanImage
+        ? { contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: cleanImage } }] }] }
+        : { contents: [{ parts }] };
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data?.error?.message || `GEMINI_FAILED_${res.status}`;
+        console.warn(`[SmartStock] Gemini model ${model} failed:`, msg);
+        lastErr = new Error(msg);
+        // 404 / model not available = try next model. 400 bad request = also try next.
+        if (res.status === 404 || res.status === 400) continue;
+        throw lastErr;
+      }
+      const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      if (!text) { lastErr = new Error('GEMINI_EMPTY'); continue; }
+      return text;
+    } catch (e) {
+      lastErr = e;
+      console.warn(`[SmartStock] Gemini model ${model} error:`, e.message);
+      if (String(e.message).includes('no longer available') || String(e.message).includes('not found') || String(e.message).includes('404')) continue;
+      // For other errors, still try next model once before giving up on last model
+      continue;
+    }
+  }
+  throw lastErr || new Error('GEMINI_FAILED');
 }
 
 async function webSearch(query) {
   const key = process.env.TAVILY_API_KEY || '';
   if (!key) return { text: '', status: 'missing_key', sources: [] };
   try {
+    // FIX: Tavily now expects Authorization header, not just api_key in body. Send both.
     const res = await fetch('https://api.tavily.com/search', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ api_key: key, query, search_depth: 'basic', max_results: 5, include_answer: true }),
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, 'x-api-key': key },
+      body: JSON.stringify({ api_key: key, query, search_depth: 'advanced', max_results: 5, include_answer: true, include_domains: [], exclude_domains: [] }),
     });
-    const data = await res.json();
-    if (!res.ok) { console.warn('[SmartStock] Tavily failed:', data?.detail || res.status); return { text: '', status: 'failed', sources: [] }; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { console.warn('[SmartStock] Tavily failed:', data?.detail || data?.error || res.status); return { text: '', status: 'failed', sources: [] }; }
     const parts = [];
     const sources = [];
     if (data.answer) parts.push(`Web Answer: ${data.answer}`);
@@ -158,9 +183,9 @@ async function webSearch(query) {
 function needsWebSearch(message) {
   const m = String(message || '').toLowerCase();
   const isInternal = /(my|our|shop|store|stock|inventory|sales|selling price|my price|how many|how much did i sell|what did i sell|expiry|expired|low stock)/.test(m);
-  const isStrongExternal = /(market price|wholesale price|exchange rate|dollar rate|naira.*dollar|dollar.*naira|current price of|price of .* in lagos|price of .* in nigeria|news|trending|supplier.*lagos|supplier.*nigeria|weather|latest|today)/.test(m);
+  const isStrongExternal = /(market price|wholesale price|exchange rate|dollar rate|naira.*dollar|dollar.*naira|current price of|price of .* in lagos|price of .* in nigeria|price of cement|price of .* in .*|news|trending|supplier.*lagos|supplier.*nigeria|weather|latest|today|richest|who is|what is the current)/.test(m);
   if (isInternal && !isStrongExternal) return false;
-  return /(market price|wholesale price|exchange rate|dollar|naira|news|trending|supplier|lagos|nigeria|online|internet|web|search|google|current|today|latest|what is|who is|where is|how much is|weather|compare|explain)/.test(m);
+  return /(market price|wholesale price|exchange rate|dollar|naira|news|trending|supplier|lagos|nigeria|online|internet|web|search|google|current|today|latest|what is|who is|where is|how much is|weather|compare|explain|richest|cement)/.test(m);
 }
 
 function ean13CheckDigit(code12) {
@@ -265,7 +290,7 @@ RULES:
 - You are an intelligent general-purpose & retail business assistant. Answer general questions, summarise, calculate, and assist with business tasks thoughtfully.
 - For internal business questions (products, prices in YOUR store, stock, sales), answer using ONLY the org context below. Never invent products, prices, or stock. If data is missing, say so.
 - For external / current-world questions (market prices, exchange rate, news, suppliers, general knowledge), use the Web Search Results below if present. Clearly distinguish live web research from general knowledge and include source URLs.
-- If Web Search Status is missing_key or failed: say honestly "I could not access live web research right now, so I cannot give a live price/rate." Do NOT invent live numbers.
+- If Web Search Status is missing_key or failed: DO NOT refuse the question. Answer from general knowledge, clearly label it as "from general knowledge, not live web research", and say live search is temporarily unavailable. Only for live prices/rates, say you cannot give a verified live price without web search, but you may give an approximate range from general knowledge if you label it as approximate.
 - Never mix them: do NOT present web prices as your store's prices.
 
 Org Context: ${JSON.stringify(context).slice(0, 8000)}
@@ -275,7 +300,8 @@ ${shouldSearch ? `Web Search Status: ${webStatus}\nWeb Search Results:\n${webCon
     const messages = [{ role: 'system', content: system }, ...history.slice(-10), { role: 'user', content: message }];
     let reply = ''; let provider = imageBase64 ? 'gemini' : 'groq';
     if (imageBase64) {
-      reply = await callGemini(messages, imageBase64);
+      try { reply = await callGemini(messages, imageBase64); }
+      catch (e) { console.error('[Agent] Gemini failed for label:', e.message); throw e; }
     } else {
       try { reply = await callGroq(messages, null); }
       catch (e) { console.warn('[Agent] Groq failed, fallback Gemini:', e.message); provider = 'gemini'; reply = await callGemini(messages, null); }
@@ -927,7 +953,7 @@ app.post('/api/supply/receive', async (req, res) => {
       const totalShort = receivedItems.reduce((s, it) => s + Number(it.qtyShort || 0), 0);
       const status = (totalDamaged > 0 || totalShort > 0) ? 'Disputed' : 'Received';
       const update = {
-        status, receivedItems, totalQtyReceived: totalReceived, totalQtyDamaged: totalDamaged, totalQtyShort: totalShort,
+        status, receivedItems, totalReceived, totalDamaged, totalShort,
         received_at: b.received_at || now, received_by: user.uid, received_by_name: b.received_by_name || '',
         receiver_org_id: user.org_id, receiver_org_name: b.receiver_org_name || '',
         receiver_signature: b.receiver_signature || null, receiver_invoice_photo: b.receiver_invoice_photo || null,
