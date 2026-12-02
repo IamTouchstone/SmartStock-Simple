@@ -121,7 +121,7 @@ async function callGemini(messages, imageBase64) {
   const cleanImage = imageBase64 ? String(imageBase64).replace(/^data:image\/\w+;base64,/, '').trim() : null;
   const prompt = messages.map(m => typeof m.content === 'string' ? `${m.role}: ${m.content}` : `${m.role}: ${JSON.stringify(m.content)}`).join('\n');
   // FIX: Fallback chain - if Google retires one model, try the next instead of dying.
-  const models = ['gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-1.5-flash', 'gemini-2.5-flash-lite'];
+  const models = ['gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash'];
   let lastErr = null;
   for (const model of models) {
     try {
