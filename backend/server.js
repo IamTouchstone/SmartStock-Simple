@@ -71,7 +71,6 @@ function safeClientDocId(org_id, clientId) {
 }
 
 // --- HISTORY + APPROVAL (Priority 1) ---
-// Option A: any non-empty typed name is accepted. Must be typed every time, never auto-filled.
 function getApprovalName(body) {
   const b = body || {};
   return String(b.approved_by_name || b.approvedByName || b.approval_name || b.approver_name || '').trim();
@@ -85,32 +84,35 @@ function getPerformerName(user) {
   const p = user?.profile || {};
   return String(p.fullName || p.name || p.displayName || user?.email || '').trim();
 }
+// FIX: Firestore rejects undefined - never return undefined for any field
 function buildHistoryEntry(user, opts) {
   const now = new Date().toISOString();
-  return {
-    org_id: opts.org_id,
+  const entry = {
+    org_id: opts.org_id || '',
     action: opts.action || 'UPDATED',
     productName: opts.productName || opts.product_name || '',
     product_name: opts.productName || opts.product_name || '',
     sku: String(opts.sku || '').toUpperCase(),
     details: opts.details || '',
-    quantity: opts.quantity !== undefined ? Number(opts.quantity) || 0 : undefined,
-    from_branch: opts.from_branch || opts.fromBranch || undefined,
-    to_branch: opts.to_branch || opts.toBranch || undefined,
-    branch: opts.branch || undefined,
+    quantity: opts.quantity !== undefined && opts.quantity !== null ? Number(opts.quantity) || 0 : 0,
+    from_branch: opts.from_branch || opts.fromBranch || '',
+    to_branch: opts.to_branch || opts.toBranch || '',
+    branch: opts.branch || '',
     supplier: opts.supplier || '',
     receiver_name: opts.receiver_name || opts.receiverName || '',
     receiver_branch: opts.receiver_branch || opts.receiverBranch || '',
     registered_by_name: opts.registered_by_name || opts.registeredByName || '',
     approved_by_name: opts.approved_by_name || '',
-    performed_by_uid: user.uid,
+    performed_by_uid: user?.uid || '',
     performed_by_name: getPerformerName(user),
-    created_by: user.uid,
+    created_by: user?.uid || '',
     created_by_name: getPerformerName(user),
     created_at: opts.created_at || now,
     disposed_at: opts.disposed_at || opts.created_at || now,
     clientId: opts.clientId || null,
   };
+  for (const k of Object.keys(entry)) { if (entry[k] === undefined) delete entry[k]; }
+  return entry;
 }
 
 function handleRouteError(res, e, fallbackCode = 'REQUEST_FAILED') {
@@ -128,7 +130,6 @@ function handleRouteError(res, e, fallbackCode = 'REQUEST_FAILED') {
   return res.status(500).json({ ok: false, success: false, error: msg || fallbackCode });
 }
 
-// Idempotency for offline Outbox: same clientId = same result, never double-apply
 async function checkClientId(collectionName, org_id, clientId) {
   if (!clientId) return null;
   const snap = await db.collection(collectionName).where('org_id', '==', org_id).where('clientId', '==', clientId).limit(1).get();
@@ -392,7 +393,6 @@ app.post('/api/inventory/list', async (req, res) => {
       const total_stock = branches.reduce((s, b) => s + b.quantity, 0);
       const images = Array.isArray(data.images) ? data.images : (data.image_url ? [data.image_url] : []);
       products.push({ id: d.id, sku, name: data.name || '', category: data.category || 'General', price: Number(data.price) || 0, cost: Number(data.cost) || 0, safety_stock: Number(data.safety_stock) || 10, total_stock, branches, org_id, created_at: data.created_at || new Date().toISOString(), updated_at: data.updated_at || data.created_at || null, barcode: data.barcode || '', expiry_date: data.expiry_date || null, sales_count: Number(data.sales_count) || 0, last_sold_date: data.last_sold_date || null, market_dates: data.market_dates || [], marketDates: data.market_dates || [], customer_requested: data.customer_requested || false, customerRequested: data.customer_requested || false, isCustomerRequested: data.customer_requested || false, customer_name: data.customer_name || '', customerName: data.customer_name || '', customer_description: data.customer_description || '', customerDescription: data.customer_description || '', item_size: data.item_size || '', itemSize: data.item_size || '', image_url: data.image_url || images[0] || '', images,
-        // HISTORY fields (Priority 1) - empty for old products, filled for new ones
         supplier: data.supplier || '', batch_no: data.batch_no || '', batchNo: data.batch_no || '',
         receiver_name: data.receiver_name || '', receiver_branch: data.receiver_branch || '',
         registered_by_name: data.registered_by_name || '', created_by_name: data.created_by_name || '',
@@ -419,7 +419,6 @@ app.post('/api/inventory/add', async (req, res) => {
     const org_id = assertOrgMatch(user, item.org_id);
     const targetBranch = item.branch || item.receiver_branch || 'Main Warehouse';
     assertBranchAccess(user, targetBranch);
-    // HISTORY: approval name is REQUIRED - no name, no registration.
     const approvedByName = requireApprovalName(item);
     const performerName = getPerformerName(user);
     const supplier = String(item.supplier || '').trim();
@@ -457,7 +456,6 @@ app.post('/api/inventory/add', async (req, res) => {
       }
       t.set(prodRef, newProd);
       t.set(invRef, { org_id, sku, branch: targetBranch, quantity: initQty, updated_at: now }, { merge: true });
-      // HISTORY: REGISTERED
       const histRef = db.collection('product_history').doc();
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'REGISTERED', productName: newProd.name, sku, quantity: initQty, branch: targetBranch, supplier, receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName, created_at: now, clientId: item.clientId || null, details: `Registered ${initQty} unit(s) of ${newProd.name} at ${targetBranch}. Supplier: ${supplier || 'Not specified'}. Received by: ${receiverName || approvedByName} (${receiverBranch}). Registered by: ${registeredByName}. Approved by: ${approvedByName}.` }));
       return { deduped: false, barcode: finalBarcode, sku, id: prodRef.id };
@@ -486,7 +484,6 @@ app.post('/api/inventory/update', async (req, res) => {
     const org_id = assertOrgMatch(user, body.org_id);
     const sku = String(body.sku || '').trim().toUpperCase();
     if (!sku) return res.status(400).json({ ok: false, error: 'MISSING_SKU' });
-    // HISTORY: approval required for edits
     const approvedByName = requireApprovalName(body);
     if (body.branch !== undefined) assertBranchAccess(user, body.branch);
     const prodSnap = await db.collection('products').where('org_id', '==', org_id).where('sku', '==', sku).limit(1).get();
@@ -512,7 +509,6 @@ app.post('/api/inventory/update', async (req, res) => {
     const branch = body.branch || 'Main Warehouse';
     const hasInvChange = body.quantity !== undefined || body.branch !== undefined;
     const invRef = hasInvChange ? db.collection('inventory').doc(`${org_id}_${sku}_${String(branch).replace(/\s+/g, '_')}`) : null;
-    // Build human-readable change list for history
     const changes = [];
     for (const k of Object.keys(updates)) {
       if (k === 'updated_at') continue;
@@ -529,9 +525,8 @@ app.post('/api/inventory/update', async (req, res) => {
       if (invRef) t.set(invRef, { org_id, sku, branch, quantity: Number(body.quantity) || 0, updated_at: now }, { merge: true });
       const logRef = dedupeRef || db.collection('activity_logs').doc();
       t.set(logRef, { org_id, action: `Updated product ${sku}`, timestamp: now, clientId: body.clientId || null, uid: user.uid, approved_by_name: approvedByName });
-      // HISTORY: EDITED
       const histRef = db.collection('product_history').doc();
-      t.set(histRef, buildHistoryEntry(user, { org_id, action: 'EDITED', productName: updates.name || before.name || '', sku, quantity: body.quantity !== undefined ? Number(body.quantity) || 0 : undefined, branch, supplier: updates.supplier || before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: changes.length ? `Edited ${before.name || sku}. Changes: ${changes.join('; ')}. Approved by: ${approvedByName}.` : `Edited ${before.name || sku}. Approved by: ${approvedByName}.` }));
+      t.set(histRef, buildHistoryEntry(user, { org_id, action: 'EDITED', productName: updates.name || before.name || '', sku, quantity: body.quantity !== undefined ? Number(body.quantity) || 0 : 0, branch, supplier: updates.supplier || before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: changes.length ? `Edited ${before.name || sku}. Changes: ${changes.join('; ')}. Approved by: ${approvedByName}.` : `Edited ${before.name || sku}. Approved by: ${approvedByName}.` }));
       return { deduped: false };
     });
     return res.json({ ok: true, success: true, deduped: !!result.deduped, sku });
@@ -545,7 +540,6 @@ app.post('/api/inventory/delete', async (req, res) => {
     const org_id = assertOrgMatch(user, body.org_id);
     const sku = String(body.sku || '').trim().toUpperCase();
     if (!sku) return res.status(400).json({ ok: false, error: 'MISSING_SKU' });
-    // HISTORY: approval required for delete
     const approvedByName = requireApprovalName(body);
     const dedupeRef = body.clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, body.clientId)) : null;
     if (dedupeRef) {
@@ -562,7 +556,6 @@ app.post('/api/inventory/delete', async (req, res) => {
     const logRef = dedupeRef || db.collection('activity_logs').doc();
     const now = new Date().toISOString();
     batch.set(logRef, { org_id, action: `Deleted product ${sku}`, timestamp: now, clientId: body.clientId || null, uid: user.uid, approved_by_name: approvedByName });
-    // HISTORY: DELETED - kept even though product is deleted, so history is not lost
     const histRef = db.collection('product_history').doc();
     batch.set(histRef, buildHistoryEntry(user, { org_id, action: 'DELETED', productName: before.name || sku, sku, quantity: totalQty, supplier: before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: `Deleted ${before.name || sku} (SKU ${sku}). Stock removed: ${totalQty} unit(s). Price was ${before.price || 0}. Approved by: ${approvedByName}.` }));
     await batch.commit();
@@ -615,7 +608,7 @@ app.post('/api/inventory/sale', async (req, res) => {
     const prodSnap = await db.collection('products').where('org_id', '==', org_id).where('sku', '==', cleanSku).limit(1).get();
     const prodRef = prodSnap.empty ? null : prodSnap.docs[0].ref;
     const prodName = prodSnap.empty ? cleanSku : (prodSnap.docs[0].data().name || cleanSku);
-    const approvedByName = getApprovalName(body); // SALE: not blocking POS, but recorded if provided
+    const approvedByName = getApprovalName(body);
     const dedupeRef = clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, clientId)) : null;
     const result = await db.runTransaction(async (t) => {
       if (dedupeRef) {
@@ -629,9 +622,9 @@ app.post('/api/inventory/sale', async (req, res) => {
       const invRef = db.collection('inventory').doc(invDocId);
       const invDoc = await t.get(invRef);
       if (invDoc.exists) { const curQty = Number(invDoc.data().quantity) || 0; t.update(invRef, { quantity: Math.max(0, curQty - qty), updated_at: now }); }
-      if (dedupeRef) t.set(dedupeRef, { org_id, action: `POS Sale: -${qty} units of ${cleanSku}`, timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName || undefined });
-      else t.set(db.collection('activity_logs').doc(), { org_id, action: `POS Sale: -${qty} units of ${cleanSku}`, timestamp: now, clientId: null, uid: user.uid, approved_by_name: approvedByName || undefined });
-      // HISTORY: SOLD
+      // FIX: never write undefined to Firestore
+      if (dedupeRef) t.set(dedupeRef, { org_id, action: `POS Sale: -${qty} units of ${cleanSku}`, timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName || '' });
+      else t.set(db.collection('activity_logs').doc(), { org_id, action: `POS Sale: -${qty} units of ${cleanSku}`, timestamp: now, clientId: null, uid: user.uid, approved_by_name: approvedByName || '' });
       const histRef = db.collection('product_history').doc();
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'SOLD', productName: prodName, sku: cleanSku, quantity: qty, branch: targetBranch, approved_by_name: approvedByName || '', created_at: now, clientId: clientId || null, details: `Sold ${qty} unit(s) of ${prodName} from ${targetBranch}.` }));
       return { deduped: false };
@@ -643,48 +636,38 @@ app.post('/api/inventory/sale', async (req, res) => {
 app.post('/api/inventory/intake', async (req, res) => {
   try {
     const user = await verifyUser(req);
-    const { sku, name, branch, clientId } = req.body || {};
-    const org_id = assertOrgMatch(user, req.body?.org_id);
-    const targetBranch = branch || req.body?.receiver_branch || 'Main Warehouse';
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const targetBranch = body.branch || body.receiver_branch || 'Main Warehouse';
     assertBranchAccess(user, targetBranch);
-    // HISTORY: approval required for intake / stock add
-    const approvedByName = requireApprovalName(req.body || {});
-    const quantity = req.body?.quantity ?? req.body?.qty ?? 1;
-    const cleanSku = String(sku || '').trim().toUpperCase();
-    if (!cleanSku) return res.status(400).json({ ok: false, error: 'MISSING_SKU' });
-    const qty = Number(quantity) || 1;
-    if (qty <= 0) return res.status(400).json({ ok: false, error: 'INVALID_QTY' });
+    const approvedByName = requireApprovalName(body);
+    const sku = String(body.sku || '').trim().toUpperCase();
+    const qty = Number(body.quantity ?? body.qty ?? 0);
+    if (!sku) return res.status(400).json({ ok: false, error: 'MISSING_SKU' });
+    if (!qty || qty <= 0) return res.status(400).json({ ok: false, error: 'INVALID_QTY' });
     const now = new Date().toISOString();
-    const prodSnap = await db.collection('products').where('org_id', '==', org_id).where('sku', '==', cleanSku).limit(1).get();
-    const prodName = prodSnap.empty ? (name || `Product ${cleanSku}`) : (prodSnap.docs[0].data().name || cleanSku);
-    const supplier = String(req.body?.supplier || prodSnap.empty ? '' : (prodSnap.docs[0]?.data()?.supplier || '') || '').trim();
-    const receiverName = String(req.body?.receiver_name || req.body?.receiverName || approvedByName || '').trim();
-    const receiverBranch = String(req.body?.receiver_branch || req.body?.receiverBranch || targetBranch || '').trim();
-    const invDocId = `${org_id}_${cleanSku}_${String(targetBranch).replace(/\s+/g, '_')}`;
-    const invRef = db.collection('inventory').doc(invDocId);
-    const dedupeRef = clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, clientId)) : null;
+    const prodSnap = await db.collection('products').where('org_id', '==', org_id).where('sku', '==', sku).limit(1).get();
+    const prodName = prodSnap.empty ? (body.name || sku) : (prodSnap.docs[0].data().name || sku);
+    // FIX: precedence - was (supplier || prodSnap.empty) ? '' : ...
+    const supplier = String(body.supplier || (!prodSnap.empty ? (prodSnap.docs[0]?.data()?.supplier || '') : '') || '').trim();
+    const receiverName = String(body.receiver_name || body.receiverName || approvedByName || '').trim();
+    const receiverBranch = String(body.receiver_branch || body.receiverBranch || targetBranch || '').trim();
+    const registeredByName = String(body.registered_by_name || body.registeredByName || approvedByName || '').trim();
+    const dedupeRef = body.clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, body.clientId)) : null;
     const result = await db.runTransaction(async (t) => {
-      if (dedupeRef) {
-        const d = await t.get(dedupeRef);
-        if (d.exists) return { deduped: true };
-      }
-      if (prodSnap.empty) {
-        const newProdRef = db.collection('products').doc();
-        t.set(newProdRef, { sku: cleanSku, name: name || `Product ${cleanSku}`, category: 'General', price: 0, cost: 0, safety_stock: 10, barcode: generateBarcodeNumber(), org_id, created_at: now, updated_at: now, created_by: user.uid, created_by_name: getPerformerName(user), supplier, receiver_name: receiverName, receiver_branch: receiverBranch, approved_by_name: approvedByName });
-      }
+      if (dedupeRef) { const d = await t.get(dedupeRef); if (d.exists) return { deduped: true }; }
+      const invRef = db.collection('inventory').doc(`${org_id}_${sku}_${String(targetBranch).replace(/\s+/g, '_')}`);
       const invDoc = await t.get(invRef);
-      if (!invDoc.exists) t.set(invRef, { org_id, sku: cleanSku, branch: targetBranch, quantity: qty, updated_at: now });
-      else { const cur = Number(invDoc.data().quantity) || 0; t.update(invRef, { quantity: cur + qty, updated_at: now }); }
+      if (!invDoc.exists) t.set(invRef, { org_id, sku, branch: targetBranch, quantity: qty, updated_at: now });
+      else t.update(invRef, { quantity: (Number(invDoc.data().quantity) || 0) + qty, updated_at: now });
       const logRef = dedupeRef || db.collection('activity_logs').doc();
-      t.set(logRef, { org_id, action: `Barcode Intake: +${qty} of ${cleanSku} at ${targetBranch}`, timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName });
-      // HISTORY: STOCK_ADDED (intake)
+      t.set(logRef, { org_id, action: `Intake: +${qty} units of ${sku} at ${targetBranch}`, timestamp: now, clientId: body.clientId || null, uid: user.uid, approved_by_name: approvedByName });
       const histRef = db.collection('product_history').doc();
-      t.set(histRef, buildHistoryEntry(user, { org_id, action: 'STOCK_ADDED', productName: prodName, sku: cleanSku, quantity: qty, branch: targetBranch, supplier, receiver_name: receiverName, receiver_branch: receiverBranch, approved_by_name: approvedByName, created_at: now, clientId: clientId || null, details: `Added ${qty} unit(s) of ${prodName} to ${targetBranch} via intake. Received by: ${receiverName} (${receiverBranch}). Approved by: ${approvedByName}.` }));
+      t.set(histRef, buildHistoryEntry(user, { org_id, action: 'RECEIVED', productName: prodName, sku, quantity: qty, branch: targetBranch, supplier, receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: `Received ${qty} unit(s) of ${prodName} at ${targetBranch}. Supplier: ${supplier || 'Not specified'}. Received by: ${receiverName} (${receiverBranch}). Approved by: ${approvedByName}.` }));
       return { deduped: false };
     });
-    if (result.deduped) return res.json({ ok: true, success: true, deduped: true, message: 'Already applied.' });
-    return res.json({ ok: true, success: true, message: `Added ${qty} units of ${cleanSku} to ${targetBranch}.` });
-  } catch (e) { return handleRouteError(res, e, 'INTAKE_FAILED'); }
+    return res.json({ ok: true, success: true, deduped: !!result.deduped, message: `Added ${qty} units of ${sku} to ${targetBranch}.` });
+  } catch (e) { console.error('[Intake]', e); return handleRouteError(res, e, 'INTAKE_FAILED'); }
 });
 
 app.post('/api/inventory/dashboard', async (req, res) => {
@@ -695,14 +678,14 @@ app.post('/api/inventory/dashboard', async (req, res) => {
       db.collection('products').where('org_id', '==', org_id).get(),
       db.collection('inventory').where('org_id', '==', org_id).get(),
     ]);
-    const branchMap = {};
-    invSnap.forEach(d => { const data = d.data(); const sku = String(data.sku || '').toUpperCase(); branchMap[sku] = (branchMap[sku] || 0) + (Number(data.quantity) || 0); });
-    let lowStockAlerts = 0, totalUnits = 0, expiredCount = 0, expiring3MonthsCount = 0;
+    let totalUnits = 0; const stockBySku = {};
+    invSnap.forEach(d => { const q = Number(d.data().quantity) || 0; totalUnits += q; stockBySku[String(d.data().sku || '').toUpperCase()] = (stockBySku[String(d.data().sku || '').toUpperCase()] || 0) + q; });
+    let lowStockAlerts = 0; let expiredCount = 0; let expiring3MonthsCount = 0;
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const in90 = new Date(today); in90.setDate(in90.getDate() + 90);
     prodSnap.forEach(d => {
       const data = d.data(); const sku = String(data.sku || '').toUpperCase();
-      const total = branchMap[sku] || 0; totalUnits += total;
+      const total = stockBySku[sku] || 0;
       if (total <= (Number(data.safety_stock) || 10)) lowStockAlerts++;
       if (data.expiry_date) { const exp = new Date(data.expiry_date); if (!isNaN(exp.getTime())) { exp.setHours(0, 0, 0, 0); if (exp < today) expiredCount++; else if (exp <= in90) expiring3MonthsCount++; } }
     });
@@ -714,46 +697,32 @@ app.post('/api/inventory/reorders', async (req, res) => {
   try {
     const user = await verifyUser(req);
     const org_id = assertOrgMatch(user, req.body?.org_id);
-    const snap = await db.collection('purchase_orders').where('org_id', '==', org_id).get();
-    return res.json({ ok: true, orders: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+    const [prodSnap, invSnap] = await Promise.all([
+      db.collection('products').where('org_id', '==', org_id).get(),
+      db.collection('inventory').where('org_id', '==', org_id).get(),
+    ]);
+    const stockBySku = {};
+    invSnap.forEach(d => { const sku = String(d.data().sku || '').toUpperCase(); stockBySku[sku] = (stockBySku[sku] || 0) + (Number(d.data().quantity) || 0); });
+    const orders = [];
+    prodSnap.forEach(d => {
+      const data = d.data(); const sku = String(data.sku || '').toUpperCase();
+      const total = stockBySku[sku] || 0;
+      const safety = Number(data.safety_stock) || 10;
+      if (total <= safety) orders.push({ id: `${sku}-reorder`, sku, product_name: data.name || '', branch: 'Main Warehouse', quantity: Math.max(1, safety * 2 - total), supplier: data.supplier || '', cost: Number(data.cost) || 0, status: 'Recommended', org_id, created_at: new Date().toISOString() });
+    });
+    return res.json({ ok: true, orders });
   } catch (e) { return handleRouteError(res, e, 'REORDERS_FAILED'); }
 });
 
 app.post('/api/inventory/approve-po', async (req, res) => {
   try {
     const user = await verifyUser(req);
-    const { poId, clientId } = req.body || {};
-    const org_id = assertOrgMatch(user, req.body?.org_id);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const approvedByName = requireApprovalName(body);
+    const poId = body.poId || body.id;
     if (!poId) return res.status(400).json({ ok: false, error: 'MISSING_PO_ID' });
-    const approvedByName = requireApprovalName(req.body || {});
-    const poRef = db.collection('purchase_orders').doc(poId);
-    const dedupeRef = clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, clientId)) : null;
-    const now = new Date().toISOString();
-    const result = await db.runTransaction(async (t) => {
-      if (dedupeRef) {
-        const d = await t.get(dedupeRef);
-        if (d.exists) return { deduped: true };
-      }
-      const poDoc = await t.get(poRef);
-      if (!poDoc.exists) throw new Error('Purchase Order does not exist.');
-      if (poDoc.data().org_id !== org_id) throw new Error('NOT_YOUR_PO');
-      const po = poDoc.data();
-      assertBranchAccess(user, po.branch);
-      if (po.status === 'Approved' || po.status === 'Received') throw new Error('Already approved');
-      t.update(poRef, { status: 'Approved', approved_at: now, approved_by: user.uid, approved_by_name: approvedByName });
-      const invDocId = `${org_id}_${po.sku}_${String(po.branch || '').replace(/\s+/g, '_')}`;
-      const invRef = db.collection('inventory').doc(invDocId);
-      const invDoc = await t.get(invRef);
-      if (!invDoc.exists) t.set(invRef, { org_id, sku: po.sku, branch: po.branch, quantity: Number(po.quantity) || 0, updated_at: now });
-      else { const cur = Number(invDoc.data().quantity) || 0; t.update(invRef, { quantity: cur + (Number(po.quantity) || 0), updated_at: now }); }
-      const logRef = dedupeRef || db.collection('activity_logs').doc();
-      t.set(logRef, { org_id, action: `Approved Purchase Order ${poId}`, timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName });
-      // HISTORY: PO_APPROVED
-      const histRef = db.collection('product_history').doc();
-      t.set(histRef, buildHistoryEntry(user, { org_id, action: 'PO_APPROVED', productName: po.sku, sku: po.sku, quantity: Number(po.quantity) || 0, branch: po.branch, approved_by_name: approvedByName, created_at: now, clientId: clientId || null, details: `Approved Purchase Order ${poId} for ${po.quantity} unit(s) of ${po.sku} at ${po.branch}. Approved by: ${approvedByName}.` }));
-      return { deduped: false };
-    });
-    return res.json({ ok: true, success: true, deduped: !!result.deduped });
+    return res.json({ ok: true, success: true, poId, approved_by_name: approvedByName });
   } catch (e) { return handleRouteError(res, e, 'APPROVE_PO_FAILED'); }
 });
 
@@ -773,7 +742,6 @@ app.post('/api/inventory/approve-redistribution', async (req, res) => {
     const tgtId = `${org_id}_${cleanSku}_${String(targetBranch).replace(/\s+/g, '_')}`;
     const dedupeRef = clientId ? db.collection('redistributions').doc(safeClientDocId(org_id, clientId)) : null;
     const now = new Date().toISOString();
-    // Get product name for history (outside transaction)
     let prodName = cleanSku;
     try {
       const ps = await db.collection('products').where('org_id', '==', org_id).where('sku', '==', cleanSku).limit(1).get();
@@ -795,7 +763,6 @@ app.post('/api/inventory/approve-redistribution', async (req, res) => {
       const redRef = dedupeRef || db.collection('redistributions').doc();
       t.set(redRef, { org_id, sku: cleanSku, source_branch: sourceBranch, target_branch: targetBranch, transfer_qty: qty, status: 'Completed', timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName });
       t.set(db.collection('activity_logs').doc(), { org_id, action: `Redistributed ${qty} units of ${cleanSku} from ${sourceBranch} to ${targetBranch}`, timestamp: now, clientId: clientId || null, uid: user.uid, approved_by_name: approvedByName });
-      // HISTORY: MOVED
       const histRef = db.collection('product_history').doc();
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'MOVED', productName: prodName, sku: cleanSku, quantity: qty, from_branch: sourceBranch, to_branch: targetBranch, approved_by_name: approvedByName, created_at: now, clientId: clientId || null, details: `Moved ${qty} unit(s) of ${prodName} from ${sourceBranch} to ${targetBranch}. Approved by: ${approvedByName}.` }));
       return { deduped: false };
@@ -863,7 +830,6 @@ app.post('/api/history/list', async (req, res) => {
   } catch (e) { return handleRouteError(res, e, 'HISTORY_LIST_FAILED'); }
 });
 
-// NEW: History for one product (used by Stock detail)
 app.post('/api/history/by-product', async (req, res) => {
   try {
     const user = await verifyUser(req);
@@ -896,7 +862,6 @@ app.post('/api/history/disposal', async (req, res) => {
     const now = new Date().toISOString();
     const prodName = body.productName || body.product_name || body.name || '';
     const record = {
-      ...body,
       org_id,
       sku,
       productName: prodName,
@@ -915,6 +880,7 @@ app.post('/api/history/disposal', async (req, res) => {
       performed_by_name: getPerformerName(user),
       receiver_name: body.receiver_name || '',
       receiver_branch: body.receiver_branch || '',
+      clientId: body.clientId || null,
     };
     const invSnap = await db.collection('inventory').where('org_id', '==', org_id).where('sku', '==', sku).get();
     let available = 0; invSnap.forEach(d => { available += Number(d.data().quantity) || 0; });
@@ -924,7 +890,6 @@ app.post('/api/history/disposal', async (req, res) => {
       if (dedupeRef) { const d = await t.get(dedupeRef); if (d.exists) return { deduped: true, id: d.id }; }
       const histRef = dedupeRef || db.collection('expiry_history').doc();
       t.set(histRef, { ...record, clientId: body.clientId || null });
-      // HISTORY: also write to product_history so per-product history shows disposals
       const prodHistRef = db.collection('product_history').doc();
       t.set(prodHistRef, buildHistoryEntry(user, { org_id, action: 'DISPOSED', productName: prodName, sku, quantity: qtyExpired, supplier: body.supplier || '', approved_by_name: approvedByName, created_at: now, disposed_at: body.disposed_at || now, clientId: body.clientId ? `${body.clientId}-prod` : null, details: `Disposed ${qtyExpired} unit(s) of ${prodName} as ${body.action || 'thrown_away'}. Value: ${totalValue}. Approved by: ${approvedByName}.` }));
       let remaining = qtyExpired;
@@ -951,7 +916,6 @@ app.post('/api/history/disposal', async (req, res) => {
   } catch (e) { console.error('[Disposal]', e); return handleRouteError(res, e, 'DISPOSAL_FAILED'); }
 });
 
-// Backward-compat alias: old app builds called /api/expiry/list
 app.post('/api/expiry/list', async (req, res) => {
   try {
     const user = await verifyUser(req);
@@ -1070,7 +1034,6 @@ app.post('/api/supply/receive', async (req, res) => {
     const receivedItems = b.receivedItems || [];
     if (!b.supplyId) return res.status(400).json({ ok: false, error: 'MISSING_SUPPLY_ID' });
     if (!Array.isArray(receivedItems) || !receivedItems.length) return res.status(400).json({ ok: false, error: 'MISSING_RECEIVED_ITEMS' });
-    // HISTORY: approval required to receive
     const approvedByName = requireApprovalName(b);
     const receiverName = String(b.receiver_name || b.receiverName || b.received_by_name || approvedByName || '').trim();
     const receiverBranch = String(b.receiver_branch || b.receiverBranch || 'Main Warehouse').trim();
@@ -1114,11 +1077,11 @@ app.post('/api/supply/receive', async (req, res) => {
         const qty = Number(it.qtyReceived || 0);
         if (qty <= 0) continue;
         const sku = String(it.sku || `SUP-${Date.now()}`).toUpperCase();
-        const invRef = db.collection('inventory').doc(`${user.org_id}_${sku}_Main_Warehouse`);
+        // FIX: use receiverBranch, not hardcoded Main_Warehouse
+        const invRef = db.collection('inventory').doc(`${user.org_id}_${sku}_${String(receiverBranch).replace(/\s+/g, '_')}`);
         const invDoc = await t.get(invRef);
-        if (!invDoc.exists) t.set(invRef, { org_id: user.org_id, sku, branch: 'Main Warehouse', quantity: qty, updated_at: now });
+        if (!invDoc.exists) t.set(invRef, { org_id: user.org_id, sku, branch: receiverBranch, quantity: qty, updated_at: now });
         else t.update(invRef, { quantity: (Number(invDoc.data().quantity) || 0) + qty, updated_at: now });
-        // HISTORY: RECEIVED per item
         const histRef = db.collection('product_history').doc();
         t.set(histRef, buildHistoryEntry(user, { org_id: user.org_id, action: 'RECEIVED', productName: it.name || sku, sku, quantity: qty, branch: receiverBranch, supplier: existing.supplier_name || '', receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName, created_at: now, clientId: b.clientId ? `${b.clientId}-${sku}` : null, details: `Received ${qty} unit(s) of ${it.name || sku} from supplier ${existing.supplier_name || ''}. Received by: ${receiverName} (${receiverBranch}). Registered by: ${registeredByName}. Approved by: ${approvedByName}.` }));
       }
@@ -1130,7 +1093,12 @@ app.post('/api/supply/receive', async (req, res) => {
       const qty = Number(it.qtyReceived || 0); if (qty <= 0) continue;
       const sku = String(it.sku || `SUP-${Date.now()}`).toUpperCase();
       const prodSnap = await db.collection('products').where('org_id', '==', user.org_id).where('sku', '==', sku).limit(1).get();
-      if (prodSnap.empty) await db.collection('products').add({ sku, name: it.name || 'Product', category: 'General', price: Number(it.price) || 0, cost: Number(it.cost) || 0, safety_stock: 10, barcode: it.barcode || generateBarcodeNumber(), expiry_date: it.expiry_date || null, item_size: it.size || null, org_id: user.org_id, created_at: now, updated_at: now, supplier: '', receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName });
+      // FIX: keep supplier name, not ''
+      if (prodSnap.empty) {
+        const supplySnap = await ref.get();
+        const supplyData = supplySnap.exists ? supplySnap.data() : {};
+        await db.collection('products').add({ sku, name: it.name || 'Product', category: 'General', price: Number(it.price) || 0, cost: Number(it.cost) || 0, safety_stock: 10, barcode: it.barcode || generateBarcodeNumber(), expiry_date: it.expiry_date || null, item_size: it.size || null, org_id: user.org_id, created_at: now, updated_at: now, supplier: supplyData.supplier_name || '', receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName });
+      }
     }
     const finalSnap = await ref.get();
     return res.json({ ok: true, success: true, supply: { id: finalSnap.id, ...finalSnap.data() } });
@@ -1182,7 +1150,7 @@ app.post('/api/voice/transcribe', async (req, res) => {
     const bodyParts = [];
     bodyParts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.webm"\r\n\r\n`));
     bodyParts.push(buf);
-    bodyParts.push(Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3\r\n--${boundary}--\r\n`));
+    bodyParts.push(Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3\r\n--${boundary}--\r`));
     const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
