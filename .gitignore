@@ -16,11 +16,28 @@ node_modules/
 npm-debug.*
 *.log
 
-# Secrets
+# Secrets & Keystores
 .env
 .env.local
+.env.txt
+*.keystore
+*.jks
+keystore.properties
+*firebase-adminsdk*.json
 serviceAccountKey.json
 google-services.json
+
+# Project-local build/SDK/delivery caches
+DELIVERY/
+temp/
+t/
+android-sdk/
+.gradle/
+.gradle_local/
+gradle_extracted/
+gradle_home/
+gradle_user_home/
+gradle-9.4.1-bin.zip
 
 # Firebase & Vercel
 .firebase/

@@ -6,22 +6,14 @@ import { Picker } from '@react-native-picker/picker';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
-import { getAuthSession, getInventory, ProductItem, approveRedistribution } from '../../services/inventoryService';
-import { getSupplierForSku, recordExpiry } from '../../services/expiryHistoryService';
-import { collection, query, where, getDocs, updateDoc, deleteDoc, doc, setDoc, orderBy, limit } from 'firebase/firestore';
-import { db } from '../../firebaseConfig';
-import { logProductHistory } from '../../services/historyService';
-
-async function getBranches(orgId: string): Promise<string[]> {
-  try {
-    const q = query(collection(db, 'branches'), where('org_id','==',orgId));
-    const snap = await getDocs(q);
-    if (snap.empty) return ['Main Warehouse'];
-    return snap.docs.map(d => d.data().name as string);
-  } catch { return ['Main Warehouse']; }
-}
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { storage } from '../../firebaseConfig';
+import { getAuthSession, getInventory, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku } from '../../services/inventoryService';
+import { getSupplierForSku, recordExpiry, getExpiryHistory } from '../../services/expiryHistoryService';
+import { getProductHistory } from '../../services/historyService';
 
 type FilterType = 'all' | 'market' | 'requests' | 'customer' | 'fastest' | 'stagnated' | 'expiring90' | 'expiring' | 'expiring7' | 'expiring30' | 'countdown' | 'expired' | 'lowstock' | 'units';
+type ApprovalKind = 'edit' | 'delete' | 'transfer' | 'disposal' | 'image' | null;
 
 function parseDate(raw: any): Date | null {
   if (!raw) return null;
@@ -32,6 +24,18 @@ function parseDate(raw: any): Date | null {
     return isNaN(d.getTime()) ? null : d;
   }
   return null;
+}
+
+function startOfDay(d: Date): Date {
+  const c = new Date(d);
+  c.setHours(0, 0, 0, 0);
+  return c;
+}
+
+function expiryDay(raw: any): Date | null {
+  const d = parseDate(raw);
+  if (!d) return null;
+  return startOfDay(d);
 }
 
 function formatDate(raw: any): string {
@@ -73,6 +77,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [editQty, setEditQty] = useState('');
   const [editSize, setEditSize] = useState('');
   const [editExpiry, setEditExpiry] = useState('');
+  const [editSupplier, setEditSupplier] = useState('');
+  const [editBatch, setEditBatch] = useState('');
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [historyList, setHistoryList] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -88,6 +94,18 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [expiryHistoryLoading, setExpiryHistoryLoading] = useState(false);
   const [showImagePickerModal, setShowImagePickerModal] = useState(false);
   const [imagePickerProduct, setImagePickerProduct] = useState<ProductItem | null>(null);
+  // HISTORY + APPROVAL (Priority 3)
+  const [showApprovalModal, setShowApprovalModal] = useState(false);
+  const [approvalName, setApprovalName] = useState('');
+  const [approvalTitle, setApprovalTitle] = useState('');
+  const [approvalDetails, setApprovalDetails] = useState('');
+  const [approvalKind, setApprovalKind] = useState<ApprovalKind>(null);
+  const [approvalProduct, setApprovalProduct] = useState<ProductItem | null>(null);
+  const [pendingImage, setPendingImage] = useState<{ item: ProductItem; uri: string } | null>(null);
+  const [showPerProductHistoryModal, setShowPerProductHistoryModal] = useState(false);
+  const [perProductHistoryProduct, setPerProductHistoryProduct] = useState<ProductItem | null>(null);
+  const [perProductHistory, setPerProductHistory] = useState<any[]>([]);
+  const [perProductHistoryLoading, setPerProductHistoryLoading] = useState(false);
 
   const formatMoney = useCallback((value: number) => {
     return `${currencySymbol}${Number(value || 0).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -111,35 +129,63 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
 
   const onRefresh = () => { setRefreshing(true); loadData(); };
 
+  // --- APPROVAL FLOW ---
+  // Every destructive / movement action goes through this. No name = no action.
+  const openApproval = (kind: ApprovalKind, product: ProductItem | null, title: string, details: string) => {
+    setApprovalKind(kind);
+    setApprovalProduct(product);
+    setApprovalTitle(title);
+    setApprovalDetails(details);
+    setApprovalName('');
+    setShowApprovalModal(true);
+  };
+  const closeApproval = () => { setShowApprovalModal(false); setApprovalKind(null); setApprovalName(''); setPendingImage(null); };
+  const confirmApproval = async () => {
+    const name = approvalName.trim();
+    if (!name) { Alert.alert('Approval required', 'Type your full name to approve this action.'); return; }
+    const kind = approvalKind;
+    const product = approvalProduct;
+    setShowApprovalModal(false);
+    setApprovalName('');
+    setApprovalKind(null);
+    if (kind === 'edit') await doSaveEdit(name);
+    else if (kind === 'delete' && product) await doDelete(name, product);
+    else if (kind === 'transfer') await doTransfer(name);
+    else if (kind === 'disposal') await doSaveExpiry(name);
+    else if (kind === 'image') await doImageChange(name);
+  };
+
   const loadHistory = async () => {
     if (!userOrgId) return;
     setHistoryLoading(true);
     try {
-      const q = query(collection(db, 'history'), where('org_id', '==', userOrgId), orderBy('createdAt', 'desc'), limit(100));
-      const snap = await getDocs(q);
-      setHistoryList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+      const list = await getProductHistory(userOrgId);
+      setHistoryList(list);
     } catch (e) { setHistoryList([]); }
     finally { setHistoryLoading(false); }
   };
 
   const openHistory = () => { setShowHistoryModal(true); loadHistory(); };
 
+  const openPerProductHistory = async (item: ProductItem) => {
+    setPerProductHistoryProduct(item);
+    setShowPerProductHistoryModal(true);
+    setPerProductHistoryLoading(true);
+    try {
+      const list = await getProductHistoryBySku(item.sku, userOrgId);
+      setPerProductHistory(list);
+    } catch { setPerProductHistory([]); }
+    finally { setPerProductHistoryLoading(false); }
+  };
+
   const loadExpiryHistory = async () => {
     if (!userOrgId) return;
     setExpiryHistoryLoading(true);
     try {
-      const q = query(collection(db, 'expiry_history'), where('org_id', '==', userOrgId), orderBy('disposed_at', 'desc'), limit(200));
-      const snap = await getDocs(q);
-      setExpiryHistoryList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    } catch (e: any) {
-      try {
-        const q2 = query(collection(db, 'expiry_history'), where('org_id', '==', userOrgId), limit(200));
-        const snap2 = await getDocs(q2);
-        const list = snap2.docs.map(d => ({ id: d.id, ...d.data() }));
-        list.sort((a: any, b: any) => String(b.disposed_at || '').localeCompare(String(a.disposed_at || '')));
-        setExpiryHistoryList(list);
-      } catch { setExpiryHistoryList([]); }
-    } finally { setExpiryHistoryLoading(false); }
+      const list = await getExpiryHistory(userOrgId);
+      setExpiryHistoryList(list);
+    } catch { setExpiryHistoryList([]); }
+    finally { setExpiryHistoryLoading(false); }
   };
 
   const openExpiryHistory = useCallback(() => {
@@ -159,6 +205,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (sup) setExpirySupplier(sup);
   };
 
+  // Disposal: validate -> approval popup -> doSaveExpiry(name)
   const saveExpiry = async () => {
     if (!expiryProduct) return;
     if (expirySaving) return;
@@ -167,9 +214,18 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (qtyNum > (expiryProduct.total_stock || 0)) return Alert.alert('Insufficient stock', `Only ${expiryProduct.total_stock || 0} in stock. Cannot dispose more than available stock.`);
     if (!expirySupplier.trim()) return Alert.alert('Required', 'Enter supplier name.');
     if (!expiryAction) return Alert.alert('Required', 'Select a disposal outcome: Exchanged, Replaced or Thrown Away.');
+    const label = expiryAction === 'exchanged' ? 'Exchanged' : expiryAction === 'replaced' ? 'Replaced' : 'Thrown Away';
+    openApproval('disposal', expiryProduct, 'Approve Disposal', `${qtyNum} x ${expiryProduct.name} as ${label}. Supplier: ${expirySupplier.trim()}. This will reduce stock and write to history.`);
+  };
+
+  const doSaveExpiry = async (approvedByName: string) => {
+    if (!expiryProduct) return;
+    const qtyNum = Number(expiryQty);
     setExpirySaving(true);
     try {
-      const res = await recordExpiry({
+      // NOTE: recordExpiry lives in expiryHistoryService - it will be updated in a later priority
+      // to accept approved_by_name. Until then, backend still requires it, so we pass it through.
+      const res = await (recordExpiry as any)({
         productId: (expiryProduct as any).id || '',
         productName: expiryProduct.name,
         sku: expiryProduct.sku,
@@ -184,10 +240,11 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
         action: expiryAction as 'exchanged' | 'replaced' | 'thrown_away',
         notes: expiryNotes.trim(),
         branches: expiryProduct.branches || [{ branch: 'Main Warehouse', quantity: expiryProduct.total_stock || 0 }],
+        approved_by_name: approvedByName,
       });
       if (!res.success) { Alert.alert('Unable to save', res.error || 'Disposal could not be saved. Please try again.'); return; }
       const label = expiryAction === 'exchanged' ? 'Exchanged' : expiryAction === 'replaced' ? 'Replaced' : 'Thrown Away';
-      Alert.alert('Disposal recorded', `${qtyNum} x ${expiryProduct.name} recorded as ${label}. Total value: ${formatMoney(qtyNum * (expiryProduct.cost || 0))}.`);
+      Alert.alert('Disposal recorded', `${qtyNum} x ${expiryProduct.name} recorded as ${label}. Total value: ${formatMoney(qtyNum * (expiryProduct.cost || 0))}. Approved by: ${approvedByName}`);
       setShowExpiryModal(false);
       setExpiryProduct(null);
       loadData();
@@ -205,7 +262,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
     if (status !== 'granted') { Alert.alert('Permission required', 'Allow camera access to take a photo.'); return; }
     const result = await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.7 });
-    if (!result.canceled) updateItemImage(imagePickerProduct, result.assets[0].uri);
+    if (!result.canceled) setPendingImage({ item: imagePickerProduct, uri: result.assets[0].uri });
+    if (!result.canceled) openApproval('image', imagePickerProduct, 'Approve Photo Change', `Change photo for "${imagePickerProduct.name}". Type your full name to approve.`);
   };
   const pickImageFromGallery = async () => {
     if (!imagePickerProduct) return;
@@ -213,26 +271,49 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') { Alert.alert('Permission required', 'Allow gallery access to select a photo.'); return; }
     const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 0.7 });
-    if (!result.canceled) updateItemImage(imagePickerProduct, result.assets[0].uri);
+    if (!result.canceled) setPendingImage({ item: imagePickerProduct, uri: result.assets[0].uri });
+    if (!result.canceled) openApproval('image', imagePickerProduct, 'Approve Photo Change', `Change photo for "${imagePickerProduct.name}". Type your full name to approve.`);
   };
   const removeItemImage = async () => {
     if (!imagePickerProduct) return;
     const item = imagePickerProduct;
     setShowImagePickerModal(false);
-    updateItemImage(item, '');
+    setPendingImage({ item, uri: '' });
+    openApproval('image', item, 'Approve Photo Removal', `Remove photo for "${item.name}". Type your full name to approve.`);
   };
 
-  const updateItemImage = async (item: ProductItem, imageUri: string) => {
+  const doImageChange = async (approvedByName: string) => {
+    const pending = pendingImage;
+    if (!pending) return;
+    const item = pending.item;
+    const imageUri = pending.uri;
+    setPendingImage(null);
+    if (!imageUri) {
+      setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: '' } as any : p));
+      try {
+        await updateProduct(item.sku, userOrgId, { image_url: '' }, approvedByName);
+      } catch (e: any) { Alert.alert('Unable to save', e.message); loadData(); }
+      return;
+    }
     setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: imageUri } as any : p));
     try {
-      const q = query(collection(db, 'products'), where('org_id','==',userOrgId), where('sku','==',item.sku));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        await updateDoc(snap.docs[0].ref, { image_url: imageUri, updatedAt: new Date().toISOString() });
-      }
-      if (imageUri) Alert.alert('Photo updated', 'Item photo has been updated.');
-      await logProductHistory(userOrgId, { action: 'IMAGE_CHANGED', productName: item.name, sku: item.sku, details: imageUri ? 'Photo updated' : 'Photo removed' });
-    } catch(e:any){ Alert.alert('Unable to save', e.message); loadData(); }
+      const response = await fetch(imageUri);
+      const blob = await response.blob();
+      const fileRef = ref(storage, `products/${userOrgId}/${item.sku}_${Date.now()}.jpg`);
+      await uploadBytes(fileRef, blob);
+      const downloadUrl = await getDownloadURL(fileRef);
+      setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: downloadUrl } as any : p));
+      await updateProduct(item.sku, userOrgId, { image_url: downloadUrl }, approvedByName);
+      Alert.alert('Photo updated', `Item photo has been updated. Approved by: ${approvedByName}`);
+    } catch (e: any) {
+      Alert.alert('Unable to save', e.message || 'Photo could not be uploaded. Please try again.');
+      loadData();
+    }
+  };
+  // Back-compat: old code called updateItemImage directly
+  const updateItemImage = async (item: ProductItem, imageUri: string) => {
+    setPendingImage({ item, uri: imageUri });
+    openApproval('image', item, imageUri ? 'Approve Photo Change' : 'Approve Photo Removal', imageUri ? `Change photo for "${item.name}".` : `Remove photo for "${item.name}".`);
   };
 
   const openEdit = (item: ProductItem) => {
@@ -242,79 +323,70 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setEditQty(String(item.total_stock || 0));
     setEditSize((item as any).item_size || '');
     setEditExpiry(item.expiry_date || '');
+    setEditSupplier((item as any).supplier || '');
+    setEditBatch((item as any).batch_no || (item as any).batchNo || '');
     setShowEditModal(true);
   };
 
+  // Edit: validate -> approval popup -> doSaveEdit(name)
   const saveEdit = async () => {
     if (!editProduct) return;
     if (!editName.trim()) return Alert.alert('Required', 'Enter product name.');
+    openApproval('edit', editProduct, 'Approve Edit', `Edit "${editProduct.name}" -> Name: ${editName.trim()}, Price: ${editPrice}, Qty: ${editQty}, Size: ${editSize}, Expiry: ${editExpiry || '-'}, Supplier: ${editSupplier || '-'}, Batch: ${editBatch || '-'}.`);
+  };
+
+  const doSaveEdit = async (approvedByName: string) => {
+    if (!editProduct) return;
     try {
-      const q = query(collection(db, 'products'), where('org_id','==',userOrgId), where('sku','==',editProduct.sku));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        await updateDoc(snap.docs[0].ref, {
-          name: editName.trim(),
-          price: parseFloat(editPrice) || editProduct.price,
-          item_size: editSize,
-          expiry_date: editExpiry.trim() || null,
-          updatedAt: new Date().toISOString()
-        });
-      }
       const newQty = parseInt(editQty) || 0;
-      const invDocId = `${userOrgId}_${editProduct.sku}_Main_Warehouse`;
-      await setDoc(doc(db, 'inventory', invDocId), { org_id: userOrgId, sku: editProduct.sku, branch: 'Main Warehouse', quantity: newQty, updated_at: new Date().toISOString() }, { merge: true });
-      await logProductHistory(userOrgId, { action: 'EDITED', productName: editName.trim(), sku: editProduct.sku, details: `Price ${editPrice}, Qty ${newQty}, Size ${editSize}` });
-      Alert.alert('Changes saved', 'Item has been updated.');
+      await updateProduct(editProduct.sku, userOrgId, {
+        name: editName.trim(),
+        price: parseFloat(editPrice) || editProduct.price,
+        item_size: editSize,
+        expiry_date: editExpiry.trim() || null,
+        supplier: editSupplier.trim(),
+        batch_no: editBatch.trim(),
+        quantity: newQty, branch: 'Main Warehouse',
+      }, approvedByName);
+      Alert.alert('Changes saved', `Item has been updated. Approved by: ${approvedByName}`);
       setShowEditModal(false);
       loadData();
     } catch(e:any){ Alert.alert('Unable to save', e.message); }
   };
 
   const handleDelete = (item: ProductItem) => {
-    Alert.alert('Delete item?', `Delete "${item.name}" permanently? This cannot be undone.`, [
-      { text:'Cancel', style:'cancel' },
-      { text:'Delete', style:'destructive', onPress: async () => {
-        try {
-          const q = query(collection(db, 'products'), where('org_id','==',userOrgId), where('sku','==',item.sku));
-          const snap = await getDocs(q);
-          if (!snap.empty) await deleteDoc(snap.docs[0].ref);
-          else await deleteDoc(doc(db, 'products', (item as any).id || item.sku));
-          await logProductHistory(userOrgId, { action: 'DELETED', productName: item.name, sku: item.sku, details: 'Deleted from Inventory' });
-          setProducts(prev => prev.filter(p=>p.sku !== item.sku));
-          Alert.alert('Deleted', 'Item has been removed.');
-        } catch(e:any){ Alert.alert('Unable to delete', e.message); }
-      }}
-    ]);
+    openApproval('delete', item, 'Approve Delete', `Delete "${item.name}" (${item.sku}) permanently? Stock: ${item.total_stock || 0} units. This cannot be undone. History will keep a DELETED record.`);
+  };
+
+  const doDelete = async (approvedByName: string, item: ProductItem) => {
+    try {
+      await deleteProduct(item.sku, userOrgId, approvedByName);
+      setProducts(prev => prev.filter(p=>p.sku !== item.sku));
+      Alert.alert('Deleted', `Item has been removed. Approved by: ${approvedByName}`);
+    } catch(e:any){ Alert.alert('Unable to delete', e.message); }
   };
 
   const handleAddMarketDate = async (product: ProductItem, date: Date) => {
     const dateStr = date.toISOString();
     const existing = (product as any).market_dates || (product as any).marketDates || [];
     if (existing.some((d:string) => parseDate(d)?.toDateString() === date.toDateString())) { Alert.alert('Already selected', 'This market date has already been added.'); return; }
+    const next = [...existing, dateStr];
     try {
-      const q = query(collection(db, 'products'), where('org_id','==',userOrgId), where('sku','==',product.sku));
-      const snap = await getDocs(q);
-      if (!snap.empty) await updateDoc(snap.docs[0].ref, { market_dates: [...existing, dateStr] });
-      await logProductHistory(userOrgId, { action: 'MARKET_DATE_ADDED', productName: product.name, sku: product.sku, details: `Market date ${formatDate(date)}` });
+      await updateMarketDates(product.sku, userOrgId, next);
     } catch {}
-    setProducts(prev => prev.map(p => p.sku === product.sku ? { ...p, market_dates: [...existing, dateStr], marketDates: [...existing, dateStr] } as any : p));
+    setProducts(prev => prev.map(p => p.sku === product.sku ? { ...p, market_dates: next, marketDates: next } as any : p));
     setShowMarketPicker(false); setMarketPickerProduct(null);
   };
 
   const handleRemoveMarketDate = async (product: ProductItem, dateIso: string) => {
+    const existing = (product as any).market_dates || (product as any).marketDates || [];
+    const filtered = existing.filter((d:string) => d !== dateIso);
     try {
-      const q = query(collection(db, 'products'), where('org_id','==',userOrgId), where('sku','==',product.sku));
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const filtered = (snap.docs[0].data().market_dates || []).filter((d:string) => d !== dateIso);
-        await updateDoc(snap.docs[0].ref, { market_dates: filtered });
-      }
-      await logProductHistory(userOrgId, { action: 'MARKET_DATE_REMOVED', productName: product.name, sku: product.sku, details: `Removed market date ${formatDate(dateIso)}` });
+      await updateMarketDates(product.sku, userOrgId, filtered);
     } catch {}
     setProducts(prev => prev.map(p => {
       if (p.sku === product.sku) {
-        const existing = (p as any).market_dates || (p as any).marketDates || [];
-        return { ...p, market_dates: existing.filter((d:string)=>d!==dateIso), marketDates: existing.filter((d:string)=>d!==dateIso) } as any;
+        return { ...p, market_dates: filtered, marketDates: filtered } as any;
       }
       return p;
     }));
@@ -329,6 +401,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setTransferQty(''); setShowTransferModal(true);
   };
 
+  // Move: validate -> approval popup -> doTransfer(name)
   const confirmTransfer = async () => {
     if (!transferProduct) return;
     if (fromBranch === toBranch) return Alert.alert('Invalid transfer', 'Source and destination must be different.');
@@ -336,9 +409,15 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (!qtyNum || qtyNum <=0) return Alert.alert('Required', 'Enter a valid quantity.');
     const srcQty = transferProduct.branches?.find(b=>b.branch===fromBranch)?.quantity || 0;
     if (srcQty < qtyNum) return Alert.alert('Insufficient stock', `Only ${srcQty} available in ${fromBranch}.`);
+    openApproval('transfer', transferProduct, 'Approve Move', `Move ${qtyNum} unit(s) of "${transferProduct.name}" from ${fromBranch} to ${toBranch}.`);
+  };
+
+  const doTransfer = async (approvedByName: string) => {
+    if (!transferProduct) return;
+    const qtyNum = Number(transferQty);
     try {
-      const res = await approveRedistribution(transferProduct.sku, fromBranch, toBranch, qtyNum, userOrgId);
-      if (res.success) { await logProductHistory(userOrgId, { action: 'TRANSFERRED', productName: transferProduct.name, sku: transferProduct.sku, details: `Moved ${qtyNum} from ${fromBranch} to ${toBranch}` }); Alert.alert('Transfer complete', `${qtyNum} units moved to ${toBranch}.`); setShowTransferModal(false); loadData(); }
+      const res = await approveRedistribution(transferProduct.sku, fromBranch, toBranch, qtyNum, userOrgId, approvedByName);
+      if (res.success) { Alert.alert('Transfer complete', `${qtyNum} units moved to ${toBranch}. Approved by: ${approvedByName}`); setShowTransferModal(false); loadData(); }
       else Alert.alert('Unable to transfer', res.error);
     } catch(e:any){ Alert.alert('Unable to transfer', e.message); }
   };
@@ -357,7 +436,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   };
 
   const getFiltered = () => {
-    let list = products.filter(p => 
+    let list = products.filter(p =>
       p.sku.toLowerCase().includes(search.toLowerCase()) ||
       p.name.toLowerCase().includes(search.toLowerCase()) ||
       (p as any).item_size?.toLowerCase().includes(search.toLowerCase()) ||
@@ -365,21 +444,21 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       (p as any).barcode?.toLowerCase().includes(search.toLowerCase()) ||
       (p as any).customer_name?.toLowerCase().includes(search.toLowerCase())
     );
-    const now = new Date();
-    const in7Days = new Date(); in7Days.setDate(now.getDate() + 7);
-    const in30Days = new Date(); in30Days.setDate(now.getDate() + 30);
-    const in90Days = new Date(); in90Days.setDate(now.getDate() + 90);
+    const today = startOfDay(new Date());
+    const in7Days = new Date(today); in7Days.setDate(today.getDate() + 7);
+    const in30Days = new Date(today); in30Days.setDate(today.getDate() + 30);
+    const in90Days = new Date(today); in90Days.setDate(today.getDate() + 90);
     switch(activeFilter) {
       case 'market': return list.filter(p => { const d = (p as any).marketDates || (p as any).market_dates; return (d && d.length>0) || (p.total_stock||0) <= (p.safety_stock||10); });
       case 'lowstock': return list.filter(p => (p.total_stock||0) <= (p.safety_stock||10));
       case 'units': return list;
       case 'requests': case 'customer': return list.filter(p => isCustomerRequest(p));
       case 'fastest': return [...list].sort((a,b)=>((b as any).sales_count||0)-((a as any).sales_count||0)).slice(0,20);
-      case 'stagnated': return list.filter(p => { const last = parseDate((p as any).last_sold_date); return !last || (now.getTime()-last.getTime())/(1000*60*60*24)>30; });
-      case 'expiring7': return list.filter(p => { const exp = parseDate((p as any).expiry_date); return exp && exp>=now && exp<=in7Days; });
-      case 'expiring30': case 'countdown': return list.filter(p => { const exp = parseDate((p as any).expiry_date); return exp && exp>=now && exp<=in30Days; });
-      case 'expiring90': case 'expiring': return list.filter(p => { const exp = parseDate((p as any).expiry_date); return exp && exp>=now && exp<=in90Days; });
-      case 'expired': return list.filter(p => { const exp = parseDate((p as any).expiry_date); return exp && exp<now; });
+      case 'stagnated': return list.filter(p => { const last = parseDate((p as any).last_sold_date); return !last || (today.getTime()-startOfDay(last).getTime())/(1000*60*60*24)>30; });
+      case 'expiring7': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in7Days; });
+      case 'expiring30': case 'countdown': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in30Days; });
+      case 'expiring90': case 'expiring': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in90Days; });
+      case 'expired': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp<today; });
       default: return list;
     }
   };
@@ -417,14 +496,21 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
 
   const renderProductItem = ({ item }: { item: ProductItem }) => {
     const isLowStock = (item.total_stock || 0) <= (item.safety_stock || 10);
-    const expiry = parseDate((item as any).expiry_date);
-    const daysLeft = expiry ? Math.ceil((expiry.getTime() - Date.now())/(1000*60*60*24)) : null;
+    const expiry = expiryDay((item as any).expiry_date);
+    const todayDay = startOfDay(new Date());
+    const daysLeft = expiry ? Math.ceil((expiry.getTime() - todayDay.getTime())/(1000*60*60*24)) : null;
     const itemSize = (item as any).item_size || '';
     const customerNameValue = (item as any).customer_name || (item as any).customerName || '';
     const customerDesc = (item as any).customer_description || (item as any).description || (item as any).customerDescription || '';
     const marketDatesRaw = (item as any).marketDates || (item as any).market_dates || [];
     const isCustomerView = activeFilter==='requests' || activeFilter==='customer';
     const imageUrl = (item as any).image_url || '';
+    const supplierVal = (item as any).supplier || '';
+    const batchVal = (item as any).batch_no || (item as any).batchNo || '';
+    const receiverVal = (item as any).receiver_name || '';
+    const receiverBranchVal = (item as any).receiver_branch || '';
+    const registeredByVal = (item as any).registered_by_name || (item as any).created_by_name || (item as any).approved_by_name || '';
+    const hasHistory = !!(supplierVal || receiverVal || registeredByVal || (item as any).created_at);
     return (
       <View style={styles.card}>
         <View style={styles.cardTop}>
@@ -445,6 +531,19 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
             </>)}
             <View style={{flexDirection:'row', gap:6, marginTop:4}}><Text style={{color:'#8AA99B', fontSize:10, fontWeight:'700'}}>BARCODE:</Text><Text style={{color:'#FDF6E9', fontSize:11, fontWeight:'700'}}>{(item as any).barcode || 'No barcode'}</Text></View>
             {expiry && <Text style={[styles.expiryText, daysLeft! <=0 ? {color:'#EF4444'} : daysLeft! <=30 ? {color:'#F59E0B'} : {color:'#8AA99B'}]}>Expiry: {formatDate(expiry)} ({daysLeft} days)</Text>}
+            {/* HISTORY SUMMARY ON CARD */}
+            <View style={{ marginTop: 8, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 10, padding: 10 }}>
+              {hasHistory ? (<>
+                <Text style={{ color: '#8AA99B', fontSize: 11 }}>Registered: {formatDateTime((item as any).created_at)}{registeredByVal ? ` by ${registeredByVal}` : ''}</Text>
+                {supplierVal ? <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>Supplier: {supplierVal}{batchVal ? ` • Batch: ${batchVal}` : ''}</Text> : null}
+                {receiverVal ? <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>Received by: {receiverVal}{receiverBranchVal ? ` (${receiverBranchVal})` : ''}</Text> : null}
+              </>) : (
+                <Text style={{ color: '#8AA99B', fontSize: 11 }}>No history yet — registered before history tracking</Text>
+              )}
+              <TouchableOpacity onPress={() => openPerProductHistory(item)} style={{ marginTop: 6, alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Ionicons name="time-outline" size={13} color="#FBBF24" /><Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>View History →</Text>
+              </TouchableOpacity>
+            </View>
             {isCustomerView && (
               <View style={{marginTop:10, backgroundColor:'#0B3B2E', borderWidth:1, borderColor:'#2A4A3E', borderRadius:12, padding:12}}>
                 <Text style={{color:'#FBBF24', fontSize:12, fontWeight:'800'}}>TARGET MARKET PURCHASE DATES</Text>
@@ -495,6 +594,49 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       </View>
       <FlatList data={filteredProducts} keyExtractor={(item:any) => item.sku} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/(tabs)/add-request')}><Text style={styles.addBtnText}>Add Customer Request</Text></TouchableOpacity></View>} />
 
+      {/* APPROVAL MODAL - shown before Edit/Delete/Move/Disposal/Photo */}
+      <Modal visible={showApprovalModal} transparent animationType="slide" onRequestClose={closeApproval}>
+        <View style={styles.modalOverlay}><View style={styles.modalContent}>
+          <Text style={{color:'#fff', fontSize:18, fontWeight:'800'}}>{approvalTitle || 'Approve Action'}</Text>
+          <Text style={{color:'#8AA99B', fontSize:13, marginTop:6}}>{approvalDetails}</Text>
+          <Text style={styles.label}>TYPE YOUR FULL NAME TO APPROVE *</Text>
+          <TextInput value={approvalName} onChangeText={setApprovalName} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" style={styles.editInput} autoCapitalize="words" />
+          {!approvalName.trim() ? <Text style={{color:'#FCA5A5', fontSize:12, marginTop:6}}>You must type your full name. The action will not run without it, and this name will be recorded in history.</Text> : null}
+          <View style={{flexDirection:'row', gap:10, marginTop:20}}>
+            <TouchableOpacity onPress={closeApproval} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
+            <TouchableOpacity onPress={confirmApproval} disabled={!approvalName.trim()} style={[styles.primaryBtn,{flex:1, opacity: approvalName.trim() ? 1 : 0.5, backgroundColor:'#F59E0B'}]}><Text style={[styles.primaryBtnText, {color:'#000'}]}>Confirm with Name</Text></TouchableOpacity>
+          </View>
+        </View></View>
+      </Modal>
+
+      {/* PER-PRODUCT HISTORY MODAL */}
+      <Modal visible={showPerProductHistoryModal} transparent animationType="slide" onRequestClose={() => setShowPerProductHistoryModal(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
+          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>History</Text>
+              <TouchableOpacity onPress={() => setShowPerProductHistoryModal(false)}><Ionicons name="close-outline" size={24} color="#FDF6E9" /></TouchableOpacity>
+            </View>
+            <Text style={{ color: '#FBBF24', fontSize: 14, fontWeight: '700', marginTop: 4 }}>{perProductHistoryProduct?.name}</Text>
+            <Text style={{ color: '#8AA99B', fontSize: 12 }}>{perProductHistoryProduct?.sku}</Text>
+            {perProductHistoryLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
+              <ScrollView style={{ marginTop: 12 }}>
+                {perProductHistory.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No history yet for this product. It was registered before history tracking, or no movement has been recorded.</Text> : perProductHistory.map((h: any) => (
+                  <View key={h.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                    <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
+                    <Text style={{ color: '#FDF6E9', fontSize: 13, marginTop: 2 }}>{h.details || ''}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.disposed_at)}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}{h.performed_by_name ? ` • By: ${h.performed_by_name}` : ''}</Text>
+                    {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
+                    {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
+                    {h.from_branch || h.to_branch ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Move: {h.from_branch || '-'} → {h.to_branch || '-'}</Text> : null}
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+
       <Modal visible={showEditModal} transparent animationType="slide" onRequestClose={() => setShowEditModal(false)}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
           <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:12}}>Edit Item</Text>
@@ -503,6 +645,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           <Text style={styles.label}>Quantity (Main Warehouse)</Text><TextInput value={editQty} onChangeText={setEditQty} keyboardType="numeric" style={styles.editInput} />
           <Text style={styles.label}>Price</Text><TextInput value={editPrice} onChangeText={setEditPrice} keyboardType="numeric" style={styles.editInput} />
           <Text style={styles.label}>Expiry Date (YYYY-MM-DD)</Text><TextInput value={editExpiry} onChangeText={setEditExpiry} placeholder="e.g. 2026-11-03" placeholderTextColor="#8AA99B" style={styles.editInput} />
+          <Text style={styles.label}>Supplier</Text><TextInput value={editSupplier} onChangeText={setEditSupplier} placeholder="Supplier name" placeholderTextColor="#8AA99B" style={styles.editInput} />
+          <Text style={styles.label}>Batch No</Text><TextInput value={editBatch} onChangeText={setEditBatch} placeholder="e.g. 0426" placeholderTextColor="#8AA99B" style={styles.editInput} />
           <View style={{flexDirection:'row', gap:10, marginTop:20}}>
             <TouchableOpacity onPress={()=>setShowEditModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
             <TouchableOpacity onPress={saveEdit} style={[styles.primaryBtn,{flex:1}]}><Text style={styles.primaryBtnText}>Save Changes</Text></TouchableOpacity>
@@ -529,7 +673,9 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
                       <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
                       <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', marginTop: 2 }}>{h.productName || h.product_name || '-'}</Text>
                       <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.details || ''}</Text>
-                      <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.createdAt)} {h.sku ? `• ${h.sku}` : ''}</Text>
+                      <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.createdAt || h.disposed_at)} {h.sku ? `• ${h.sku}` : ''}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}</Text>
+                      {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
+                      {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
                     </View>
                   );
                 })}
@@ -622,7 +768,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
                     <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '700', marginTop: 4 }}>{r.qty_expired || 0} units disposed • {formatMoney(Number(r.total_value || (Number(r.qty_expired||0)*Number(r.unit_cost||0))))}</Text>
                     <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{r.qty_expired || 0} × {formatMoney(Number(r.unit_cost||0))} unit cost</Text>
                     <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>Supplier: {r.supplier || '-'}  •  SKU: {r.sku || '-'}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{formatDate(r.disposed_at)}{r.notes ? `  •  ${r.notes}` : ''}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{formatDate(r.disposed_at)}{r.notes ? `  •  ${r.notes}` : ''}{r.approved_by_name ? `  •  Approved by: ${r.approved_by_name}` : ''}</Text>
                   </View>
                 ))}
                 <TouchableOpacity onPress={() => setShowExpiryHistoryModal(false)} style={[styles.primaryBtn, { marginTop: 12 }]}><Text style={styles.primaryBtnText}>Back to Inventory</Text></TouchableOpacity>

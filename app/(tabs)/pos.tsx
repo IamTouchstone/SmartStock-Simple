@@ -4,6 +4,8 @@ import { StatusBar } from 'expo-status-bar';
 import { useRouter } from 'expo-router';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { getAuthSession, getInventory, ProductItem, recordSale } from '../../services/inventoryService';
+import { getProductsLocal, saveProductsLocal, addToOutbox, adjustInventoryLocal } from '../../services/localDb';
+import NetInfo from '@react-native-community/netinfo';
 
 export default function POSScreen() {
   const router = useRouter();
@@ -20,9 +22,13 @@ export default function POSScreen() {
   const load = useCallback(async () => {
     try {
       const { user } = await getAuthSession();
-      setOrgId(user?.org_id || '');
-      const items = await getInventory(user?.org_id || '');
+      const oid = user?.org_id || '';
+      setOrgId(oid);
+      const local = await getProductsLocal(oid).catch(() => []);
+      if (local.length > 0) setProducts(local as any);
+      const items = await getInventory(oid);
       setProducts(items);
+      if (items.length > 0) await saveProductsLocal(oid, items).catch(() => {});
     } catch (e) {
       console.log('POS load error', e);
     } finally {
@@ -31,7 +37,6 @@ export default function POSScreen() {
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  // ✅ FIXED: Check stock before adding
   const addToCart = (p: ProductItem) => {
     const inCart = cart.find(c => c.sku === p.sku)?.qty || 0;
     if (inCart + 1 > (p.total_stock ?? 0)) {
@@ -46,23 +51,22 @@ export default function POSScreen() {
   };
 
   const changeQty = (sku: string, delta: number) => {
-    setCart(prev => {
-      return prev.map(c => {
-        if (c.sku !== sku) return c;
-        const product = products.find(p => p.sku === sku);
-        const newQty = c.qty + delta;
-        if (newQty <= 0) return c;
-        if (product && newQty > (product.total_stock ?? 0)) {
-          Alert.alert('Out of Stock', `Only ${product.total_stock} left.`);
-          return c;
-        }
-        return { ...c, qty: newQty };
-      }).filter(c => c.qty > 0);
-    });
+    const item = cart.find(c => c.sku === sku);
+    if (!item) return;
+    const product = products.find(p => p.sku === sku);
+    const newQty = item.qty + delta;
+    if (newQty <= 0) {
+      setCart(prev => prev.filter(c => c.sku !== sku));
+      return;
+    }
+    if (product && newQty > (product.total_stock ?? 0)) {
+      Alert.alert('Out of Stock', `Only ${product.total_stock} left.`);
+      return;
+    }
+    setCart(prev => prev.map(c => c.sku === sku ? { ...c, qty: newQty } : c));
   };
 
   const onBarcodeScanned = ({ data }: { data: string }) => {
-    // ✅ FIXED: Scanner fires many times per scan - only take first
     if (scannedRef.current) return;
     scannedRef.current = true;
     setShowScanner(false);
@@ -82,7 +86,6 @@ export default function POSScreen() {
         ]
       );
     }
-    // Allow next scan after 1s
     setTimeout(() => { scannedRef.current = false; }, 1000);
   };
 
@@ -90,18 +93,34 @@ export default function POSScreen() {
 
   const handleCompleteSale = async () => {
     if (cart.length === 0) return Alert.alert('Cart empty');
+    if (processing) return;
     setProcessing(true);
+    const cartSnapshot = [...cart];
     try {
-      // ✅ FIXED: Only recordSale - it already decrements stock.
-      // approveRedistribution was decrementing a SECOND time.
-      for (const item of cart) {
-        await recordSale(item.sku, orgId, item.qty);
+      const net = await NetInfo.fetch();
+      const isOnline = !!net.isConnected && !!net.isInternetReachable;
+      if (isOnline) {
+        for (const item of cartSnapshot) {
+          await recordSale(item.sku, orgId, item.qty, 'Main Warehouse');
+        }
+        Alert.alert('Sale Completed', `Sold ${cartSnapshot.length} items. Total: ₦${total.toFixed(2)}`);
+      } else {
+        for (const item of cartSnapshot) {
+          const clientId = `client-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+          await adjustInventoryLocal(orgId, item.sku, 'Main Warehouse', -item.qty).catch(() => {});
+          await addToOutbox(orgId, '/api/inventory/sale', { sku: item.sku, org_id: orgId, qty: item.qty, quantity: item.qty, branch: 'Main Warehouse', clientId }, clientId);
+        }
+        setProducts(prev => prev.map(p => {
+          const c = cartSnapshot.find(x => x.sku === p.sku);
+          if (!c) return p;
+          return { ...p, total_stock: Math.max(0, (p.total_stock || 0) - c.qty) } as any;
+        }));
+        Alert.alert('Saved Offline', `Sale saved locally. Total: ₦${total.toFixed(2)}\nWill sync automatically when back online.`);
       }
-      Alert.alert('Sale Completed', `Sold ${cart.length} items. Total: ₦${total.toFixed(2)}`);
       setCart([]);
       await load();
     } catch (e: any) {
-      Alert.alert('Sale Error', e.message);
+      Alert.alert('Sale Error', e.message || 'Sale could not be saved.');
     } finally {
       setProcessing(false);
     }

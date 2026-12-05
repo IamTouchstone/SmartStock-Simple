@@ -3,7 +3,7 @@ import { Image, Modal, View, Text, TouchableOpacity, Pressable, StyleSheet } fro
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useEffect, useState } from 'react';
-import { requestNotificationPermission } from './services/alertsService';
+import { requestNotificationPermission } from '../../services/alertsService';
 
 type Icon = React.ComponentProps<typeof Ionicons>['name'];
 type Tab = { name: string; title: string; label: string; icon: Icon; active: Icon };

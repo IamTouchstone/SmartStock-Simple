@@ -5,6 +5,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { onAuthStateChanged } from 'firebase/auth';
 import app, { auth } from '../firebaseConfig';
+import { startAutoSync, stopAutoSync } from '../services/syncService';
 
 export default function RootLayout() {
   const router = useRouter();
@@ -65,9 +66,13 @@ export default function RootLayout() {
     console.log(`[RootLayout] Routing check: route=${currentRoute}, loggedIn=${isLoggedIn}`);
 
     if (!isLoggedIn && !isAuthRoute) {
+      stopAutoSync();
       router.replace('/phone-login');
-    } else if (isLoggedIn && (isAuthRoute || currentRoute === 'index')) {
-      router.replace('/(tabs)/dashboard');
+    } else if (isLoggedIn) {
+      startAutoSync();
+      if (isAuthRoute || currentRoute === 'index') {
+        router.replace('/(tabs)/dashboard');
+      }
     }
   }, [isLoggedIn, segments]);
 

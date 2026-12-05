@@ -4,6 +4,7 @@ import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession, getInventory } from '../../services/inventoryService';
 import { placeOnShelf, getShelfHistory, getLiveShelf, SHELF_LOCATIONS, ShelfPlacement } from '../../services/shelfService';
+import { getProductsLocal, saveProductsLocal } from '../../services/localDb';
 
 function fmt(iso: string) {
   if (!iso) return '-';
@@ -25,6 +26,7 @@ export default function ShelfScreen() {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [currency, setCurrency] = useState('₦');
+  const [orgIdState, setOrgIdState] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -32,9 +34,16 @@ export default function ShelfScreen() {
       const s = await getAuthSession();
       const orgId = (s as any)?.user?.org_id;
       setCurrency((s as any)?.user?.currency_symbol || '₦');
-      if (!orgId) return;
-      const [inv, hist] = await Promise.all([getInventory(orgId), getShelfHistory(orgId)]);
-      setProducts(inv); setHistory(hist);
+      if (!orgId) { setLoading(false); return; }
+      setOrgIdState(orgId);
+      const local = await getProductsLocal(orgId).catch(() => []);
+      if (local.length > 0) setProducts(local as any);
+      const [inv, hist] = await Promise.all([getInventory(orgId), getShelfHistory(orgId).catch(() => [])]);
+      if (inv.length > 0) {
+        setProducts(inv);
+        await saveProductsLocal(orgId, inv).catch(() => {});
+      }
+      setHistory(hist || []);
     } catch (e) { console.log('SHELF LOAD', e); }
     setLoading(false);
   }, []);
@@ -51,17 +60,21 @@ export default function ShelfScreen() {
   const onPlace = async () => {
     if (!selected) return Alert.alert('Select product', 'Search and tap a product first.');
     if (!staffName.trim()) return Alert.alert('Staff name required', 'Enter the name of the staff who placed it on the shelf. E.g. Aisha, Musa.');
-    if ((parseInt(qty) || 0) <= 0) return Alert.alert('Quantity required', 'Enter quantity above 0.');
+    const qtyNum = parseInt(qty) || 0;
+    if (qtyNum <= 0) return Alert.alert('Quantity required', 'Enter quantity above 0.');
+    if (qtyNum > (selected.total_stock || 0)) return Alert.alert('Insufficient stock', `Only ${selected.total_stock || 0} of ${selected.name} in stock. Cannot place ${qtyNum} on shelf.`);
     setSaving(true);
     try {
       const s = await getAuthSession();
-      const orgId = (s as any)?.user?.org_id;
-      const res = await placeOnShelf({
+      const orgId = (s as any)?.user?.org_id || orgIdState;
+      if (!orgId) throw new Error('Not logged in. Please log in again.');
+      const payload = {
         org_id: orgId, productId: selected.id || '', productName: selected.name, sku: selected.sku || '', barcode: selected.barcode || '',
-        qty: parseInt(qty), shelfLocation: location, staffName: staffName.trim(), notes: notes.trim(),
-      });
-      if (!res.success) throw new Error(res.error);
-      Alert.alert('Placed on shelf', `${qty} x ${selected.name} placed on ${location} by ${staffName.trim()}.`);
+        qty: qtyNum, shelfLocation: location, staffName: staffName.trim(), notes: notes.trim(),
+      };
+      const res = await placeOnShelf(payload);
+      if (!res.success) throw new Error(res.error || 'Could not save shelf placement.');
+      Alert.alert('Placed on shelf', `${qtyNum} x ${selected.name} placed on ${location} by ${staffName.trim()}.`);
       setQty('1'); setNotes(''); setSelected(null); setSearch('');
       await load(); setTab('live');
     } catch (e: any) { Alert.alert('Failed', e?.message || 'Try again'); }

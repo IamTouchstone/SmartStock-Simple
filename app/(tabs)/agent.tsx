@@ -6,13 +6,11 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { startRecording, stopRecording, transcribeRecording, useVoiceService } from '../../services/voiceService';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { addProduct, generateUniqueBarcode, getAuthSession, getInventory } from '../../services/inventoryService';
+import { addProduct, generateUniqueBarcode, getAuthSession, getInventory, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { recordExpiry } from '../../services/expiryHistoryService';
-import { collection, query, where, getDocs } from 'firebase/firestore';
-import { db } from '../../firebaseConfig';
-import { logProductHistory } from '../../services/historyService';
 
-type Msg = { role: 'user' | 'agent', text: string, image?: string, time?: string };
+type WebSource = { title: string; url: string };
+type Msg = { role: 'user' | 'agent', text: string, image?: string, time?: string, usedWebSearch?: boolean, sources?: WebSource[] };
 type ParsedLabel = {
   name: string; size: string; expiryDate: string; productionDate: string;
   batchNo: string; nafdacNo: string; barcode: string; supplier: string;
@@ -23,7 +21,7 @@ type PendingAction =
   | { kind: 'recordDisposal', data: any }
   | null;
 
-const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.5-flash'];
+const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 
 function formatDate(raw: any): string {
   if (!raw) return '-';
@@ -53,83 +51,40 @@ function toISODate(input: string): string {
   if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
   return '';
 }
-const GROQ_TEXT_MODELS = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'llama-3.1-8b-instant'];
-const GROQ_VISION_MODELS = ['meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct'];
 const norm = (s: any) => String(s || '').toLowerCase().trim();
 
-async function callGemini(prompt: string, imageBase64?: string): Promise<string> {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
-  if (!apiKey) throw new Error('Gemini API key missing in .env');
-  let lastErr = '';
-  for (const model of GEMINI_MODELS) {
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 25000);
-      const parts: any[] = [{ text: prompt }];
-      if (imageBase64) parts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { temperature: 0.2 } }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-      const data = await res.json();
-      if (res.ok) {
-        const out = data?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('').trim() || '';
-        if (out) return out;
-        lastErr = 'Empty response from Gemini';
-        continue;
-      }
-      lastErr = data?.error?.message || 'Gemini request failed';
-      if (/API_KEY_INVALID|invalid api key|unauthenticated/i.test(lastErr)) break;
-    } catch (e: any) {
-      lastErr = e?.name === 'AbortError' ? 'Gemini timed out after 25s' : String(e?.message || e);
-      break;
-    }
-  }
-  throw new Error(lastErr || 'Gemini request failed');
-}
-
-async function callGroq(prompt: string, imageBase64?: string): Promise<string> {
-  const apiKey = process.env.EXPO_PUBLIC_GROQ_API_KEY;
-  if (!apiKey) throw new Error('Groq key missing in .env');
-  const models = imageBase64 ? GROQ_VISION_MODELS : GROQ_TEXT_MODELS;
-  let lastErr = '';
-  for (const model of models) {
-    try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 25000);
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: 'user', content: imageBase64
-            ? [{ type: 'text', text: prompt }, { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } }]
-            : prompt }],
-          temperature: 0.2,
-          ...(imageBase64 ? { response_format: { type: 'json_object' } } : {}),
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timeout);
-      const data = await res.json();
-      if (res.ok) {
-        const out = data?.choices?.[0]?.message?.content || '';
-        if (out.trim()) return out;
-        lastErr = 'Empty response from Groq';
-        continue;
-      }
-      lastErr = data?.error?.message || 'Groq request failed';
-      if (String(lastErr).toLowerCase().includes('invalid api key') || String(lastErr).toLowerCase().includes('unauthenticated')) break;
-    } catch (e: any) {
-      lastErr = e?.name === 'AbortError' ? 'Groq timed out after 25s' : String(e?.message || e);
-      break;
-    }
-  }
-  if (imageBase64) return callGemini(prompt, imageBase64);
-  throw new Error(lastErr);
+async function callBackendAgent(
+  message: string,
+  history: Msg[],
+  type: 'chat' | 'label' = 'chat',
+  imageBase64?: string,
+  forceWebSearch = false
+): Promise<{ reply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] }> {
+  const session = await getAuthSession();
+  const token = session?.token || null;
+  if (!token) throw new Error('Please log in again to use SmartStock Agent.');
+  const mappedHistory = history.slice(-10).map((m) => ({ role: m.role === 'agent' ? 'assistant' : 'user', content: m.text }));
+  const res = await fetch(`${BACKEND_URL}/api/agent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      type,
+      message,
+      history: mappedHistory,
+      forceWebSearch,
+      ...(imageBase64 ? { imageBase64 } : {}),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || `Agent failed (${res.status})`);
+  const out = data?.reply || data?.text || '';
+  if (!out) throw new Error('Agent returned an empty reply.');
+  return {
+    reply: out,
+    usedWebSearch: !!data?.usedWebSearch,
+    webStatus: String(data?.webStatus || ''),
+    sources: Array.isArray(data?.sources) ? data.sources : [],
+  };
 }
 
 function extractJson(text: string): any {
@@ -148,7 +103,7 @@ export default function AgentScreen() {
   ]);
   const [input, setInput] = useState('');
   const [saving, setSaving] = useState(false);
-  const [lastParsed, setLastParsed] = useState<{ name: string, imageUri?: string, qty?: string, detectedText?: string, nafdacNo?: string, barcode?: string } | null>(null);
+  const [lastParsed, setLastParsed] = useState<{ name: string, imageUri?: string, images?: string[], qty?: string, detectedText?: string, nafdacNo?: string, barcode?: string } | null>(null);
   const [showApproveModal, setShowApproveModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
@@ -175,10 +130,35 @@ export default function AgentScreen() {
   const [permission, requestPermission] = useCameraPermissions();
   const scannedRef = useRef(false);
   const chatScrollRef = useRef<any>(null);
-  // NEW: duplicate + no-expiry guards
   const [duplicateInfo, setDuplicateInfo] = useState<any | null>(null);
   const [allowDuplicate, setAllowDuplicate] = useState(false);
   const [noExpiry, setNoExpiry] = useState(false);
+  const [forceWebSearch, setForceWebSearch] = useState(false);
+  // HISTORY + APPROVAL (Priority 4)
+  const [showNameApprovalModal, setShowNameApprovalModal] = useState(false);
+  const [approvalName, setApprovalName] = useState('');
+  const [editReceiverName, setEditReceiverName] = useState('');
+  const [editReceiverBranch, setEditReceiverBranch] = useState('Main Warehouse');
+  const [pendingApprovalName, setPendingApprovalName] = useState('');
+  const [pendingReceiverName, setPendingReceiverName] = useState('');
+  const [pendingReceiverBranch, setPendingReceiverBranch] = useState('Main Warehouse');
+
+  const lastParsedRef = useRef(lastParsed);
+  const editNameRef = useRef(editName);
+  const editQtyRef = useRef(editQty);
+  const editSizeRef = useRef(editSize);
+  const editExpiryRef = useRef(editExpiry);
+  const editBatchRef = useRef(editBatch);
+  const editSupplierRef = useRef(editSupplier);
+  const showApproveModalRef = useRef(showApproveModal);
+  useEffect(() => { lastParsedRef.current = lastParsed; }, [lastParsed]);
+  useEffect(() => { editNameRef.current = editName; }, [editName]);
+  useEffect(() => { editQtyRef.current = editQty; }, [editQty]);
+  useEffect(() => { editSizeRef.current = editSize; }, [editSize]);
+  useEffect(() => { editExpiryRef.current = editExpiry; }, [editExpiry]);
+  useEffect(() => { editBatchRef.current = editBatch; }, [editBatch]);
+  useEffect(() => { editSupplierRef.current = editSupplier; }, [editSupplier]);
+  useEffect(() => { showApproveModalRef.current = showApproveModal; }, [showApproveModal]);
 
   useEffect(() => {
    setTimeout(() => (chatScrollRef.current as any)?.scrollToEnd({ animated: true }), 100);
@@ -191,9 +171,9 @@ export default function AgentScreen() {
     Speech.speak(short, { language: 'en', rate: 0.95 });
   }, [muted]);
 
-  const addMsg = (role: 'user' | 'agent', text: string, image?: string, shouldSpeak = false) => {
+  const addMsg = (role: 'user' | 'agent', text: string, image?: string, shouldSpeak = false, extra?: { usedWebSearch?: boolean; sources?: WebSource[] }) => {
     const time = new Date().toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Lagos' });
-    setMsgs(p => [...p, { role, text, image, time }]);
+    setMsgs(p => [...p, { role, text, image, time, ...(extra || {}) }]);
     if (shouldSpeak && role === 'agent') speak(text);
   };
 
@@ -208,6 +188,8 @@ export default function AgentScreen() {
   const resetApproveState = () => {
     setDuplicateInfo(null); setAllowDuplicate(false); setNoExpiry(false);
     setNameError(false); setPriceError(false); setExpiryError(false);
+    setApprovalName(''); setEditReceiverName(''); setEditReceiverBranch('Main Warehouse');
+    setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
   };
 
   const startListening = async () => {
@@ -222,7 +204,7 @@ export default function AgentScreen() {
         }
         const heard = await Promise.race([
           transcribeRecording(uri),
-          new Promise<null>((_, rej) => setTimeout(() => rej(new Error('Transcription timed out after 35s - check internet / Groq key')), 35000)),
+          new Promise<null>((_, rej) => setTimeout(() => rej(new Error('Transcription timed out after 35s - check internet')), 35000)),
         ]);
         if (heard?.trim()) {
           await handleSend(heard.trim());
@@ -245,20 +227,26 @@ export default function AgentScreen() {
     }
   };
 
-  const pickImageFromCamera = async () => {
+  const pickImageFromCamera = async (appendMode = false) => {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) return Alert.alert('Permission required', 'Allow camera access to capture a label photo.');
     const res = await ImagePicker.launchCameraAsync({ quality: 0.6, base64: true });
-    if (!res.canceled) { const uri = res.assets[0].uri; const b64 = res.assets[0].base64!; addMsg('user', 'Label photo captured', uri); readLabel(b64, uri); }
+    if (res.canceled) return;
+    const uri = res.assets[0].uri; const b64 = res.assets[0].base64!;
+    addMsg('user', appendMode ? 'Additional side photo captured' : 'Label photo captured', uri);
+    readLabel(b64, uri, appendMode);
   };
-  const pickImageFromGallery = async () => {
+  const pickImageFromGallery = async (appendMode = false) => {
     const res = await ImagePicker.launchImageLibraryAsync({ quality: 0.6, base64: true });
-    if (!res.canceled) { const uri = res.assets[0].uri; const b64 = res.assets[0].base64!; addMsg('user', 'Label photo selected', uri); readLabel(b64, uri); }
+    if (res.canceled) return;
+    const uri = res.assets[0].uri; const b64 = res.assets[0].base64!;
+    addMsg('user', appendMode ? 'Additional side photo selected' : 'Label photo selected', uri);
+    readLabel(b64, uri, appendMode);
   };
 
-  const readLabel = async (base64: string, uri: string) => {
+  const readLabel = async (base64: string, uri: string, appendMode = false) => {
     setOcrLoading(true);
-    resetApproveState();
+    if (!appendMode) resetApproveState();
     try {
       const session = await getAuthSession();
       const orgId = session?.user?.org_id;
@@ -280,15 +268,44 @@ Rules:
 - rawText: all text you can read, one line. Quote what you actually saw, e.g. "BB 01/11/26" - do not clean it up.
 - NEVER return all empty because expiry is missing. If you can read the name, return the name.
 - Never guess a date or size. Empty is correct when not visible. If it is blurry, cut off, or glared, leave that field empty - do not invent it.`;
-      const raw = await callGroq(prompt, base64);
+      const agentRes = await callBackendAgent(prompt, msgs, 'label', base64);
+      const raw = agentRes.reply;
       const parsed = extractJson(raw) as ParsedLabel | null;
       if (!parsed) throw new Error('Could not parse label. AI returned: ' + raw.slice(0, 200));
       const expiryISO = toISODate(parsed.expiryDate || '');
       const prodISO = toISODate(parsed.productionDate || '');
-      setLastParsed({ name: parsed.name || '', imageUri: uri, qty: '1', detectedText: parsed.rawText || raw, nafdacNo: parsed.nafdacNo || '', barcode: parsed.barcode || '' });
+      if (appendMode && lastParsedRef.current) {
+        const prev = lastParsedRef.current;
+        const prevImages = prev.images || (prev.imageUri ? [prev.imageUri] : []);
+        const nextImages = [...prevImages, uri].slice(0, 4);
+        const mergedName = editNameRef.current.trim() || parsed.name || prev.name || '';
+        const merged: any = {
+          name: mergedName,
+          imageUri: nextImages[0] || uri,
+          images: nextImages,
+          qty: editQtyRef.current || '1',
+          detectedText: [prev.detectedText, parsed.rawText].filter(Boolean).join(' | '),
+          nafdacNo: prev.nafdacNo || parsed.nafdacNo || '',
+          barcode: prev.barcode || parsed.barcode || '',
+        };
+        setLastParsed(merged);
+        if (!editNameRef.current.trim() && parsed.name) setEditName(parsed.name);
+        if (!editSizeRef.current.trim() && parsed.size) setEditSize(parsed.size);
+        if (expiryISO) { setEditExpiry(expiryISO); setExpiryError(false); }
+        if (!editBatchRef.current.trim() && parsed.batchNo) setEditBatch(parsed.batchNo);
+        if (!editSupplierRef.current.trim() && parsed.supplier) setEditSupplier(parsed.supplier);
+        let mergeMsg = `2nd photo read & merged (${nextImages.length} photos attached).`;
+        if (expiryISO) mergeMsg += `\nExpiry found: ${formatDate(expiryISO)}`;
+        else mergeMsg += `\nNo expiry on this side either. ${parsed.whereToFindExpiry || 'Try another side, or type expiry manually.'}`;
+        if (parsed.batchNo) mergeMsg += `\nBatch: ${parsed.batchNo}`;
+        if (parsed.barcode) mergeMsg += `\nBarcode: ${parsed.barcode}`;
+        addMsg('agent', mergeMsg, undefined, true);
+        setShowApproveModal(true);
+        return;
+      }
+      setLastParsed({ name: parsed.name || '', imageUri: uri, images: [uri], qty: '1', detectedText: parsed.rawText || raw, nafdacNo: parsed.nafdacNo || '', barcode: parsed.barcode || '' });
       setEditName(parsed.name || ''); setEditQty('1'); setEditSize(parsed.size || '');
       setEditExpiry(expiryISO); setEditBatch(parsed.batchNo || ''); setEditSupplier(parsed.supplier || '');
-      // Price memory + duplicate check: barcode first, then name
       let matched: any = null;
       try {
         if (orgId) {
@@ -324,11 +341,16 @@ Rules:
       setShowApproveModal(true);
     } catch (e: any) {
       console.log('READLABEL ERROR:', e?.message);
-      addMsg('agent', e.message?.includes('API key') ? 'AI is not configured. Add EXPO_PUBLIC_GROQ_API_KEY to .env and restart the app.' : `I could not read this label. AI error: ${e?.message || e}`, undefined, true);
-      setLastParsed({ name: '', imageUri: uri, detectedText: '' });
-      setEditName(''); setEditSize(''); setEditExpiry(''); setEditBatch(''); setEditSupplier('');
-      setEditPrice('0'); setEditCost('0');
-      setShowApproveModal(true);
+      if (appendMode && lastParsedRef.current) {
+        addMsg('agent', `2nd photo could not be read: ${e?.message || e}. Your 1st photo details are still here - try again or type expiry manually.`, undefined, true);
+        setShowApproveModal(true);
+      } else {
+        addMsg('agent', `I could not read this label. AI error: ${e?.message || e}`, undefined, true);
+        setLastParsed({ name: '', imageUri: uri, detectedText: '' });
+        setEditName(''); setEditSize(''); setEditExpiry(''); setEditBatch(''); setEditSupplier('');
+        setEditPrice('0'); setEditCost('0');
+        setShowApproveModal(true);
+      }
     } finally {
       setOcrLoading(false);
     }
@@ -348,87 +370,8 @@ Rules:
       setCurrencySymbol(symbol);
       if (!orgId) { addMsg('agent', 'Please log in again to use SmartStock Agent.', undefined, true); return; }
       const items = await getInventory(orgId);
-      const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const startOfYesterday = new Date(startOfToday); startOfYesterday.setDate(startOfToday.getDate() - 1);
-      const in7 = new Date(); in7.setDate(now.getDate() + 7);
-      const in30 = new Date(); in30.setDate(now.getDate() + 30);
-      const in7End = new Date(in7); in7End.setHours(23, 59, 59, 999);
-      const byDate = (d: any) => d ? new Date(d) : null;
-      const isYesterday = (p: any) => { const d = byDate(p.expiry_date); return d && d >= startOfYesterday && d < startOfToday; };
-      const isToday = (p: any) => { const d = byDate(p.expiry_date); return d && d >= startOfToday && d < new Date(startOfToday.getTime() + 86400000); };
-      const expiring7 = items.filter((p: any) => { const d = byDate(p.expiry_date); return d && d >= now && d <= in7End; });
-      const expiring30 = items.filter((p: any) => { const d = byDate(p.expiry_date); return d && d >= now && d <= in30; });
-      const expired = items.filter((p: any) => { const d = byDate(p.expiry_date); return d && d < now; });
-      const expiredYesterday = items.filter(isYesterday);
-      const expiredToday = items.filter(isToday);
-      const lowStock = items.filter((p: any) => (p.total_stock || 0) <= (p.safety_stock || 10));
-      const val = (list: any[]) => list.reduce((a, p) => a + (Number(p.total_stock || 0) * Number(p.cost || 0)), 0);
-      const priceVal = (list: any[]) => list.reduce((a, p) => a + (Number(p.total_stock || 0) * Number(p.price || 0)), 0);
-      const qty = (list: any[]) => list.reduce((a, p) => a + Number(p.total_stock || 0), 0);
-      const lowerWhy = text.toLowerCase();
-      if (lowerWhy.includes('why did it fail') || lowerWhy.includes('why did it') || lowerWhy.includes('why fail') || lowerWhy.includes('fail again')) {
-        addMsg('agent', `It failed before because the app was trying to use a model Google had shut down. I have now updated it to use Groq, with Gemini as backup. Please try your last question again - type it, or tap the mic and speak it.`, undefined, true);
-        return;
-      }
-      const lower = text.toLowerCase();
-      const isExpiryQ = (lower.includes('expir') || lower.includes('yesterday') || lower.includes('today') || lower.includes('tomorrow') || lower.includes('7 days') || lower.includes('30 days')) && !lower.includes('record') && !lower.includes('throw') && !lower.includes('add') && !lower.includes('register');
-      if (isExpiryQ) {
-        let reply = '';
-        if (lower.includes('yesterday')) {
-          reply = expiredYesterday.length === 0
-            ? `Good news - no products expired yesterday (${formatDate(startOfYesterday)}).`
-            : `Yesterday (${formatDate(startOfYesterday)}), ${expiredYesterday.length} product(s) expired, ${qty(expiredYesterday)} units total. Total cost value: ${symbol}${val(expiredYesterday).toLocaleString('en-GB')}. Total selling value: ${symbol}${priceVal(expiredYesterday).toLocaleString('en-GB')}.\n\n${expiredYesterday.map((p: any) => `- ${p.name}: ${p.total_stock} units x ${symbol}${p.cost} = ${symbol}${(Number(p.total_stock || 0) * Number(p.cost || 0)).toLocaleString('en-GB')}`).join('\n')}`;
-        } else if (lower.includes('today') && !lower.includes('7 days') && !lower.includes('30 days')) {
-          reply = expiredToday.length === 0
-            ? `No products expired today (${formatDate(now)}).`
-            : `Today, ${expiredToday.length} product(s) expired, ${qty(expiredToday)} units, total cost value ${symbol}${val(expiredToday).toLocaleString('en-GB')}.\n${expiredToday.map((p: any) => `- ${p.name}: ${p.total_stock} units`).join('\n')}`;
-        } else if (lower.includes('7 days')) {
-          reply = expiring7.length === 0
-            ? `Nothing expires in the next 7 days.`
-            : `In the next 7 days, ${expiring7.length} product(s) expire, ${qty(expiring7)} units, total cost value ${symbol}${val(expiring7).toLocaleString('en-GB')}.\n${expiring7.map((p: any) => `- ${p.name}: Exp ${formatDate(p.expiry_date)}, ${p.total_stock} units`).join('\n')}`;
-        } else if (lower.includes('30 days')) {
-          reply = `In the next 30 days, ${expiring30.length} product(s) expire, ${qty(expiring30)} units, total cost value ${symbol}${val(expiring30).toLocaleString('en-GB')}.\n${expiring30.map((p: any) => `- ${p.name}: Exp ${formatDate(p.expiry_date)}, ${p.total_stock} units`).join('\n') || 'None.'}`;
-        } else {
-          reply = `Expired so far: ${expired.length} products, ${qty(expired)} units, total cost value ${symbol}${val(expired).toLocaleString('en-GB')}.\nExpiring in 7 days: ${expiring7.length} products, ${qty(expiring7)} units.\nExpiring in 30 days: ${expiring30.length} products, ${qty(expiring30)} units.`;
-        }
-        addMsg('agent', reply, undefined, true);
-        return;
-      }
-      const inventorySummary = `Today is ${formatDate(now)}. Yesterday was ${formatDate(startOfYesterday)}.
-Inventory: ${items.length} products. Total stock value (at cost): ${symbol}${val(items).toLocaleString('en-GB')}. Total stock value (at selling price): ${symbol}${priceVal(items).toLocaleString('en-GB')}.
-EXPIRED YESTERDAY (${formatDate(startOfYesterday)}): ${expiredYesterday.length} products, ${qty(expiredYesterday)} units total, total cost value ${symbol}${val(expiredYesterday).toLocaleString('en-GB')}, total selling value ${symbol}${priceVal(expiredYesterday).toLocaleString('en-GB')}. List: ${expiredYesterday.map((p: any) => `${p.name} - ${p.total_stock} units x ${symbol}${p.cost} cost = ${symbol}${(Number(p.total_stock || 0) * Number(p.cost || 0)).toLocaleString('en-GB')}`).join('; ') || 'None'}.
-EXPIRED TODAY: ${expiredToday.length} products, ${qty(expiredToday)} units, cost value ${symbol}${val(expiredToday).toLocaleString('en-GB')}. List: ${expiredToday.map((p: any) => `${p.name} (${p.total_stock} units)`).join('; ') || 'None'}.
-ALL EXPIRED (before today): ${expired.length} products, ${qty(expired)} units, cost value ${symbol}${val(expired).toLocaleString('en-GB')}. List: ${expired.map((p: any) => `${p.name} - Exp ${formatDate(p.expiry_date)} - ${p.total_stock} units`).join('; ') || 'None'}.
-EXPIRING IN 7 DAYS: ${expiring7.length} products, ${qty(expiring7)} units, cost value ${symbol}${val(expiring7).toLocaleString('en-GB')}. List: ${expiring7.map((p: any) => `${p.name} (Exp ${formatDate(p.expiry_date)}, ${p.total_stock} units)`).join('; ') || 'None'}.
-EXPIRING IN 30 DAYS: ${expiring30.length} products, ${qty(expiring30)} units, cost value ${symbol}${val(expiring30).toLocaleString('en-GB')}.
-LOW STOCK: ${lowStock.map((p: any) => `${p.name} (${p.total_stock} units)`).join('; ') || 'None'}.
-TOP 20 PRODUCTS: ${items.slice(0, 20).map((p: any) => `${p.name} | Stock ${p.total_stock} | Price ${symbol}${p.price} | Cost ${symbol}${p.cost} | Expiry ${p.expiry_date ? formatDate(p.expiry_date) : 'Not set'} | Supplier ${p.supplier || 'Not set'}`).join('\n')}`;
-      let historyText = '';
-      try {
-        const hq = query(collection(db, 'expiry_history'), where('org_id', '==', orgId));
-        const hsnap = await getDocs(hq);
-        const hlist = hsnap.docs.map(d => d.data() as any);
-        const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-        const yearKey = `${now.getFullYear()}`;
-        const sum = (list: any[]) => list.reduce((a, r) => a + Number(r.total_value || (Number(r.qty_expired || 0) * Number(r.unit_cost || 0))), 0);
-        const mList = hlist.filter(r => String(r.disposed_at || '').startsWith(monthKey));
-        const yList = hlist.filter(r => String(r.disposed_at || '').startsWith(yearKey));
-        historyText = `Disposals this month (${monthKey}): ${mList.length} entries, total disposed value ${symbol}${sum(mList).toLocaleString('en-GB')}. This year: ${yList.length} entries, ${symbol}${sum(yList).toLocaleString('en-GB')}. Recent: ${hlist.slice(0, 10).map(r => `${r.productName || r.product_name} - ${r.qty_expired} units - ${r.action} - ${symbol}${Number(r.total_value || 0).toLocaleString('en-GB')} - ${r.disposed_at}`).join('; ')}`;
-      } catch { historyText = 'Disposal history unavailable.'; }
-      const prompt = `You are SmartStock Agent, a professional inventory assistant. Answer in clear, professional English. No emojis. No mention of databases, collections, or APIs. Use currency ${symbol} and dates like 18 Nov 2026.
-LIVE INVENTORY (use ONLY this, never invent products):
-${inventorySummary}
-DISPOSAL HISTORY:
-${historyText}
-USER: "${text}"
-Instructions:
-- If user asks about expiry, expiring, expired, low stock, stock level, disposal totals: answer from LIVE data above.
-- If user asks to RECORD a disposal / mark expired / throw away / exchange / replace: return ONLY JSON: {"intent":"recordDisposal","productName":"", "qty":0, "action":"exchanged|replaced|thrown_away", "supplier":"", "notes":""}. Infer product by name match. If product or qty missing, ask for it in plain text, do not return JSON.
-- If user asks to ADD / REGISTER a new product: return ONLY JSON: {"intent":"addProduct","name":"", "qty":1, "price":0, "cost":0, "expiryDate":"YYYY-MM-DD or empty", "size":"", "supplier":"", "barcode":""}. If name missing, ask in plain text.
-- If user asks to FIND a product: answer with its stock, price, expiry, supplier from LIVE data.
-- Otherwise answer helpfully in plain text, max 4 sentences, then offer a next step.`;
-      const raw = await callGroq(prompt);
+      const agentRes = await callBackendAgent(text, msgs, 'chat', undefined, forceWebSearch);
+      const raw = agentRes.reply;
       const trimmed = raw.trim();
       let actionJson: any = null;
       if (trimmed.startsWith('{') && trimmed.includes('"intent"')) {
@@ -441,13 +384,13 @@ Instructions:
         } else {
           const total = Number(actionJson.qty) * Number(match.cost || 0);
           setPendingAction({ kind: 'recordDisposal', data: { product: match, qty: Number(actionJson.qty), action: actionJson.action || 'thrown_away', supplier: actionJson.supplier || '', notes: actionJson.notes || '', total } });
+          setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
           setShowConfirmModal(true);
-          addMsg('agent', `Ready to record: ${actionJson.qty} x ${match.name} as ${actionJson.action === 'exchanged' ? 'Exchanged' : actionJson.action === 'replaced' ? 'Replaced' : 'Thrown Away'}. Total value: ${symbol}${total.toLocaleString('en-GB')}. Please confirm below.`, undefined, true);
+          addMsg('agent', `Ready to record: ${actionJson.qty} x ${match.name} as ${actionJson.action === 'exchanged' ? 'Exchanged' : actionJson.action === 'replaced' ? 'Replaced' : 'Thrown Away'}. Total value: ${symbol}${total.toLocaleString('en-GB')}. Type your full name below to approve.`, undefined, true);
         }
         return;
       }
       if (actionJson?.intent === 'addProduct') {
-        // Price memory for chat-add too
         const existing = items.find((p: any) => norm(p.name) === norm(actionJson.name) || (actionJson.barcode && norm(p.barcode) === norm(actionJson.barcode)));
         const price = Number(actionJson.price) > 0 ? Number(actionJson.price) : Number(existing?.price || 0);
         const cost = Number(actionJson.cost) > 0 ? Number(actionJson.cost) : Number(existing?.cost || 0);
@@ -457,14 +400,18 @@ Instructions:
         setEditExpiry(toISODate(merged.expiryDate || '')); setEditSupplier(merged.supplier || '');
         setEditPrice(String(price)); setEditCost(String(cost));
         setDuplicateInfo(existing || null); setAllowDuplicate(false); setNoExpiry(false);
+        setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
         setShowConfirmModal(true);
-        addMsg('agent', `Ready to add: ${merged.name}${merged.qty ? `, ${merged.qty} units` : ''}${merged.expiryDate ? `, Expiry: ${formatDate(toISODate(merged.expiryDate))}` : ''}${existing ? ` - Note: already in stock (${existing.total_stock} units). Check before confirming.` : ''}. Please confirm below.`, undefined, true);
+        addMsg('agent', `Ready to add: ${merged.name}${merged.qty ? `, ${merged.qty} units` : ''}${merged.expiryDate ? `, Expiry: ${formatDate(toISODate(merged.expiryDate))}` : ''}${existing ? ` - Note: already in stock (${existing.total_stock} units). Check before confirming.` : ''}. Type your full name below to approve.`, undefined, true);
         return;
       }
-      addMsg('agent', raw.trim() || 'I could not understand that. Please try again.', undefined, true);
+      addMsg('agent', raw.trim() || 'I could not understand that. Please try again.', undefined, true, {
+        usedWebSearch: agentRes.usedWebSearch,
+        sources: agentRes.sources,
+      });
     } catch (e: any) {
       console.log('HANDLESEND ERROR:', e?.message);
-      addMsg('agent', e.message?.includes('API key') ? 'AI is not configured. Add EXPO_PUBLIC_GROQ_API_KEY to .env and restart the app.' : `I could not process that. Real error: ${e?.message || e}`, undefined, true);
+      addMsg('agent', `I could not process that. Real error: ${e?.message || e}`, undefined, true);
     } finally {
       setChatLoading(false);
     }
@@ -472,6 +419,9 @@ Instructions:
 
   const executePendingAction = async () => {
     if (!pendingAction) return;
+    // HISTORY: approval name is REQUIRED for chat actions too
+    const approvedByName = pendingApprovalName.trim();
+    if (!approvedByName) { Alert.alert('Approval required', 'Type your full name to approve this action.'); return; }
     setSaving(true);
     try {
       const session = await getAuthSession();
@@ -487,10 +437,13 @@ Instructions:
           unit_price: product.price || 0, expiry_date: product.expiry_date || '',
           disposed_at: new Date().toISOString().slice(0, 10), action, notes,
           branches: product.branches || [{ branch: 'Main Warehouse', quantity: product.total_stock || 0 }],
-        });
+          approved_by_name: approvedByName,
+          receiver_name: pendingReceiverName.trim() || approvedByName,
+          receiver_branch: pendingReceiverBranch.trim() || 'Main Warehouse',
+          registered_by_name: approvedByName,
+        } as any);
         if (!res.success) throw new Error(res.error || 'Could not record disposal.');
-        await logProductHistory(orgId, { action: 'DISPOSED', productName: product.name, sku: product.sku, details: `Agent: Disposed ${qty} as ${action}` });
-        addMsg('agent', `Confirmed. ${qty} x ${product.name} recorded as ${action === 'exchanged' ? 'Exchanged' : action === 'replaced' ? 'Replaced' : 'Thrown Away'}.`, undefined, true);
+        addMsg('agent', `Confirmed. ${qty} x ${product.name} recorded as ${action === 'exchanged' ? 'Exchanged' : action === 'replaced' ? 'Replaced' : 'Thrown Away'}. Approved by: ${approvedByName}`, undefined, true);
       } else {
         const d = pendingAction.data;
         if ((Number(d.price) || 0) <= 0) { Alert.alert('Selling price required', 'Enter a selling price above 0 before confirming.'); setSaving(false); return; }
@@ -504,9 +457,14 @@ Instructions:
           item_size: d.size || '', quantity: Number(d.qty) || 1, category: 'General',
           price: Number(d.price) || 0, cost: Number(d.cost) || 0, safety_stock: 10,
           image_url: null, expiry_date: d.expiryDate ? toISODate(d.expiryDate) : undefined,
+          supplier: d.supplier || undefined, batch_no: d.batchNo || undefined,
+          receiver_name: pendingReceiverName.trim() || approvedByName,
+          receiver_branch: pendingReceiverBranch.trim() || 'Main Warehouse',
+          registered_by_name: approvedByName,
+          approved_by_name: approvedByName,
         } as any);
         if (!result.success) throw new Error(result.error || 'Could not add product.');
-        addMsg('agent', `Confirmed. "${d.name}" has been added to inventory.`, undefined, true);
+        addMsg('agent', `Confirmed. "${d.name}" has been added to inventory. Approved by: ${approvedByName}`, undefined, true);
       }
       setShowConfirmModal(false); setPendingAction(null); resetApproveState();
     } catch (err: any) { Alert.alert('Action failed', err?.message || 'Please try again.'); }
@@ -546,10 +504,9 @@ Instructions:
         const session = await getAuthSession();
         const orgId = session?.user?.org_id;
         if (orgId) {
-          const q = query(collection(db, 'products'), where('org_id', '==', orgId), where('barcode', '==', cleanData));
-          const snap = await getDocs(q);
-          if (!snap.empty) {
-            const prod = snap.docs[0].data();
+          const all = await getInventory(orgId);
+          const prod = all.find((p: any) => String(p.barcode || '') === cleanData || String(p.sku || '').toUpperCase() === cleanData.toUpperCase());
+          if (prod) {
             addMsg('agent', `Found in inventory:\n${prod.name}\nSKU: ${prod.sku}\nPrice: ${currencySymbol}${prod.price || 0}\nStock: ${prod.total_stock ?? 'Not available'}\nExpiry: ${prod.expiry_date ? formatDate(prod.expiry_date) : 'Not set'}`, undefined, true);
             setTimeout(() => { scannedRef.current = false; }, 1000);
             return;
@@ -566,6 +523,7 @@ Instructions:
     })();
   };
 
+  // Review & Approve: validate -> open approval-name popup -> doHandleApproveAndRegister(name)
   const handleApproveAndRegister = async () => {
     if (!editName.trim()) { setNameError(true); Alert.alert('Product name required', 'Enter the product name.'); return; }
     setNameError(false);
@@ -581,6 +539,11 @@ Instructions:
       ]);
       return;
     }
+    setApprovalName('');
+    setShowNameApprovalModal(true);
+  };
+
+  const doHandleApproveAndRegister = async (approvedByName: string) => {
     setSaving(true);
     try {
       const session = await getAuthSession();
@@ -588,15 +551,23 @@ Instructions:
       const orgId = user?.org_id;
       if (!orgId || !user) { Alert.alert('Login required', 'Please log in again to register products.'); router.replace('/phone-login'); return; }
       const barcode = lastParsed?.barcode || await generateUniqueBarcode(orgId);
+      const rawImages = lastParsed?.images?.length ? lastParsed.images : (lastParsed?.imageUri ? [lastParsed.imageUri] : []);
+      const sku = `SKU-${Date.now()}`;
+      const images = await uploadProductImagesToStorage(orgId, sku, rawImages);
       const result = await addProduct({
-        org_id: orgId, name: editName.trim(), sku: `SKU-${Date.now()}`, barcode,
+        org_id: orgId, name: editName.trim(), sku, barcode,
         item_size: editSize || '', quantity: parseInt(editQty) || 1, category: 'General',
         price: parseFloat(editPrice) || 0, cost: parseFloat(editCost) || 0, safety_stock: 10,
-        image_url: lastParsed?.imageUri || null, expiry_date: editExpiry ? toISODate(editExpiry) : undefined,
+        image_url: images[0] || null, images, expiry_date: editExpiry ? toISODate(editExpiry) : undefined,
         supplier: editSupplier || undefined, batch_no: editBatch || undefined,
+        receiver_name: editReceiverName.trim() || approvedByName,
+        receiver_branch: editReceiverBranch.trim() || 'Main Warehouse',
+        registered_by_name: approvedByName,
+        approved_by_name: approvedByName,
       } as any);
       if (!result.success) throw new Error(result.error || 'Failed to save product');
-      addMsg('agent', `Registered "${editName}"${editExpiry ? `, Expiry: ${formatDate(toISODate(editExpiry))}` : ' (no expiry on label)'}.`, undefined, true);
+      addMsg('agent', `Registered "${editName}"${editExpiry ? `, Expiry: ${formatDate(toISODate(editExpiry))}` : ' (no expiry on label)'}. Supplier: ${editSupplier || '-'}. Received by: ${editReceiverName.trim() || approvedByName} (${editReceiverBranch.trim() || 'Main Warehouse'}). Approved by: ${approvedByName}.`, undefined, true);
+      setShowNameApprovalModal(false);
       setShowApproveModal(false); setEditName(''); setEditQty('1'); setEditSize(''); setEditExpiry(''); setEditBatch(''); setEditSupplier(''); setEditPrice('0'); setEditCost('0'); setLastParsed(null);
       resetApproveState();
     } catch (err: any) { Alert.alert('Registration failed', err?.message || 'Please try again.'); }
@@ -620,16 +591,46 @@ Instructions:
       <ScrollView ref={chatScrollRef} style={styles.chat} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
         {msgs.map((m, i) => (
           <TouchableOpacity key={i} onPress={() => m.role === 'agent' && speak(m.text)} style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}>
+            {m.usedWebSearch ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 6 }}>
+                <Ionicons name="globe-outline" size={12} color="#10B981" />
+                <Text style={{ color: '#10B981', fontSize: 10, fontWeight: '800' }}>WEB RESEARCHED</Text>
+              </View>
+            ) : null}
             {m.image ? <Image source={{ uri: m.image }} style={{ width: '100%', height: 160, borderRadius: 10, marginBottom: 8 }} /> : null}
             <Text style={styles.bubbleText}>{m.text}</Text>
+            {m.sources && m.sources.length > 0 ? (
+              <View style={{ marginTop: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
+                <Text style={{ color: '#8AA99B', fontSize: 10, fontWeight: '700', marginBottom: 4 }}>Sources:</Text>
+                {m.sources.slice(0, 3).map((src, idx) => (
+                  <TouchableOpacity key={idx} onPress={() => Linking.openURL(src.url).catch(() => {})}>
+                    <Text style={{ color: '#93C5FD', fontSize: 11, textDecorationLine: 'underline', marginBottom: 2 }} numberOfLines={1}>
+                      {src.title || src.url}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            ) : null}
             <Text style={{ color: '#8AA99B', fontSize: 10, marginTop: 6, textAlign: 'right' }}>{m.time}</Text>
           </TouchableOpacity>
         ))}
         {(ocrLoading || chatLoading) && <View style={[styles.bubble, styles.agentBubble]}><ActivityIndicator color="#FDF6E9" /><Text style={styles.bubbleText}>{ocrLoading ? 'Reading label...' : 'Thinking...'}</Text></View>}
       </ScrollView>
+      <View style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 12, paddingVertical: 6, backgroundColor: '#0F241D' }}>
+        <TouchableOpacity onPress={() => setForceWebSearch(v => !v)} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: forceWebSearch ? '#10B981' : '#1E3A30', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 14 }}>
+          <Ionicons name="globe-outline" size={13} color={forceWebSearch ? '#0B3B2E' : '#FDF6E9'} />
+          <Text style={{ color: forceWebSearch ? '#0B3B2E' : '#FDF6E9', fontSize: 11, fontWeight: '700' }}>{forceWebSearch ? 'Web Search: ON' : 'Web Search: Auto'}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => handleSend('What is the current USD to NGN exchange rate today?')} style={{ backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 14 }}>
+          <Text style={{ color: '#FDF6E9', fontSize: 11, fontWeight: '600' }}>USD/NGN Rate</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => handleSend('What items expire in the next 7 days?')} style={{ backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 14 }}>
+          <Text style={{ color: '#FDF6E9', fontSize: 11, fontWeight: '600' }}>Expiring Soon</Text>
+        </TouchableOpacity>
+      </View>
       <View style={styles.inputBar}>
-        <TouchableOpacity onPress={pickImageFromGallery} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
-        <TouchableOpacity onPress={pickImageFromCamera} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
+        <TouchableOpacity onPress={() => pickImageFromGallery(false)} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
+        <TouchableOpacity onPress={() => pickImageFromCamera(false)} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={handleBottomScanMe} style={styles.scanBtn}><Ionicons name="barcode-outline" size={16} color="#0B3B2E" /><Text style={{ color: '#0B3B2E', fontSize: 8, fontWeight: '800' }}>SCAN</Text></TouchableOpacity>
         <TouchableOpacity onPress={startListening} style={[styles.iconBtn, listening && { backgroundColor: '#EF4444' }]}><Ionicons name={listening ? 'stop-outline' : 'mic-outline'} size={20} color="#FDF6E9" /></TouchableOpacity>
         <TextInput value={input} onChangeText={setInput} placeholder="Type a message..." placeholderTextColor="#8AA99B" style={styles.input} onSubmitEditing={() => handleSend()} returnKeyType="send" />
@@ -679,9 +680,16 @@ Instructions:
                 <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>Price: {currencySymbol}{pendingAction.data.price}  •  Cost: {currencySymbol}{pendingAction.data.cost}</Text>
               </View>
             ) : null}
+            <Text style={styles.label}>Receiver Name (who received from vendor)</Text>
+            <TextInput value={pendingReceiverName} onChangeText={setPendingReceiverName} style={styles.editInput} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" />
+            <Text style={styles.label}>Receiver Branch</Text>
+            <TextInput value={pendingReceiverBranch} onChangeText={setPendingReceiverBranch} style={styles.editInput} placeholder="Main Warehouse" placeholderTextColor="#8AA99B" />
+            <Text style={styles.label}>TYPE YOUR FULL NAME TO APPROVE *</Text>
+            <TextInput value={pendingApprovalName} onChangeText={setPendingApprovalName} style={styles.editInput} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" autoCapitalize="words" />
+            {!pendingApprovalName.trim() ? <Text style={{ color: '#FCA5A5', fontSize: 12, marginTop: 6 }}>You must type your full name. The action will not run without it.</Text> : null}
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 20 }}>
               <TouchableOpacity onPress={() => { setShowConfirmModal(false); setPendingAction(null); resetApproveState(); }} style={[styles.primaryBtn, { flex: 1, backgroundColor: '#1E3A30' }]}><Text style={styles.primaryText}>Cancel</Text></TouchableOpacity>
-              <TouchableOpacity onPress={executePendingAction} style={[styles.primaryBtn, { flex: 1, backgroundColor: '#0B3B2E' }]} disabled={saving}>{saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Confirm</Text>}</TouchableOpacity>
+              <TouchableOpacity onPress={executePendingAction} style={[styles.primaryBtn, { flex: 1, backgroundColor: pendingApprovalName.trim() ? '#0B3B2E' : '#334155' }]} disabled={saving || !pendingApprovalName.trim()}>{saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Confirm</Text>}</TouchableOpacity>
             </View>
           </View>
         </View>
@@ -692,8 +700,24 @@ Instructions:
           <View style={styles.modal}>
             <ScrollView showsVerticalScrollIndicator={false}>
               <Text style={{ color: '#fff', fontSize: 18, fontWeight: '800' }}>Review & Approve</Text>
-              <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 6 }}>Check the details read from the label, then approve to save.</Text>
-              {lastParsed?.imageUri ? <Image source={{ uri: lastParsed.imageUri }} style={{ width: '100%', height: 150, borderRadius: 10, marginTop: 12 }} /> : null}
+              <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 6 }}>Check the details read from the label, or scan another side before approving.</Text>
+              {(lastParsed?.images?.length || lastParsed?.imageUri) ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 12 }} contentContainerStyle={{ gap: 8 }}>
+                  {(lastParsed?.images?.length ? lastParsed.images : [lastParsed?.imageUri!]).map((imgUri, idx) => (
+                    <Image key={`${imgUri}_${idx}`} source={{ uri: imgUri }} style={{ width: 130, height: 130, borderRadius: 10 }} />
+                  ))}
+                </ScrollView>
+              ) : null}
+              {(!lastParsed?.images || lastParsed.images.length < 4) && (
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <TouchableOpacity onPress={() => pickImageFromCamera(true)} style={[styles.primaryBtn, { flex: 1, backgroundColor: '#1E3A30', paddingVertical: 10, borderWidth: 1, borderColor: '#2A4A3E' }]}>
+                    <Text style={{ color: '#FDF6E9', fontSize: 12, fontWeight: '700' }}>+ Snap Back/Expiry Side</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => pickImageFromGallery(true)} style={[styles.primaryBtn, { flex: 1, backgroundColor: '#1E3A30', paddingVertical: 10, borderWidth: 1, borderColor: '#2A4A3E' }]}>
+                    <Text style={{ color: '#FDF6E9', fontSize: 12, fontWeight: '700' }}>+ Add Photo</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
               {duplicateInfo ? (
                 <View style={{ backgroundColor: '#7F1D1D', borderRadius: 12, padding: 12, marginTop: 12 }}>
                   <Text style={{ color: '#FECACA', fontWeight: '800' }}>⚠️ Already in stock - check before approving</Text>
@@ -715,6 +739,8 @@ Instructions:
               {!editExpiry.trim() && !noExpiry ? <Text style={{ color: '#FCA5A5', fontSize: 12, marginTop: 6 }}>Enter expiry date or tick the box above, or Approve will be blocked.</Text> : null}
               <Text style={styles.label}>Batch No</Text><TextInput value={editBatch} onChangeText={setEditBatch} style={styles.editInput} placeholder="e.g. F 0002" placeholderTextColor="#8AA99B" />
               <Text style={styles.label}>Supplier</Text><TextInput value={editSupplier} onChangeText={setEditSupplier} style={styles.editInput} placeholder="Supplier name" placeholderTextColor="#8AA99B" />
+              <Text style={styles.label}>Receiver Name (who received from vendor)</Text><TextInput value={editReceiverName} onChangeText={setEditReceiverName} style={styles.editInput} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" />
+              <Text style={styles.label}>Receiver Branch (branch that received it)</Text><TextInput value={editReceiverBranch} onChangeText={setEditReceiverBranch} style={styles.editInput} placeholder="Main Warehouse" placeholderTextColor="#8AA99B" />
               <Text style={styles.label}>Selling Price *</Text><TextInput value={editPrice} onChangeText={(t) => { setEditPrice(t); if ((parseFloat(t) || 0) > 0) setPriceError(false); }} keyboardType="numeric" style={[styles.editInput, priceError ? { borderColor: '#EF4444', borderWidth: 2 } : {}]} placeholder="0" placeholderTextColor="#8AA99B" />
               {(parseFloat(editPrice) || 0) <= 0 ? <Text style={{ color: '#FCA5A5', fontSize: 12, marginTop: 6 }}>Selling price cannot be 0. Enter price or Approve will be blocked.</Text> : null}
               <Text style={styles.label}>Cost Price</Text><TextInput value={editCost} onChangeText={setEditCost} keyboardType="numeric" style={styles.editInput} placeholder="0" placeholderTextColor="#8AA99B" />
@@ -723,6 +749,23 @@ Instructions:
                 <TouchableOpacity onPress={handleApproveAndRegister} style={[styles.primaryBtn, { flex: 1, backgroundColor: editName.trim() ? '#0B3B2E' : '#334155' }]} disabled={saving}>{saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Approve</Text>}</TouchableOpacity>
               </View>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* APPROVAL-NAME POPUP - shown after Review & Approve, before registration */}
+      <Modal visible={showNameApprovalModal} transparent animationType="slide" onRequestClose={() => setShowNameApprovalModal(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modal, { justifyContent: 'flex-start' }]}>
+            <Text style={{ color: '#fff', fontSize: 18, fontWeight: '800' }}>Approve Registration</Text>
+            <Text style={{ color: '#8AA99B', fontSize: 13, marginTop: 6 }}>{editName.trim()} • Qty {editQty} • Supplier: {editSupplier || '-'} • Batch: {editBatch || '-'} • Received by: {editReceiverName.trim() || '(will use approval name)'} ({editReceiverBranch.trim() || 'Main Warehouse'})</Text>
+            <Text style={styles.label}>TYPE YOUR FULL NAME TO APPROVE *</Text>
+            <TextInput value={approvalName} onChangeText={setApprovalName} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" style={styles.editInput} autoCapitalize="words" />
+            {!approvalName.trim() ? <Text style={{ color: '#FCA5A5', fontSize: 12, marginTop: 6 }}>You must type your full name. Registration will not run without it, and this name will be recorded in history as registered-by + approved-by.</Text> : null}
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 20 }}>
+              <TouchableOpacity onPress={() => setShowNameApprovalModal(false)} style={[styles.primaryBtn, { flex: 1, backgroundColor: '#1E3A30' }]}><Text style={styles.primaryText}>Back</Text></TouchableOpacity>
+              <TouchableOpacity onPress={() => doHandleApproveAndRegister(approvalName.trim())} disabled={!approvalName.trim() || saving} style={[styles.primaryBtn, { flex: 1, backgroundColor: approvalName.trim() ? '#F59E0B' : '#334155' }]}>{saving ? <ActivityIndicator color="#000" /> : <Text style={[styles.primaryText, { color: '#000' }]}>Confirm with Name</Text>}</TouchableOpacity>
+            </View>
           </View>
         </View>
       </Modal>

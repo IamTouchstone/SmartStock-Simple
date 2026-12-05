@@ -1,0 +1,1 @@
+module.exports = { preset: 'jest-expo', testEnvironment: 'node', transform: { '^.+\\\\.tsx?$': 'babel-jest', }, };

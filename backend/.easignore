@@ -1,0 +1,12 @@
+backend/
+android/
+android_sdk/
+.gradle/
+.gradle_local/
+.expo/
+AUDIT-REPORT/
+DELIVERY/
+store_assets_v1.0.1/
+temp/
+t/
+*.apk

@@ -5,6 +5,7 @@ import { useRouter } from 'expo-router';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession, generateUniqueBarcode, addProduct } from '../../services/inventoryService';
+import { addToOutbox } from '../../services/localDb';
 
 export default function AddRequestScreen() {
   const router = useRouter();
@@ -48,14 +49,12 @@ export default function AddRequestScreen() {
     setScannerVisible(false);
     if (!data) return;
     const trimmed = data.trim();
-    // If barcode is numeric, treat as barcode. Otherwise treat as scanned name/code.
     if (/^\d+$/.test(trimmed)) {
       setBarcode(trimmed);
     } else {
       setBarcode(trimmed);
       if (!productName.trim()) setProductName(trimmed);
     }
-    // If product name is still empty, let user type it - Scan does not block Type
     if (!productName.trim()) {
       Alert.alert('Scanned', `Barcode: ${trimmed}\nType the product name below if needed.`);
     }
@@ -71,37 +70,59 @@ export default function AddRequestScreen() {
 
   const handleSave = async () => {
     if (saving) return;
-    if (!productName.trim()) return Alert.alert('Enter product name');
-    if (!customerName.trim()) return Alert.alert('Enter customer name');
+    const cleanProduct = productName.trim();
+    const cleanCustomer = customerName.trim();
+    const cleanDescription = description.trim();
+    if (!cleanProduct) return Alert.alert('Enter product name');
+    if (!cleanCustomer) return Alert.alert('Enter customer name');
     if (!orgId) return Alert.alert('Not Logged In', 'Please log in again.');
     setSaving(true);
     try {
-      const sku = `${productName.replace(/[^A-Z0-9]/gi, '').substring(0, 4).toUpperCase()}-${barcode.slice(-4)}`;
-      const res = await Promise.race([
-        addProduct({
-          sku,
-          name: productName,
-          item_size: '',
-          category: 'Customer Request',
-          price: 0, cost: 0, quantity: 0,
-          branch: 'Main Warehouse',
-          org_id: orgId,
-          barcode,
-          expiry_date: null,
-          safety_stock: 10,
-          sales_count: 0,
-          image_url: null,
-          customer_requested: true,
-          customer_name: customerName,
-          customer_description: description,
-          market_dates: marketDates,
-        } as any),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Save timed out after 15s. Check internet / Firestore rules.')), 15000)),
-      ]);
-      if (res.success) {
-        Alert.alert('Saved', `${productName} requested by ${customerName}`, [
-          { text: 'View Requests', onPress: () => router.replace('/(tabs)/requests') },
+      const sku = `${cleanProduct.replace(/[^A-Z0-9]/gi, '').substring(0, 4).toUpperCase()}-${barcode.slice(-4)}`;
+      const clientId = `req-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const payload: any = {
+        sku,
+        name: cleanProduct,
+        item_size: '',
+        category: 'Customer Request',
+        price: 0, cost: 0, quantity: 0,
+        branch: 'Main Warehouse',
+        org_id: orgId,
+        barcode,
+        expiry_date: null,
+        safety_stock: 10,
+        sales_count: 0,
+        image_url: null,
+        customer_requested: true,
+        customer_name: cleanCustomer,
+        customer_description: cleanDescription,
+        market_dates: marketDates,
+        clientId,
+      };
+
+      let res: any;
+      try {
+        res = await Promise.race([
+          addProduct(payload),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Save timed out after 15s. Check internet / Vercel backend.')), 15000)
+          ),
         ]);
+      } catch (e) {
+        await addToOutbox(orgId, '/api/inventory/add', payload, clientId);
+        res = { success: true, offline: true, sku };
+      }
+
+      if (res.success) {
+        if (res.offline) {
+          Alert.alert('Saved Offline', `${cleanProduct} requested by ${cleanCustomer}\nWill sync when back online.`, [
+            { text: 'View Requests', onPress: () => router.replace('/(tabs)/requests') },
+          ]);
+        } else {
+          Alert.alert('Saved', `${cleanProduct} requested by ${cleanCustomer}`, [
+            { text: 'View Requests', onPress: () => router.replace('/(tabs)/requests') },
+          ]);
+        }
       } else {
         Alert.alert('Error', res.error || 'Failed to save request.');
       }

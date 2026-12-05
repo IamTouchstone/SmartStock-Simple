@@ -8,43 +8,10 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { parseExpiryFromText } from '../../services/expiryParser';
+import { scanExpiryFromImage } from '../../services/visionExpiryService';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { addProduct, getAuthSession, generateUniqueBarcode } from '../../services/inventoryService';
-import { logProductHistory } from '../../services/historyService';
-import { getStorage, ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-
-function extractJson(text: string): any {
-  const cleaned = text.replace(/```json|```/g, '').trim();
-  const start = cleaned.indexOf('{');
-  const end = cleaned.lastIndexOf('}');
-  if (start === -1 || end === -1) return null;
-  try { return JSON.parse(cleaned.slice(start, end + 1)); } catch { return null; }
-}
-
-async function readExpiryWithGemini(base64: string): Promise<{ expiryDate: string | null; productionDate: string | null; batchNo: string | null; rawText: string }> {
-  const apiKey = process.env.EXPO_PUBLIC_GEMINI_API_KEY;
-  if (!apiKey) throw new Error('Gemini API key is not configured. Add EXPO_PUBLIC_GEMINI_API_KEY to .env and restart.');
-  const prompt = `Read this product label photo. Return ONLY valid JSON, no markdown:
-{"expiryDate":"", "productionDate":"", "batchNo":"", "rawText":""}
-Rules:
-- expiryDate: EXPIRY / BEST BEFORE / BB / B.B. / USE BY date as YYYY-MM-DD. If only MM/YYYY, use last day of month. PD / MFD is NOT expiry.
-- productionDate: PD / MFD date as YYYY-MM-DD, empty if not visible.
-- batchNo: BN / BTH No / Batch / Lot, empty if not visible.
-- rawText: all text you can read on the label, one line.
-Never guess a date. If not visible, return empty string.`;
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'image/jpeg', data: base64 } }] }], generationConfig: { temperature: 0.2 } }),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error?.message || 'Could not read label.');
-  const text = data?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || '';
-  const parsed = extractJson(text);
-  if (!parsed) throw new Error('Could not read label clearly.');
-  return { expiryDate: parsed.expiryDate || null, productionDate: parsed.productionDate || null, batchNo: parsed.batchNo || null, rawText: parsed.rawText || text };
-}
 
 export default function AddItemScreen() {
   const router = useRouter();
@@ -128,7 +95,7 @@ export default function AddItemScreen() {
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [safetyStock, setSafetyStock] = useState('10');
   const [salesCount, setSalesCount] = useState('0');
-  const [productImage, setProductImage] = useState<string | null>(null);
+  const [productImages, setProductImages] = useState<{ uri: string; tag: string }[]>([]);
   const [uploading, setUploading] = useState(false);
   const [ocrLoading, setOcrLoading] = useState(false);
   const [scannedExpiryDate, setScannedExpiryDate] = useState<string | null>(null);
@@ -142,6 +109,13 @@ export default function AddItemScreen() {
   const [marketDates, setMarketDates] = useState<string[]>([]);
   const [targetMarketDate, setTargetMarketDate] = useState(new Date());
   const [showMarketPicker, setShowMarketPicker] = useState(false);
+
+  // HISTORY (Priority 1) - must be typed every time, never auto-filled
+  const [supplier, setSupplier] = useState('');
+  const [batchNo, setBatchNo] = useState('');
+  const [receiverName, setReceiverName] = useState('');
+  const [receiverBranch, setReceiverBranch] = useState('Main Warehouse');
+  const [approvalName, setApprovalName] = useState('');
 
   const addMarketDate = () => {
     const iso = targetMarketDate.toISOString();
@@ -168,12 +142,10 @@ export default function AddItemScreen() {
         const { user } = await getAuthSession();
         if (!user?.org_id) { router.replace('/phone-login'); return; }
         if (user?.currency_symbol) setCurrencySymbol(user.currency_symbol);
-        const finalOrg = `ORG-${user.uid.slice(0, 6).toUpperCase()}`;
-        const realOrgId = user.org_id || finalOrg;
-        setOrgId(realOrgId);
+        setOrgId(user.org_id);
         if (params?.barcode) setBarcode(String(params.barcode).trim());
         else {
-          const newBarcode = await generateUniqueBarcode(realOrgId);
+          const newBarcode = await generateUniqueBarcode(user.org_id);
           setBarcode(newBarcode);
         }
       } catch (e) {
@@ -213,49 +185,46 @@ export default function AddItemScreen() {
     }
   };
 
-  const takeProductPhoto = async () => {
+  const PHOTO_TAGS = ['Front Label', 'Back / Expiry', 'Barcode', 'Extra'];
+
+  const takeProductPhoto = async (replaceIndex?: number) => {
+    if (replaceIndex === undefined && productImages.length >= 4) {
+      Alert.alert('Photo Limit', 'You can attach up to 4 photos per product.');
+      return;
+    }
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
     if (status !== 'granted') { Alert.alert('Need camera permission'); return; }
     const result = await ImagePicker.launchCameraAsync({ quality: 0.7, allowsEditing: true, aspect: [1, 1] });
-    if (!result.canceled) setProductImage(result.assets[0].uri);
+    if (!result.canceled) {
+      const uri = result.assets[0].uri;
+      setProductImages((prev) => {
+        if (replaceIndex !== undefined && prev[replaceIndex]) {
+          return prev.map((p, idx) => idx === replaceIndex ? { ...p, uri } : p);
+        }
+        return [...prev, { uri, tag: PHOTO_TAGS[prev.length] || `Photo ${prev.length + 1}` }];
+      });
+    }
   };
 
   const pickFromGallery = async () => {
+    if (productImages.length >= 4) {
+      Alert.alert('Photo Limit', 'You can attach up to 4 photos per product.');
+      return;
+    }
     const result = await ImagePicker.launchImageLibraryAsync({ quality: 0.7, allowsEditing: true, aspect: [1, 1] });
-    if (!result.canceled) setProductImage(result.assets[0].uri);
+    if (!result.canceled) {
+      const uri = result.assets[0].uri;
+      setProductImages((prev) => [...prev, { uri, tag: PHOTO_TAGS[prev.length] || `Photo ${prev.length + 1}` }]);
+    }
   };
 
-  const uploadImageIfNeeded = async (): Promise<string | null> => {
-    if (!productImage) return null;
-    if (productImage.startsWith('http')) return productImage;
-    setUploading(true);
-    try {
-      const storage = getStorage();
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-      let blob: Blob;
-      try {
-        const response = await fetch(productImage, { signal: controller.signal });
-        blob = await response.blob();
-      } finally { clearTimeout(timeoutId); }
-      const safeName = name.replace(/[^a-zA-Z0-9]/g, '_') || 'product';
-      const fileName = `products/${orgId}/${Date.now()}_${safeName}.jpg`;
-      const storageRef = ref(storage, fileName);
-      const url = await Promise.race([
-        (async () => {
-          await uploadBytes(storageRef, blob);
-          return await getDownloadURL(storageRef);
-        })(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Photo upload timed out after 15s.')), 15000)
-        ),
-      ]);
-      return url;
-    } catch (e: any) {
-      console.log('upload failed', e);
-      Alert.alert('Photo upload failed', 'Product will save without photo. Check Storage rules.');
-      return null;
-    } finally { setUploading(false); }
+  const removePhotoAt = (index: number) => {
+    setProductImages((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const uploadImageIfNeeded = async (): Promise<{ primary: string | null; all: string[] }> => {
+    const all = productImages.map((p) => p.uri).filter(Boolean);
+    return { primary: all[0] || null, all };
   };
 
   const formatExpiryForDisplay = (dateStr: string) => {
@@ -264,7 +233,6 @@ export default function AddItemScreen() {
     return `${parseInt(d)} ${monthNames[parseInt(mo) - 1]} ${y}`;
   };
 
-  // FIXED: Gemini Vision - replaces OCR.space. Reads BB / B.B. / EXP in any format.
   const scanExpiryDate = async () => {
     if (Platform.OS === 'web') {
       Alert.alert('Web', 'Please type the expiry date manually on web.');
@@ -280,10 +248,9 @@ export default function AddItemScreen() {
     if (result.canceled || !result.assets[0].base64) return;
     setOcrLoading(true);
     try {
-      const gemini = await readExpiryWithGemini(result.assets[0].base64);
-      // Fallback: also run local parser on Gemini raw text, in case JSON missed a date
-      const local = gemini.expiryDate ? null : parseExpiryFromText(gemini.rawText || '');
-      const expiry = gemini.expiryDate || local?.expiryDate || null;
+      const gemini = await scanExpiryFromImage(result.assets[0].base64);
+      const local = gemini.expiry ? null : parseExpiryFromText(gemini.rawText || '');
+      const expiry = gemini.expiry || local?.expiryDate || null;
       if (!expiry) {
         Alert.alert('No Date Detected', 'No expiry date found. You can type it manually.');
         setShowDatePicker(true);
@@ -296,16 +263,11 @@ export default function AddItemScreen() {
         return;
       }
       setScannedExpiryDate(expiry);
-      setScannedProduction(gemini.productionDate || local?.productionDate || null);
+      setScannedProduction(gemini.production || local?.productionDate || null);
       setScannedRawText(gemini.rawText || '');
       setShowExpiryConfirm(true);
     } catch (e: any) {
-      if (e.message?.includes('Gemini API key')) {
-        Alert.alert('Not Configured', 'Add EXPO_PUBLIC_GEMINI_API_KEY to .env and restart, then type the date manually.');
-        setShowDatePicker(true);
-      } else {
-        Alert.alert('Scan Failed', e.message || 'Could not read date. Please try again.');
-      }
+      Alert.alert('Scan Failed', e.message || 'Could not read date. Please try again or type manually.');
     } finally {
       setOcrLoading(false);
     }
@@ -316,6 +278,8 @@ export default function AddItemScreen() {
     if (!name.trim()) { Alert.alert('Validation', 'Enter product name.'); return; }
     if (!price || isNaN(Number(price))) { Alert.alert('Validation', 'Enter valid price.'); return; }
     if (customerRequested && !customerName.trim()) { Alert.alert('Validation', 'Enter customer name for customer request.'); return; }
+    // HISTORY: approval name is REQUIRED - no name, no registration
+    if (!approvalName.trim()) { Alert.alert('Approval required', 'Type your full name to approve this action.'); return; }
     if (!orgId) { Alert.alert('Not Logged In', 'Please log in again to save products.'); router.replace('/phone-login'); return; }
     setSaving(true);
     try {
@@ -324,8 +288,9 @@ export default function AddItemScreen() {
         const cleanName = name.trim().replace(/[^a-zA-Z0-9]/g, '').substring(0, 4).toUpperCase() || 'PRD';
         finalSku = `${cleanName}-${barcode.slice(-4)}`;
       }
-      const imageUrl = await uploadImageIfNeeded();
+      const { primary: imageUrl, all: images } = await uploadImageIfNeeded();
       const hasMarketPlan = customerRequested || marketDates.length > 0;
+      const approvedByName = approvalName.trim();
       const result = await Promise.race([
         addProduct({
           sku: finalSku, name: name.trim(), item_size: itemSize.trim() || null, category,
@@ -334,11 +299,19 @@ export default function AddItemScreen() {
           expiry_date: expiryDate ? expiryDate.toISOString().split('T')[0] : (expiryDateString || null),
           safety_stock: parseInt(safetyStock, 10) || 10, sales_count: parseInt(salesCount, 10) || 0,
           last_sold_date: salesCount !== '0' ? new Date().toISOString() : null,
-          image_url: imageUrl, customer_requested: customerRequested, customer_name: customerRequested ? customerName.trim() : null, market_dates: marketDates,
-        } as any),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Save timed out after 15s. Check internet / Firestore rules.')), 15000)),
+          image_url: imageUrl, images, customer_requested: customerRequested, customer_name: customerRequested ? customerName.trim() : null, market_dates: marketDates,
+          supplier: supplier.trim(),
+          batch_no: batchNo.trim(),
+          receiver_name: receiverName.trim() || approvedByName,
+          receiver_branch: receiverBranch.trim() || branch,
+          registered_by_name: approvedByName,
+          approved_by_name: approvedByName,
+        } as any, approvedByName),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Save timed out after 15s. Check internet / Vercel backend.')), 15000)),
       ]);
       if (result.success) {
+        // Clear approval - must be typed again next time, never auto-filled
+        setApprovalName('');
         if (hasMarketPlan) {
           Alert.alert('Success', `Product + Market Plan saved to Customer Requests\n${name}${itemSize ? ` (${itemSize})` : ''}\nSKU: ${result.sku || finalSku}\nCheck Market tab.`, [
             { text: 'View Market', onPress: () => router.replace('/(tabs)/market') },
@@ -361,24 +334,42 @@ export default function AddItemScreen() {
         <Text style={styles.subtitle}>Photo + Size enabled</Text>
       </View>
       <ScrollView contentContainerStyle={styles.formContainer} showsVerticalScrollIndicator={false}>
-        <Text style={styles.label}>PRODUCT PHOTO</Text>
-        {productImage ? (
+        <Text style={styles.label}>PRODUCT PHOTOS ({productImages.length}/4)</Text>
+        {productImages.length > 0 ? (
           <View style={styles.photoPreviewCard}>
-            <Image source={{ uri: productImage }} style={styles.photoPreview} />
-            <View style={styles.photoActions}>
-              <TouchableOpacity onPress={() => setProductImage(null)} style={[styles.pillBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}>
-                <Ionicons name="trash-outline" size={13} color="#fff" />
-                <Text style={styles.pillText}>Delete</Text>
-              </TouchableOpacity>
-              <TouchableOpacity onPress={takeProductPhoto} style={styles.pillBtn}>
-                <Ionicons name="camera-outline" size={13} color="#FDF6E9" />
-                <Text style={styles.pillText}>Retake</Text>
-              </TouchableOpacity>
-            </View>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingHorizontal: 4 }}>
+              {productImages.map((img, idx) => (
+                <View key={`${img.uri}_${idx}`} style={{ alignItems: 'center', width: 132 }}>
+                  <Image source={{ uri: img.uri }} style={{ width: 124, height: 124, borderRadius: 10 }} />
+                  <Text style={{ color: '#FDF6E9', fontSize: 11, fontWeight: '700', marginTop: 6 }}>{idx === 0 ? `★ ${img.tag}` : img.tag}</Text>
+                  <View style={{ flexDirection: 'row', gap: 6, marginTop: 6 }}>
+                    <TouchableOpacity onPress={() => takeProductPhoto(idx)} style={[styles.pillBtn, { paddingVertical: 5, paddingHorizontal: 8 }]}>
+                      <Ionicons name="camera-outline" size={12} color="#FDF6E9" />
+                      <Text style={[styles.pillText, { fontSize: 11 }]}>Retake</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => removePhotoAt(idx)} style={[styles.pillBtn, { paddingVertical: 5, paddingHorizontal: 8, backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}>
+                      <Ionicons name="trash-outline" size={12} color="#fff" />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </ScrollView>
+            {productImages.length < 4 && (
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 12, width: '100%' }}>
+                <TouchableOpacity onPress={() => takeProductPhoto()} style={[styles.photoBtn, { paddingVertical: 10 }]}>
+                  <Ionicons name="camera-outline" size={15} color="#FDF6E9" />
+                  <Text style={styles.photoBtnText}>Add Side Photo</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={pickFromGallery} style={[styles.photoBtn, { paddingVertical: 10, backgroundColor: '#1E3A30' }]}>
+                  <Ionicons name="image-outline" size={15} color="#FDF6E9" />
+                  <Text style={styles.photoBtnText}>Add Gallery</Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
         ) : (
           <View style={{ flexDirection: 'row', gap: 10 }}>
-            <TouchableOpacity onPress={takeProductPhoto} style={styles.photoBtn}>
+            <TouchableOpacity onPress={() => takeProductPhoto()} style={styles.photoBtn}>
               <Ionicons name="camera-outline" size={16} color="#FDF6E9" />
               <Text style={styles.photoBtnText}>Take Photo</Text>
             </TouchableOpacity>
@@ -533,6 +524,21 @@ export default function AddItemScreen() {
               </TouchableOpacity>
             ))}
           </View>
+        </View>
+
+        <View style={styles.marketCard}>
+          <Text style={styles.label}>SUPPLIER & RECEIVER (HISTORY)</Text>
+          <Text style={styles.label}>SUPPLIER</Text>
+          <TextInput style={styles.input} placeholder="e.g. Mama Nkechi, Onitsha Market" placeholderTextColor="#8AA99B" value={supplier} onChangeText={setSupplier} autoCapitalize="words" />
+          <Text style={styles.label}>BATCH NO (Optional)</Text>
+          <TextInput style={styles.input} placeholder="e.g. BATCH-2026-001" placeholderTextColor="#8AA99B" value={batchNo} onChangeText={setBatchNo} autoCapitalize="characters" />
+          <Text style={styles.label}>RECEIVER NAME</Text>
+          <TextInput style={styles.input} placeholder="Who received this stock?" placeholderTextColor="#8AA99B" value={receiverName} onChangeText={setReceiverName} autoCapitalize="words" />
+          <Text style={styles.label}>RECEIVER BRANCH</Text>
+          <TextInput style={styles.input} placeholder="e.g. Main Warehouse" placeholderTextColor="#8AA99B" value={receiverBranch} onChangeText={setReceiverBranch} autoCapitalize="words" />
+          <Text style={[styles.label, { color: '#FBBF24' }]}>APPROVAL NAME *</Text>
+          <TextInput style={[styles.input, { borderColor: '#F59E0B' }]} placeholder="Type your full name to approve" placeholderTextColor="#8AA99B" value={approvalName} onChangeText={setApprovalName} autoCapitalize="words" />
+          <Text style={styles.voiceHint}>Must be typed every time. This name is saved as Approved By / Registered By. It is cleared after save.</Text>
         </View>
 
         <TouchableOpacity style={[styles.saveBtn, saving && styles.saveBtnDisabled]} onPress={handleSubmit} disabled={saving || uploading}>

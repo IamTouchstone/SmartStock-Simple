@@ -1,10 +1,19 @@
-import { 
-  collection, doc, getDocs, setDoc, addDoc, query, where, runTransaction, getDoc
-} from 'firebase/firestore';
-import { db, auth } from '../firebaseConfig';
+import { doc, getDoc } from 'firebase/firestore';
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { db, auth, storage } from '../firebaseConfig';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
+import {
+  addToOutbox,
+  saveProductsLocal,
+  getProductsLocal,
+  deleteProductLocal,
+  adjustInventoryLocal,
+  saveInventoryLocal,
+  setMarketChecklistLocal,
+  getMarketChecklistLocal,
+} from './localDb';
 
 export interface ProductItem {
   id?: string;
@@ -18,6 +27,7 @@ export interface ProductItem {
   branches?: { branch: string; quantity: number }[];
   org_id: string;
   created_at?: string;
+  updated_at?: string;
   barcode?: string;
   expiry_date?: string | null;
   sales_count?: number;
@@ -29,9 +39,51 @@ export interface ProductItem {
   customer_requested?: boolean;
   customer_name?: string;
   customerName?: string;
+  customer_description?: string;
+  customerDescription?: string;
   item_size?: string;
   itemSize?: string;
   image_url?: string;
+  images?: string[];
+  supplier?: string;
+  batch_no?: string;
+  batchNo?: string;
+  receiver_name?: string;
+  receiverName?: string;
+  receiver_branch?: string;
+  receiverBranch?: string;
+  registered_by_name?: string;
+  registeredByName?: string;
+  approved_by_name?: string;
+  approvedByName?: string;
+  created_by_name?: string;
+  created_by?: string;
+}
+
+export interface HistoryItem {
+  id?: string;
+  org_id?: string;
+  action: string;
+  productName?: string;
+  product_name?: string;
+  sku?: string;
+  details?: string;
+  quantity?: number;
+  from_branch?: string;
+  to_branch?: string;
+  branch?: string;
+  supplier?: string;
+  receiver_name?: string;
+  receiver_branch?: string;
+  registered_by_name?: string;
+  approved_by_name?: string;
+  performed_by_uid?: string;
+  performed_by_name?: string;
+  created_by?: string;
+  created_by_name?: string;
+  created_at?: string;
+  disposed_at?: string;
+  timestamp?: string;
 }
 
 export interface PurchaseOrder {
@@ -58,25 +110,100 @@ export interface RedistributionItem {
   org_id: string;
 }
 
-// --- FIX 4: Timeout helper - never spin forever ---
+export type ApprovalOptions = string | { approved_by_name?: string; approvedByName?: string; approval_name?: string } | undefined | null;
+export function resolveApprovalName(opts: ApprovalOptions, fallbackObj?: any): string {
+  if (typeof opts === 'string') return opts.trim();
+  if (opts && typeof opts === 'object') {
+    const v = (opts as any).approved_by_name || (opts as any).approvedByName || (opts as any).approval_name || '';
+    if (String(v || '').trim()) return String(v).trim();
+  }
+  if (fallbackObj && typeof fallbackObj === 'object') {
+    const v = fallbackObj.approved_by_name || fallbackObj.approvedByName || fallbackObj.approval_name || '';
+    if (String(v || '').trim()) return String(v).trim();
+  }
+  return '';
+}
+
+const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 const SAVE_TIMEOUT_MS = 15000;
 
 function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   return Promise.race([
     promise,
     new Promise<T>((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after 15s. Check internet / Firestore rules.`)), SAVE_TIMEOUT_MS)
+      setTimeout(() => reject(new Error(`${label} timed out after 15s. Check internet / Vercel backend.`)), SAVE_TIMEOUT_MS)
     ),
   ]);
 }
 
 function friendlyError(err: any): string {
   const msg = String(err?.message || err || '');
-  if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) return 'Save failed: Permission denied - check Firestore Rules for products + inventory.';
+  if (msg.includes('APPROVAL_NAME_REQUIRED')) return 'Approval required: Type your full name to approve this action.';
+  if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) return 'Save failed: Permission denied - check backend auth.';
   if (msg.includes('timed out')) return `Save failed: ${msg}`;
-  if (msg.includes('offline') || msg.includes('network') || msg.includes('Failed to get document') || msg.includes('Unavailable')) return 'Save failed: No internet / Firestore unreachable. Check connection and retry.';
-  if (msg.includes('Missing or insufficient')) return 'Save failed: Permission denied - check Firestore Rules.';
+  if (msg.includes('offline') || msg.includes('network') || msg.includes('Failed to get document') || msg.includes('Unavailable')) return 'Save failed: No internet / backend unreachable. Check connection and retry.';
+  if (msg.includes('Missing or insufficient')) return 'Save failed: Permission denied - check backend auth.';
   return `Save failed: ${msg || 'Unknown error'}`;
+}
+
+// FIX: Only network errors go offline. Validation / approval / auth errors must FAIL loudly,
+// otherwise Agent says "Registered" for a product backend never saved.
+function isNetworkError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('network') || msg.includes('failed to fetch') || msg.includes('fetch failed') || msg.includes('timed out') || msg.includes('timeout') || msg.includes('unavailable') || msg.includes('offline') || msg.includes('econn') || msg.includes('enotfound') || msg.includes('socket') || msg.includes('backend unreachable');
+}
+function isValidationError(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  return msg.includes('APPROVAL_NAME_REQUIRED') || msg.includes('WRONG_ORG') || msg.includes('WRONG_BRANCH') || msg.includes('NO_TOKEN') || msg.includes('INVALID_TOKEN') || msg.includes('NO_PROFILE') || msg.includes('NO_ORG') || msg.includes('MISSING_SKU') || msg.includes('INVALID_QTY') || msg.includes('PRODUCT_NOT_FOUND') || msg.includes('Missing field') || msg.includes('Backend 400') || msg.includes('Backend 401') || msg.includes('Backend 403') || msg.includes('Backend 404');
+}
+
+function genClientId(): string {
+  return `client-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+async function getFreshToken(forceRefresh: boolean): Promise<string | null> {
+  try {
+    if (auth?.currentUser) {
+      return await auth.currentUser.getIdToken(forceRefresh);
+    }
+  } catch (e) {
+    console.warn('getFreshToken failed:', (e as any)?.message);
+  }
+  return null;
+}
+
+async function postToBackend(endpoint: string, payload: any): Promise<any> {
+  const doFetch = async (token: string | null) => {
+    const res = await withTimeout(fetch(`${BACKEND_URL}${endpoint}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+    }), `POST ${endpoint}`);
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  };
+
+  const { token } = await getAuthSession();
+  let { res, data } = await doFetch(token);
+  if (res.ok) return data;
+
+  const errMsg = String(data?.error || '');
+  const isAuthError = res.status === 401 || errMsg.includes('INVALID_TOKEN') || errMsg.includes('NO_TOKEN') || errMsg.includes('expired') || errMsg.includes('id-token-expired');
+  if (isAuthError) {
+    const fresh = await getFreshToken(true);
+    if (fresh && fresh !== token) {
+      const retry = await doFetch(fresh);
+      if (retry.res.ok) {
+        try { await saveAuthSession(fresh, (await getAuthSession()).user); } catch {}
+        return retry.data;
+      }
+      throw new Error(retry.data?.error || `Backend ${retry.res.status} on ${endpoint}`);
+    }
+  }
+  throw new Error(data?.error || `Backend ${res.status} on ${endpoint}`);
 }
 
 function ean13CheckDigit(code12: string): string {
@@ -99,13 +226,14 @@ export function generateBarcodeNumber(): string {
 }
 
 export async function generateUniqueBarcode(orgId: string): Promise<string> {
-  let tries = 0;
-  while (tries < 8) {
+  for (let tries = 0; tries < 8; tries++) {
     const barcode = generateBarcodeNumber();
-    const q = query(collection(db, 'products'), where('org_id', '==', orgId), where('barcode', '==', barcode));
-    const snap = await withTimeout(getDocs(q), 'Checking barcode uniqueness');
-    if (snap.empty) return barcode;
-    tries++;
+    try {
+      const data = await postToBackend('/api/inventory/check-barcode', { org_id: orgId, barcode });
+      if (!data?.exists) return barcode;
+    } catch {
+      return barcode;
+    }
   }
   return generateBarcodeNumber();
 }
@@ -128,82 +256,86 @@ export async function saveAuthSession(token: string, user: any) {
   }
 }
 
-export async function getAuthSession(): Promise<{ token: string | null; user: any | null }> {
+async function loadStoredUser(): Promise<any | null> {
   try {
-    let token: string | null = null;
     let userStr: string | null = null;
     if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
-      token = await SecureStore.getItemAsync(TOKEN_KEY);
       userStr = await SecureStore.getItemAsync(USER_KEY);
     } else {
-      token = await AsyncStorage.getItem(TOKEN_KEY);
       userStr = await AsyncStorage.getItem(USER_KEY);
     }
-    let user = userStr ? JSON.parse(userStr) : null;
-    if (!user && auth && auth.currentUser) {
-      try {
-        token = await auth.currentUser.getIdToken();
-        let savedCurrency = 'NGN';
-        let savedSymbol = '₦';
-        let savedOrgName = '';
-        let savedName = '';
-        let savedPhone = '';
-        let savedOrgId = `ORG-${auth.currentUser.uid.slice(0, 6).toUpperCase()}`;
-        let savedRole = 'Owner';
-        try {
-          const profileDoc = await withTimeout(getDoc(doc(db, 'users', auth.currentUser.uid)), 'Loading user profile');
-          if (profileDoc.exists()) {
-            const d = profileDoc.data();
-            savedCurrency = d.currency || savedCurrency;
-            savedSymbol = d.currency_symbol || savedSymbol;
-            savedOrgName = d.org_name || '';
-            savedName = d.fullName || d.name || '';
-            savedPhone = d.phone || d.phone_number || d.phoneNumber || '';
-            savedOrgId = (d.org_id || savedOrgId).toUpperCase();
-            savedRole = d.role || savedRole;
-          }
-        } catch {}
-        user = {
-          uid: auth.currentUser.uid,
-          email: auth.currentUser.email,
-          name: savedName || auth.currentUser.displayName || (auth.currentUser.email ? auth.currentUser.email.split('@')[0] : 'Operator'),
-          role: savedRole,
-          org_id: savedOrgId.toUpperCase(),
-          org_name: savedOrgName,
-          phone: savedPhone,
-          currency: savedCurrency,
-          currency_symbol: savedSymbol,
-          emailVerified: auth.currentUser.emailVerified
-        };
-        await saveAuthSession(token, user);
-      } catch (recoveryErr) {
-        console.warn('Firebase session recovery warning:', recoveryErr);
+    return userStr ? JSON.parse(userStr) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function buildUserFromProfile(): Promise<any | null> {
+  if (!auth?.currentUser) return null;
+  let savedCurrency = 'NGN';
+  let savedSymbol = '₦';
+  let savedOrgName = '';
+  let savedName = '';
+  let savedPhone = '';
+  let savedOrgId = `ORG-${auth.currentUser.uid.slice(0, 6).toUpperCase()}`;
+  let savedRole = 'Owner';
+  try {
+    const profileDoc = await withTimeout(getDoc(doc(db, 'users', auth.currentUser.uid)), 'Loading user profile');
+    if (profileDoc.exists()) {
+      const d = profileDoc.data();
+      savedCurrency = d.currency || savedCurrency;
+      savedSymbol = d.currency_symbol || savedSymbol;
+      savedOrgName = d.org_name || '';
+      savedName = d.fullName || d.name || '';
+      savedPhone = d.phone || d.phone_number || d.phoneNumber || '';
+      savedOrgId = (d.org_id || savedOrgId).toUpperCase();
+      savedRole = d.role || savedRole;
+    }
+  } catch {}
+  return {
+    uid: auth.currentUser.uid,
+    email: auth.currentUser.email,
+    name: savedName || auth.currentUser.displayName || (auth.currentUser.email ? auth.currentUser.email.split('@')[0] : 'Operator'),
+    role: savedRole,
+    org_id: savedOrgId.toUpperCase(),
+    org_name: savedOrgName,
+    phone: savedPhone,
+    currency: savedCurrency,
+    currency_symbol: savedSymbol,
+    emailVerified: auth.currentUser.emailVerified
+  };
+}
+
+export async function getAuthSession(): Promise<{ token: string | null; user: any | null }> {
+  try {
+    if (auth?.currentUser) {
+      const freshToken = await getFreshToken(false);
+      if (freshToken) {
+        let user = await loadStoredUser();
+        if (!user) {
+          user = await buildUserFromProfile();
+        }
+        if (user) {
+          await saveAuthSession(freshToken, user).catch(() => {});
+        }
+        return { token: freshToken, user };
       }
     }
+
+    let token: string | null = null;
+    if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
+      token = await SecureStore.getItemAsync(TOKEN_KEY);
+    } else {
+      token = await AsyncStorage.getItem(TOKEN_KEY);
+    }
+    const user = await loadStoredUser();
     return { token, user };
   } catch (e) {
     if (auth && auth.currentUser) {
       try {
-        const token = await auth.currentUser.getIdToken();
-        let fallbackUser: any = {
-          uid: auth.currentUser.uid,
-          email: auth.currentUser.email,
-          name: auth.currentUser.displayName || (auth.currentUser.email ? auth.currentUser.email.split('@')[0] : 'Operator'),
-          role: 'Owner',
-          org_id: `ORG-${auth.currentUser.uid.slice(0, 6).toUpperCase()}`,
-          org_name: '',
-          currency: 'NGN',
-          currency_symbol: '₦',
-          emailVerified: auth.currentUser.emailVerified
-        };
-        try {
-          const profileDoc = await getDoc(doc(db, 'users', auth.currentUser.uid));
-          if (profileDoc.exists()) {
-            const d = profileDoc.data();
-            fallbackUser = { ...fallbackUser, ...d };
-          }
-        } catch {}
-        return { token, user: fallbackUser };
+        const token = await auth.currentUser.getIdToken(true);
+        const user = (await loadStoredUser()) || (await buildUserFromProfile());
+        return { token, user };
       } catch (inner) {}
     }
     return { token: null, user: null };
@@ -221,55 +353,110 @@ export async function clearAuthSession() {
   } catch (e) {}
 }
 
+function normalizeProduct(data: any, orgId: string): ProductItem {
+  const sku = String(data.sku || '').toUpperCase();
+  const branches = data.branches || [];
+  const total_stock = data.total_stock ?? branches.reduce((s: number, b: any) => s + (Number(b.quantity) || 0), 0);
+  return {
+    id: data.id || data.sku || '',
+    sku,
+    name: data.name || '',
+    category: data.category || 'General',
+    price: Number(data.price) || 0,
+    cost: Number(data.cost) || 0,
+    safety_stock: Number(data.safety_stock) || 10,
+    total_stock,
+    branches,
+    org_id: orgId,
+    created_at: data.created_at || new Date().toISOString(),
+    updated_at: data.updated_at || data.created_at || undefined,
+    barcode: data.barcode || '',
+    expiry_date: data.expiry_date || null,
+    sales_count: Number(data.sales_count) || 0,
+    last_sold_date: data.last_sold_date || null,
+    market_dates: data.market_dates || [],
+    marketDates: data.market_dates || [],
+    customer_requested: data.customer_requested || false,
+    customerRequested: data.customer_requested || false,
+    isCustomerRequested: data.customer_requested || false,
+    customer_name: data.customer_name || '',
+    customerName: data.customer_name || '',
+    customer_description: data.customer_description || '',
+    customerDescription: data.customer_description || '',
+    item_size: data.item_size || '',
+    itemSize: data.item_size || '',
+    image_url: data.image_url || (Array.isArray(data.images) ? data.images[0] : '') || '',
+    images: Array.isArray(data.images) ? data.images : (data.image_url ? [data.image_url] : []),
+    supplier: data.supplier || '',
+    batch_no: data.batch_no || data.batchNo || '',
+    batchNo: data.batch_no || data.batchNo || '',
+    receiver_name: data.receiver_name || data.receiverName || '',
+    receiverName: data.receiver_name || data.receiverName || '',
+    receiver_branch: data.receiver_branch || data.receiverBranch || '',
+    receiverBranch: data.receiver_branch || data.receiverBranch || '',
+    registered_by_name: data.registered_by_name || data.registeredByName || '',
+    registeredByName: data.registered_by_name || data.registeredByName || '',
+    approved_by_name: data.approved_by_name || data.approvedByName || '',
+    approvedByName: data.approved_by_name || data.approvedByName || '',
+    created_by_name: data.created_by_name || '',
+    created_by: data.created_by || '',
+  };
+}
+
 export async function getInventory(orgId: string): Promise<ProductItem[]> {
   try {
-    const q = query(collection(db, 'products'), where('org_id', '==', orgId));
-    const snapshot = await withTimeout(getDocs(q), 'Loading products');
-    const products: ProductItem[] = [];
-    const invQ = query(collection(db, 'inventory'), where('org_id', '==', orgId));
-    const invSnapshot = await withTimeout(getDocs(invQ), 'Loading inventory');
-    const branchMap: { [sku: string]: { branch: string; quantity: number }[] } = {};
-    invSnapshot.forEach(docSnap => {
-      const data = docSnap.data();
-      const sku = (data.sku || '').toUpperCase();
-      if (!branchMap[sku]) branchMap[sku] = [];
-      branchMap[sku].push({ branch: data.branch || 'Main Warehouse', quantity: Number(data.quantity) || 0 });
-    });
-    snapshot.forEach(docSnap => {
-      const data = docSnap.data();
-      const sku = (data.sku || '').toUpperCase();
-      const branches = branchMap[sku] || [];
-      const total_stock = branches.reduce((sum, b) => sum + b.quantity, 0);
-      products.push({
-        id: docSnap.id, 
-        sku, 
-        name: data.name || '', 
-        category: data.category || 'General', 
-        price: Number(data.price) || 0, 
-        cost: Number(data.cost) || 0, 
-        safety_stock: Number(data.safety_stock) || 10, 
-        total_stock, 
-        branches, 
-        org_id: orgId, 
-        created_at: data.created_at || new Date().toISOString(), 
-        barcode: data.barcode || '', 
-        expiry_date: data.expiry_date || null, 
-        sales_count: Number(data.sales_count) || 0, 
-        last_sold_date: data.last_sold_date || null,
-        market_dates: data.market_dates || [],
-        marketDates: data.market_dates || [],
-        customer_requested: data.customer_requested || false,
-        customerRequested: data.customer_requested || false,
-        isCustomerRequested: data.customer_requested || false,
-        customer_name: data.customer_name || '',
-        customerName: data.customer_name || '',
-        item_size: data.item_size || '',
-        itemSize: data.item_size || '',
-        image_url: data.image_url || '',
-      });
-    });
+    const data = await postToBackend('/api/inventory/list', { org_id: orgId });
+    const products = (data?.products || []).map((p: any) => normalizeProduct(p, orgId));
+    if (products.length > 0) await saveProductsLocal(orgId, products).catch(() => {});
     return products;
-  } catch (err) { console.error('getInventory error:', err); return []; }
+  } catch (err) {
+    console.warn('getInventory backend failed, using local:', (err as any)?.message);
+    try {
+      const local = await getProductsLocal(orgId);
+      return local.map((p: any) => normalizeProduct(p, orgId));
+    } catch {
+      return [];
+    }
+  }
+}
+
+export async function getProductHistory(sku: string, orgId: string): Promise<HistoryItem[]> {
+  try {
+    const cleanSku = String(sku || '').trim().toUpperCase();
+    if (!cleanSku) return [];
+    const data = await postToBackend('/api/history/by-product', { org_id: orgId, sku: cleanSku });
+    return Array.isArray(data?.history) ? data.history : [];
+  } catch (e) {
+    console.warn('getProductHistory failed:', (e as any)?.message);
+    return [];
+  }
+}
+
+export async function getHistory(orgId: string): Promise<HistoryItem[]> {
+  try {
+    const data = await postToBackend('/api/history/list', { org_id: orgId });
+    return Array.isArray(data?.history) ? data.history : [];
+  } catch (e) {
+    console.warn('getHistory failed:', (e as any)?.message);
+    return [];
+  }
+}
+
+export async function logHistory(
+  orgId: string,
+  entry: { action: string; productName?: string; product_name?: string; sku?: string; details?: string; quantity?: number; branch?: string; from_branch?: string; to_branch?: string; supplier?: string; receiver_name?: string; receiver_branch?: string; registered_by_name?: string },
+  approval: ApprovalOptions
+): Promise<{ success: boolean; error?: string }> {
+  const approvedByName = resolveApprovalName(approval, entry);
+  if (!approvedByName) return { success: false, error: 'Approval required: Type your full name to approve this action.' };
+  try {
+    const clientId = genClientId();
+    const data = await postToBackend('/api/history/log', { org_id: orgId, clientId, approved_by_name: approvedByName, ...entry });
+    if (data?.ok || data?.success) return { success: true };
+    return { success: false, error: data?.error || 'History log failed.' };
+  } catch (err: any) {
+    return { success: false, error: friendlyError(err) };
+  }
 }
 
 export async function addProduct(
@@ -290,12 +477,25 @@ export async function addProduct(
     item_size?: string | null;
     customer_requested?: boolean;
     customer_name?: string | null;
+    customer_description?: string | null;
     market_dates?: string[];
     image_url?: string | null;
-  }
-): Promise<{ success: boolean; error?: string; barcode?: string; sku?: string }> {
+    images?: string[];
+    supplier?: string;
+    batch_no?: string;
+    batchNo?: string;
+    receiver_name?: string;
+    receiverName?: string;
+    receiver_branch?: string;
+    receiverBranch?: string;
+    registered_by_name?: string;
+    registeredByName?: string;
+    approved_by_name?: string;
+    approvedByName?: string;
+  },
+  approval?: ApprovalOptions
+): Promise<{ success: boolean; error?: string; barcode?: string; sku?: string; offline?: boolean }> {
   try {
-    // FIX 4: Validate before any Firestore call - never send undefined to Firestore
     if (!item?.org_id?.trim()) return { success: false, error: 'Save failed: Missing field: org_id - please log in again.' };
     if (!item?.name?.trim()) return { success: false, error: 'Save failed: Missing field: Product Name.' };
     if (item.price === undefined || item.price === null || isNaN(Number(item.price))) return { success: false, error: 'Save failed: Missing field: Price must be a number.' };
@@ -305,106 +505,238 @@ export async function addProduct(
     if (!finalBarcode) finalBarcode = await generateUniqueBarcode(orgId);
     let sku = item.sku?.trim().toUpperCase() || '';
     if (!sku) {
-      const nameClean = item.name.trim().replace(/[^a-zA-Z0-9]/g,'').substring(0,4).toUpperCase() || 'PRD';
+      const nameClean = item.name.trim().replace(/[^a-zA-Z0-9]/g, '').substring(0, 4).toUpperCase() || 'PRD';
       sku = `${nameClean}-${finalBarcode.slice(-4)}`;
     }
-    const q = query(collection(db, 'products'), where('org_id', '==', orgId), where('sku', '==', sku));
-    const existing = await withTimeout(getDocs(q), 'Checking SKU uniqueness');
-    if (!existing.empty) {
-      sku = `${sku}-${Math.floor(10 + Math.random()*90)}`;
-    }
-    const newProd = {
-      sku, 
-      name: item.name.trim(), 
-      category: item.category || 'General', 
-      price: Number(item.price) || 0, 
-      cost: Number(item.cost) || 0, 
-      safety_stock: Number(item.safety_stock) || 10, 
-      barcode: finalBarcode, 
-      expiry_date: item.expiry_date || null, 
-      sales_count: Number(item.sales_count) || 0, 
-      last_sold_date: item.last_sold_date || null, 
+    const clientId = genClientId();
+    const images = Array.isArray(item.images) ? item.images.filter(Boolean) : (item.image_url ? [item.image_url] : []);
+    const primaryImage = item.image_url || images[0] || null;
+    const approvedByName = resolveApprovalName(approval, item);
+    if (!approvedByName) return { success: false, error: 'Approval required: Type your full name to approve this action.' };
+    const supplier = String((item as any).supplier || '').trim();
+    const batchNo = String((item as any).batch_no || (item as any).batchNo || '').trim();
+    const receiverName = String((item as any).receiver_name || (item as any).receiverName || '').trim();
+    const receiverBranch = String((item as any).receiver_branch || (item as any).receiverBranch || item.branch || 'Main Warehouse').trim();
+    const registeredByName = String((item as any).registered_by_name || (item as any).registeredByName || approvedByName || '').trim();
+    const payload: any = {
+      sku,
+      name: item.name.trim(),
+      category: item.category || 'General',
+      price: Number(item.price) || 0,
+      cost: Number(item.cost) || 0,
+      safety_stock: Number(item.safety_stock) || 10,
+      barcode: finalBarcode,
+      expiry_date: item.expiry_date || null,
+      sales_count: Number(item.sales_count) || 0,
+      last_sold_date: item.last_sold_date || null,
       item_size: item.item_size || null,
       customer_requested: item.customer_requested || false,
       customer_name: item.customer_name || null,
+      customer_description: (item as any).customer_description || (item as any).customerDescription || null,
       market_dates: item.market_dates || [],
-      image_url: item.image_url || null,
-      org_id: orgId, 
-      created_at: new Date().toISOString()
+      image_url: primaryImage,
+      images,
+      org_id: orgId,
+      branch: item.branch || receiverBranch || 'Main Warehouse',
+      quantity: Number(item.quantity) || 0,
+      clientId,
+      supplier,
+      batch_no: batchNo,
+      receiver_name: receiverName,
+      receiver_branch: receiverBranch,
+      registered_by_name: registeredByName,
+      approved_by_name: approvedByName,
     };
-    await withTimeout(addDoc(collection(db, 'products'), newProd), 'Saving product');
-    const targetBranch = item.branch || 'Main Warehouse';
-    const initQty = Number(item.quantity) || 0;
-    const invDocId = `${orgId}_${sku}_${targetBranch.replace(/\s+/g, '_')}`;
-    await withTimeout(setDoc(doc(db, 'inventory', invDocId), { org_id: orgId, sku, branch: targetBranch, quantity: initQty, updated_at: new Date().toISOString() }), 'Saving inventory');
-    return { success: true, barcode: finalBarcode, sku };
+    try {
+      const data = await postToBackend('/api/inventory/add', payload);
+      if (data?.ok || data?.success) {
+        const finalSku = data.sku || sku;
+        await saveProductsLocal(orgId, [{ ...payload, id: data.id || finalSku, sku: finalSku, branches: [{ branch: payload.branch, quantity: payload.quantity }], total_stock: payload.quantity }]).catch(() => {});
+        return { success: true, barcode: data.barcode || finalBarcode, sku: finalSku };
+      }
+      return { success: false, error: data?.error || 'Add failed on backend.' };
+    } catch (e: any) {
+      // FIX: validation / approval errors are NOT offline - fail loudly, do NOT create phantom product
+      if (isValidationError(e)) return { success: false, error: friendlyError(e) };
+      if (!isNetworkError(e)) return { success: false, error: friendlyError(e) };
+      await saveProductsLocal(orgId, [{ ...payload, id: sku, branches: [{ branch: payload.branch, quantity: payload.quantity }], total_stock: payload.quantity }]).catch(() => {});
+      await addToOutbox(orgId, '/api/inventory/add', payload, clientId);
+      return { success: true, offline: true, barcode: finalBarcode, sku };
+    }
   } catch (err: any) {
     console.error('addProduct error:', err);
     return { success: false, error: friendlyError(err) };
   }
 }
 
-export async function recordSale(sku: string, orgId: string, qty: number, branch: string = 'Main Warehouse') {
+export async function updateProduct(sku: string, orgId: string, updates: Partial<ProductItem> & { quantity?: number; branch?: string }, approval?: ApprovalOptions): Promise<{ success: boolean; error?: string; offline?: boolean }> {
+  const clientId = genClientId();
+  const cleanSku = sku.trim().toUpperCase();
+  const approvedByName = resolveApprovalName(approval, updates);
+  const payload: any = { sku: cleanSku, org_id: orgId, clientId, ...updates, approved_by_name: approvedByName };
+  if ((updates as any).batchNo !== undefined && payload.batch_no === undefined) payload.batch_no = (updates as any).batchNo;
   try {
+    const data = await postToBackend('/api/inventory/update', payload);
+    if (data?.ok || data?.success) return { success: true };
+    return { success: false, error: data?.error || 'Update failed.' };
+  } catch (e: any) {
+    if (isValidationError(e)) return { success: false, error: friendlyError(e) };
+    if (!isNetworkError(e)) return { success: false, error: friendlyError(e) };
+    if (updates.quantity !== undefined) {
+      await saveInventoryLocal(orgId, cleanSku, updates.branch || 'Main Warehouse', Number(updates.quantity) || 0).catch(() => {});
+    }
+    await addToOutbox(orgId, '/api/inventory/update', payload, clientId);
+    return { success: true, offline: true };
+  }
+}
+
+export async function deleteProduct(sku: string, orgId: string, approval?: ApprovalOptions): Promise<{ success: boolean; error?: string; offline?: boolean }> {
+  const clientId = genClientId();
+  const cleanSku = sku.trim().toUpperCase();
+  const approvedByName = resolveApprovalName(approval, undefined);
+  const payload: any = { sku: cleanSku, org_id: orgId, clientId, approved_by_name: approvedByName };
+  try {
+    const data = await postToBackend('/api/inventory/delete', payload);
+    if (data?.ok || data?.success) {
+      await deleteProductLocal(orgId, cleanSku).catch(() => {});
+      return { success: true };
+    }
+    return { success: false, error: data?.error || 'Delete failed.' };
+  } catch (e: any) {
+    if (isValidationError(e)) return { success: false, error: friendlyError(e) };
+    if (!isNetworkError(e)) return { success: false, error: friendlyError(e) };
+    await deleteProductLocal(orgId, cleanSku).catch(() => {});
+    await addToOutbox(orgId, '/api/inventory/delete', payload, clientId);
+    return { success: true, offline: true };
+  }
+}
+
+export async function updateMarketDates(sku: string, orgId: string, market_dates: string[]): Promise<{ success: boolean; error?: string; offline?: boolean }> {
+  const clientId = genClientId();
+  const cleanSku = sku.trim().toUpperCase();
+  const payload: any = { sku: cleanSku, org_id: orgId, market_dates, clientId };
+  try {
+    const data = await postToBackend('/api/inventory/market-dates', payload);
+    if (data?.ok || data?.success) return { success: true };
+    return { success: false, error: data?.error || 'Market dates update failed.' };
+  } catch (e: any) {
+    if (isValidationError(e)) return { success: false, error: friendlyError(e) };
+    if (!isNetworkError(e)) return { success: false, error: friendlyError(e) };
+    await addToOutbox(orgId, '/api/inventory/market-dates', payload, clientId);
+    return { success: true, offline: true };
+  }
+}
+
+export async function getMarketChecklist(orgId: string): Promise<Record<string, boolean>> {
+  const localMap = await getMarketChecklistLocal(orgId).catch(() => ({}));
+  try {
+    const data = await postToBackend('/api/market/checklist/list', { org_id: orgId });
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const merged: Record<string, boolean> = { ...localMap };
+    for (const it of items) {
+      if (it?.itemKey) {
+        merged[String(it.itemKey)] = !!it.checked;
+        await setMarketChecklistLocal(orgId, String(it.itemKey), !!it.checked).catch(() => {});
+      }
+    }
+    return merged;
+  } catch {
+    return localMap;
+  }
+}
+
+export async function uploadProductImagesToStorage(orgId: string, sku: string, uris: string[]): Promise<string[]> {
+  const clean = (uris || []).filter(Boolean);
+  if (clean.length === 0) return [];
+  const uploaded: string[] = [];
+  for (let i = 0; i < clean.length; i++) {
+    const uri = clean[i];
+    if (uri.startsWith('http://') || uri.startsWith('https://')) {
+      uploaded.push(uri);
+      continue;
+    }
+    try {
+      const response = await fetch(uri);
+      const blob = await response.blob();
+      const fileRef = storageRef(storage, `products/${orgId}/${sku}_${Date.now()}_${i}.jpg`);
+      await withTimeout(uploadBytes(fileRef, blob), 'Uploading product image');
+      const url = await getDownloadURL(fileRef);
+      uploaded.push(url);
+    } catch {
+      uploaded.push(uri);
+    }
+  }
+  return uploaded;
+}
+
+export async function toggleMarketChecklist(
+  orgId: string,
+  itemKey: string,
+  checked: boolean,
+  meta?: { sku?: string; productName?: string; marketDate?: string; actualQty?: number; actualPrice?: number; addedToInventory?: boolean }
+): Promise<{ success: boolean; offline?: boolean }> {
+  await setMarketChecklistLocal(orgId, itemKey, checked).catch(() => {});
+  const clientId = genClientId();
+  const payload = { org_id: orgId, itemKey, checked, clientId, ...meta };
+  try {
+    const data = await postToBackend('/api/market/checklist/toggle', payload);
+    if (data?.ok || data?.success) return { success: true };
+    throw new Error(data?.error || 'Checklist toggle failed');
+  } catch {
+    await addToOutbox(orgId, '/api/market/checklist/toggle', payload, clientId);
+    return { success: true, offline: true };
+  }
+}
+
+export async function getBranches(orgId: string): Promise<string[]> {
+  try {
+    const data = await postToBackend('/api/branches/list', { org_id: orgId });
+    const branches = data?.branches || [];
+    return branches.map((b: any) => typeof b === 'string' ? b : b.name || b.branch).filter(Boolean);
+  } catch {
+    return ['Main Warehouse'];
+  }
+}
+
+export async function recordSale(sku: string, orgId: string, qty: number, branch: string = 'Main Warehouse', approval?: ApprovalOptions) {
+  try {
+    const clientId = genClientId();
     const cleanSku = sku.trim().toUpperCase();
-    const cleanBranch = (branch || 'Main Warehouse').replace(/\s+/g, '_');
-    const invDocId = `${orgId}_${cleanSku}_${cleanBranch}`;
-    const invRef = doc(db, 'inventory', invDocId);
-
-    const q = query(collection(db, 'products'), where('org_id', '==', orgId), where('sku', '==', cleanSku));
-    const snap = await withTimeout(getDocs(q), 'Finding product for sale');
-
-    await withTimeout(runTransaction(db, async (t) => {
-      if (!snap.empty) {
-        const prodRef = snap.docs[0].ref;
-        const prodDoc = await t.get(prodRef);
-        if (prodDoc.exists()) {
-          const curSales = Number(prodDoc.data().sales_count) || 0;
-          t.update(prodRef, { sales_count: curSales + qty, last_sold_date: new Date().toISOString() });
-        }
-      }
-      const invDoc = await t.get(invRef);
-      if (invDoc.exists()) {
-        const curQty = Number(invDoc.data().quantity) || 0;
-        const newQty = Math.max(0, curQty - qty);
-        t.update(invRef, { quantity: newQty, updated_at: new Date().toISOString() });
-      }
-    }), 'Recording sale');
-
-    await withTimeout(addDoc(collection(db, 'activity_logs'), {
-      org_id: orgId,
-      action: `POS Sale: -${qty} units of ${cleanSku}`,
-      timestamp: new Date().toISOString()
-    }), 'Logging sale');
-  } catch(e) {
+    const approvedByName = resolveApprovalName(approval, undefined);
+    const payload: any = { sku: cleanSku, org_id: orgId, qty, quantity: qty, branch, clientId, approved_by_name: approvedByName };
+    await adjustInventoryLocal(orgId, cleanSku, branch, -Math.abs(Number(qty) || 0)).catch(() => {});
+    try {
+      await postToBackend('/api/inventory/sale', payload);
+    } catch (e: any) {
+      if (isValidationError(e)) { console.log('recordSale validation error:', e?.message); return; }
+      if (!isNetworkError(e)) return;
+      await addToOutbox(orgId, '/api/inventory/sale', payload, clientId);
+    }
+  } catch (e) {
     console.log('recordSale error', e);
   }
 }
 
-export async function scanIntake(sku: string, name: string, quantity: number, branch: string, orgId: string): Promise<{ success: boolean; message: string }> {
+export async function scanIntake(sku: string, name: string, quantity: number, branch: string, orgId: string, approval?: ApprovalOptions, extra?: { supplier?: string; receiver_name?: string; receiver_branch?: string; registered_by_name?: string }): Promise<{ success: boolean; message: string }> {
   try {
+    const clientId = genClientId();
     const cleanSku = sku.trim().toUpperCase();
     const qty = Number(quantity) || 1;
     const targetBranch = branch || 'Main Warehouse';
-    const prodQ = query(collection(db, 'products'), where('org_id', '==', orgId), where('sku', '==', cleanSku));
-    const prodSnap = await withTimeout(getDocs(prodQ), 'Finding product for intake');
-    if (prodSnap.empty) {
-      const autoBarcode = await generateUniqueBarcode(orgId);
-      await withTimeout(addDoc(collection(db, 'products'), { sku: cleanSku, name: name || `Product ${cleanSku}`, category: 'General', price: 0, cost: 0, safety_stock: 10, barcode: autoBarcode, org_id: orgId, created_at: new Date().toISOString() }), 'Creating product for intake');
+    const approvedByName = resolveApprovalName(approval, extra);
+    if (!approvedByName) return { success: false, message: 'Approval required: Type your full name to approve this action.' };
+    const payload: any = { sku: cleanSku, name, quantity: qty, branch: targetBranch, org_id: orgId, clientId, approved_by_name: approvedByName, supplier: extra?.supplier || '', receiver_name: extra?.receiver_name || approvedByName || '', receiver_branch: extra?.receiver_branch || targetBranch, registered_by_name: extra?.registered_by_name || approvedByName || '' };
+    try {
+      const data = await postToBackend('/api/inventory/intake', payload);
+      await adjustInventoryLocal(orgId, cleanSku, targetBranch, qty).catch(() => {});
+      return { success: true, message: data?.message || `Added ${qty} units of ${cleanSku} to ${targetBranch}.` };
+    } catch (e: any) {
+      if (isValidationError(e)) return { success: false, message: friendlyError(e) };
+      if (!isNetworkError(e)) return { success: false, message: friendlyError(e) };
+      await adjustInventoryLocal(orgId, cleanSku, targetBranch, qty).catch(() => {});
+      await addToOutbox(orgId, '/api/inventory/intake', payload, clientId);
+      return { success: true, message: `Saved offline. Added ${qty} units of ${cleanSku} to ${targetBranch} (will sync).` };
     }
-    const invDocId = `${orgId}_${cleanSku}_${targetBranch.replace(/\s+/g, '_')}`;
-    const invRef = doc(db, 'inventory', invDocId);
-    await withTimeout(runTransaction(db, async (transaction) => {
-      const invDoc = await transaction.get(invRef);
-      if (!invDoc.exists()) {
-        transaction.set(invRef, { org_id: orgId, sku: cleanSku, branch: targetBranch, quantity: qty, updated_at: new Date().toISOString() });
-      } else {
-        const currentQty = Number(invDoc.data().quantity) || 0;
-        transaction.update(invRef, { quantity: currentQty + qty, updated_at: new Date().toISOString() });
-      }
-    }), 'Updating inventory for intake');
-    await withTimeout(addDoc(collection(db, 'activity_logs'), { org_id: orgId, action: `Barcode Intake: +${qty} of ${cleanSku} at ${targetBranch}`, timestamp: new Date().toISOString() }), 'Logging intake');
-    return { success: true, message: `Added ${qty} units of ${cleanSku} to ${targetBranch}.` };
   } catch (err: any) {
     console.error('scanIntake error:', err);
     return { success: false, message: friendlyError(err) };
@@ -413,21 +745,22 @@ export async function scanIntake(sku: string, name: string, quantity: number, br
 
 export async function getDashboardSummary(orgId: string): Promise<{ totalProducts: number; lowStockAlerts: number; totalUnits: number; expiredCount: number; expiring3MonthsCount: number; }> {
   try {
+    const data = await postToBackend('/api/inventory/dashboard', { org_id: orgId });
+    if (data?.ok) return { totalProducts: data.totalProducts || 0, lowStockAlerts: data.lowStockAlerts || 0, totalUnits: data.totalUnits || 0, expiredCount: data.expiredCount || 0, expiring3MonthsCount: data.expiring3MonthsCount || 0 };
+    throw new Error('Dashboard failed');
+  } catch {
     const products = await getInventory(orgId);
     let lowStockAlerts = 0;
     let totalUnits = 0;
     let expiredCount = 0;
     let expiring3MonthsCount = 0;
-
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const in90Days = new Date(today);
     in90Days.setDate(in90Days.getDate() + 90);
-
     for (const p of products) {
       totalUnits += p.total_stock || 0;
       if ((p.total_stock || 0) <= (p.safety_stock || 10)) lowStockAlerts++;
-
       if (p.expiry_date) {
         let expDate: Date | null = null;
         const raw: any = p.expiry_date;
@@ -442,76 +775,39 @@ export async function getDashboardSummary(orgId: string): Promise<{ totalProduct
       }
     }
     return { totalProducts: products.length, lowStockAlerts, totalUnits, expiredCount, expiring3MonthsCount };
-  } catch (e) {
-    return { totalProducts: 0, lowStockAlerts: 0, totalUnits: 0, expiredCount: 0, expiring3MonthsCount: 0 };
   }
 }
 
 export async function getReorders(orgId: string): Promise<PurchaseOrder[]> {
   try {
-    const q = query(collection(db, 'purchase_orders'), where('org_id', '==', orgId));
-    const snap = await withTimeout(getDocs(q), 'Loading reorders');
-    const pos: PurchaseOrder[] = [];
-    snap.forEach(d => { pos.push({ id: d.id, ...d.data() } as PurchaseOrder); });
-    return pos;
+    const data = await postToBackend('/api/inventory/reorders', { org_id: orgId });
+    return data?.orders || [];
   } catch (e) { return []; }
 }
 
-export async function approvePO(poId: string, orgId: string): Promise<{ success: boolean; error?: string }> {
+export async function approvePO(poId: string, orgId: string, approval?: ApprovalOptions): Promise<{ success: boolean; error?: string }> {
   try {
-    const poRef = doc(db, 'purchase_orders', poId);
-    await withTimeout(runTransaction(db, async (transaction) => {
-      const poDoc = await transaction.get(poRef);
-      if (!poDoc.exists()) throw new Error('Purchase Order does not exist.');
-      const poData = poDoc.data() as PurchaseOrder;
-      if (poData.status === 'Approved' || poData.status === 'Received') throw new Error('Already approved');
-      transaction.update(poRef, { status: 'Approved', approved_at: new Date().toISOString() });
-      const invDocId = `${orgId}_${poData.sku}_${poData.branch.replace(/\s+/g, '_')}`;
-      const invRef = doc(db, 'inventory', invDocId);
-      const invDoc = await transaction.get(invRef);
-      if (!invDoc.exists()) {
-        transaction.set(invRef, { org_id: orgId, sku: poData.sku, branch: poData.branch, quantity: poData.quantity, updated_at: new Date().toISOString() });
-      } else {
-        const curQty = Number(invDoc.data().quantity) || 0;
-        transaction.update(invRef, { quantity: curQty + poData.quantity, updated_at: new Date().toISOString() });
-      }
-    }), 'Approving purchase order');
-    await withTimeout(addDoc(collection(db, 'activity_logs'), { org_id: orgId, action: `Approved Purchase Order ${poId}`, timestamp: new Date().toISOString() }), 'Logging PO approval');
-    return { success: true };
+    const clientId = genClientId();
+    const approvedByName = resolveApprovalName(approval, undefined);
+    const data = await postToBackend('/api/inventory/approve-po', { poId, org_id: orgId, clientId, approved_by_name: approvedByName });
+    if (data?.ok || data?.success) return { success: true };
+    return { success: false, error: data?.error || 'Approve PO failed.' };
   } catch (err: any) { return { success: false, error: friendlyError(err) }; }
 }
 
-export async function approveRedistribution(sku: string, sourceBranch: string, targetBranch: string, quantity: number, orgId: string): Promise<{ success: boolean; error?: string }> {
+export async function approveRedistribution(sku: string, sourceBranch: string, targetBranch: string, quantity: number, orgId: string, approval?: ApprovalOptions): Promise<{ success: boolean; error?: string }> {
   try {
     const cleanSku = sku.trim().toUpperCase();
     const qty = Number(quantity);
     if (qty <= 0) return { success: false, error: 'Transfer quantity must be greater than zero.' };
     if (sourceBranch === targetBranch) return { success: false, error: 'Source and target branches must be different.' };
-    const srcInvId = `${orgId}_${cleanSku}_${sourceBranch.replace(/\s+/g, '_')}`;
-    const tgtInvId = `${orgId}_${cleanSku}_${targetBranch.replace(/\s+/g, '_')}`;
-    const srcRef = doc(db, 'inventory', srcInvId);
-    const tgtRef = doc(db, 'inventory', tgtInvId);
-    
-    await withTimeout(runTransaction(db, async (transaction) => {
-      const srcDoc = await transaction.get(srcRef);
-      const tgtDoc = await transaction.get(tgtRef);
-      if (!srcDoc.exists()) throw new Error(`No stock found for SKU ${cleanSku} at ${sourceBranch}.`);
-      const srcQty = Number(srcDoc.data().quantity) || 0;
-      if (srcQty < qty) throw new Error(`Insufficient stock at ${sourceBranch}. Available: ${srcQty}, Requested: ${qty}`);
-      transaction.update(srcRef, { quantity: srcQty - qty, updated_at: new Date().toISOString() });
-      if (!tgtDoc.exists()) {
-        transaction.set(tgtRef, { org_id: orgId, sku: cleanSku, branch: targetBranch, quantity: qty, updated_at: new Date().toISOString(), created_at: new Date().toISOString() });
-      } else {
-        const tgtQty = Number(tgtDoc.data().quantity) || 0;
-        transaction.update(tgtRef, { quantity: tgtQty + qty, updated_at: new Date().toISOString() });
-      }
-    }), 'Approving redistribution');
-    
-    await withTimeout(addDoc(collection(db, 'redistributions'), { org_id: orgId, sku: cleanSku, source_branch: sourceBranch, target_branch: targetBranch, transfer_qty: qty, status: 'Completed', timestamp: new Date().toISOString() }), 'Logging redistribution');
-    await withTimeout(addDoc(collection(db, 'activity_logs'), { org_id: orgId, action: `Redistributed ${qty} units of ${cleanSku} from ${sourceBranch} to ${targetBranch}`, timestamp: new Date().toISOString() }), 'Logging redistribution activity');
-    return { success: true };
-  } catch (err: any) { 
-    return { success: false, error: friendlyError(err) }; 
+    const clientId = genClientId();
+    const approvedByName = resolveApprovalName(approval, undefined);
+    const data = await postToBackend('/api/inventory/approve-redistribution', { sku: cleanSku, sourceBranch, targetBranch, quantity: qty, org_id: orgId, clientId, approved_by_name: approvedByName });
+    if (data?.ok || data?.success) return { success: true };
+    return { success: false, error: data?.error || 'Redistribution failed.' };
+  } catch (err: any) {
+    return { success: false, error: friendlyError(err) };
   }
 }
 

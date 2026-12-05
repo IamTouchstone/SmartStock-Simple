@@ -15,8 +15,9 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { getAuthSession, getDashboardSummary } from '../../services/inventoryService';
+import { getAuthSession, getDashboardSummary, getInventory } from '../../services/inventoryService';
 import { snoozeAlert, SnoozeOption, filterVisibleAlerts } from '../../services/alertsService';
+import { syncAll } from '../../services/syncService';
 
 type AlertItem = {
   id: string;
@@ -33,10 +34,20 @@ type Stats = {
   expiring3MonthsCount: number;
 };
 
+function normalizeNgPhone(raw: string): string {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('234')) return digits;
+  if (digits.startsWith('0')) return `234${digits.slice(1)}`;
+  if (digits.length === 10) return `234${digits}`;
+  return digits;
+}
+
 export default function DashboardScreen() {
   const router = useRouter();
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [syncing, setSyncing] = useState<boolean>(false);
   const [orgName, setOrgName] = useState<string>('SmartStock');
   const [userRole, setUserRole] = useState<string>('Staff');
   const [stats, setStats] = useState<Stats>({
@@ -95,11 +106,27 @@ export default function DashboardScreen() {
           message: `${summary.expiring3MonthsCount} items expire in next 3 months - sell first!`,
         });
       }
-      newAlerts.push({
-        id: 'market-1',
-        type: 'MARKET_DAY',
-        message: 'Tomorrow is Market Day! Check low stock & expired items.',
-      });
+      // Market Day - only if a real market date is tomorrow. No fake alert.
+      try {
+        const items = await getInventory(user.org_id).catch(() => []);
+        const tomorrow = new Date();
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        const tomorrowStr = tomorrow.toDateString();
+        const hasMarketTomorrow = (items || []).some((p: any) => {
+          const dates = p.market_dates || p.marketDates || [];
+          return dates.some((d: string) => {
+            const dd = new Date(d);
+            return !isNaN(dd.getTime()) && dd.toDateString() === tomorrowStr;
+          });
+        });
+        if (hasMarketTomorrow) {
+          newAlerts.push({
+            id: 'market-1',
+            type: 'MARKET_DAY',
+            message: 'Tomorrow is Market Day! Check low stock & expired items.',
+          });
+        }
+      } catch {}
       const visibleAlerts = await filterVisibleAlerts(newAlerts);
       setAlerts(visibleAlerts);
     } catch (err) {
@@ -117,6 +144,25 @@ export default function DashboardScreen() {
   const onRefresh = () => {
     setRefreshing(true);
     loadData();
+  };
+
+  const onSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const res = await syncAll();
+      if (res.offline) {
+        Alert.alert('Offline', 'Saved locally. Will sync when you are back online.');
+      } else if (res.success) {
+        await loadData();
+      } else {
+        Alert.alert('Sync failed', res.error || 'Could not sync. Please try again.');
+      }
+    } catch (e: any) {
+      Alert.alert('Sync failed', e?.message || 'Could not sync.');
+    } finally {
+      setSyncing(false);
+    }
   };
 
   const openSnooze = (alert: AlertItem) => {
@@ -144,7 +190,11 @@ export default function DashboardScreen() {
       return;
     }
     const text = encodeURIComponent(`SmartStock Alert: ${alert.message}`);
-    const cleanPhone = userPhone.replace(/[^0-9]/g, '');
+    const cleanPhone = normalizeNgPhone(userPhone);
+    if (!cleanPhone) {
+      Alert.alert('No phone', 'No valid phone number found for this user.');
+      return;
+    }
     Linking.openURL(`https://wa.me/${cleanPhone}?text=${text}`);
   };
 
@@ -196,9 +246,9 @@ export default function DashboardScreen() {
             <Text style={styles.roleSubtitle}>Logged in as {userRole}</Text>
           </View>
         </View>
-        <TouchableOpacity style={styles.refreshBadge} onPress={onRefresh} activeOpacity={0.7}>
+        <TouchableOpacity style={styles.refreshBadge} onPress={onSync} activeOpacity={0.7} disabled={syncing}>
           <Ionicons name="refresh-outline" size={14} color="#FDF6E9" />
-          <Text style={styles.refreshBadgeText}>Sync</Text>
+          <Text style={styles.refreshBadgeText}>{syncing ? 'Syncing...' : 'Sync'}</Text>
         </TouchableOpacity>
       </View>
 

@@ -1,6 +1,7 @@
-import { collection, doc, getDocs, query, where, addDoc, runTransaction } from 'firebase/firestore';
-import { db } from '../firebaseConfig';
 import { getAuthSession } from './inventoryService';
+import { addToOutbox, adjustInventoryLocal } from './localDb';
+
+const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 
 export type ExpiryAction = 'exchanged' | 'replaced' | 'thrown_away';
 
@@ -22,6 +23,12 @@ export interface ExpiryHistoryItem {
   notes: string;
   org_id: string;
   created_at: string;
+  // HISTORY (Priority 3b)
+  approved_by_name?: string;
+  performed_by_name?: string;
+  receiver_name?: string;
+  receiver_branch?: string;
+  registered_by_name?: string;
 }
 
 export interface ExpiryTotals {
@@ -52,9 +59,16 @@ export function calcTotals(list: ExpiryHistoryItem[]): ExpiryTotals {
   });
   const totalRecoveredValue = totalExchangedValue + totalReplacedValue;
   return {
-    totalExpiredValue, totalExchangedValue, totalReplacedValue, totalRecoveredValue, totalThrownAwayValue,
-    netLoss: totalThrownAwayValue,
-    totalUnitsExpired, totalUnitsExchanged, totalUnitsReplaced, totalUnitsThrownAway,
+    totalExpiredValue,
+    totalExchangedValue,
+    totalReplacedValue,
+    totalRecoveredValue,
+    totalThrownAwayValue,
+    netLoss: totalExpiredValue - totalRecoveredValue,
+    totalUnitsExpired,
+    totalUnitsExchanged,
+    totalUnitsReplaced,
+    totalUnitsThrownAway,
     count: list.length,
   };
 }
@@ -65,30 +79,75 @@ export function actionLabel(a: ExpiryAction): string {
   return 'THROWN AWAY';
 }
 
+async function callBackend(path: string, body: any): Promise<any> {
+  const { token } = await getAuthSession();
+  const res = await fetch(`${BACKEND_URL}${path}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || `Backend failed (${res.status})`);
+  return data;
+}
+
 export async function getSupplierForSku(orgId: string, sku: string): Promise<string> {
   try {
-    const q = query(collection(db, 'purchase_orders'), where('org_id', '==', orgId), where('sku', '==', sku.toUpperCase()));
-    const snap = await getDocs(q);
-    let best: any = null;
-    snap.forEach((d) => {
-      const data = d.data();
-      if (!data.supplier) return;
-      if (!best) { best = data; return; }
-      const rank = (s: string) => s === 'Received' ? 3 : s === 'Approved' ? 2 : 1;
-      if (rank(data.status) > rank(best.status)) best = data;
-      else if (rank(data.status) === rank(best.status) && String(data.created_at || '') > String(best.created_at || '')) best = data;
-    });
-    return best?.supplier || '';
-  } catch { return ''; }
+    const cleanSku = String(sku || '').trim().toUpperCase();
+    if (!cleanSku) return '';
+    const data = await callBackend('/api/history/list', { org_id: orgId });
+    const list = (data?.history || data?.items || []) as any[];
+    const sorted = [...list].sort((a, b) => String(b.disposed_at || b.created_at || '').localeCompare(String(a.disposed_at || a.created_at || '')));
+    const found = sorted.find((r) => String(r.sku || '').toUpperCase() === cleanSku && String(r.supplier || '').trim());
+    return found ? String(found.supplier) : '';
+  } catch {
+    return '';
+  }
 }
 
 export async function getExpiryHistory(orgId: string): Promise<ExpiryHistoryItem[]> {
-  const q = query(collection(db, 'expiry_history'), where('org_id', '==', orgId));
-  const snap = await getDocs(q);
-  const list: ExpiryHistoryItem[] = [];
-  snap.forEach((d) => list.push({ id: d.id, ...(d.data() as any) }));
-  list.sort((a, b) => String(b.disposed_at || '').localeCompare(String(a.disposed_at || '')));
-  return list;
+  try {
+    const data = await callBackend('/api/history/list', { org_id: orgId });
+    const raw = (data?.history || data?.items || []) as any[];
+    const list = raw
+      .filter((r) => r.qty_expired !== undefined || ['exchanged', 'replaced', 'thrown_away'].includes(String(r.action || '').toLowerCase()))
+      .map((r) => {
+        const qtyExpired = Number(r.qty_expired ?? 0) || 0;
+        const unitCost = Number(r.unit_cost ?? 0) || 0;
+        const totalValue = Number(r.total_value ?? r.totalValue ?? (qtyExpired * unitCost)) || 0;
+        return {
+          id: String(r.id || ''),
+          productName: String(r.productName || r.product_name || r.name || ''),
+          sku: String(r.sku || '').toUpperCase(),
+          barcode: String(r.barcode || ''),
+          supplier: String(r.supplier || ''),
+          qty_sold: Number(r.qty_sold ?? 0) || 0,
+          qty_expired: qtyExpired,
+          unit_cost: unitCost,
+          unit_price: Number(r.unit_price ?? 0) || 0,
+          unit_value_lost: Number(r.unit_value_lost ?? unitCost) || 0,
+          total_value: totalValue,
+          expiry_date: String(r.expiry_date || ''),
+          disposed_at: String(r.disposed_at || r.created_at || ''),
+          action: (String(r.action || 'thrown_away').toLowerCase() as ExpiryAction),
+          notes: String(r.notes || ''),
+          org_id: String(r.org_id || orgId),
+          created_at: String(r.created_at || r.disposed_at || ''),
+          approved_by_name: String(r.approved_by_name || ''),
+          performed_by_name: String(r.performed_by_name || r.performedByName || ''),
+          receiver_name: String(r.receiver_name || ''),
+          receiver_branch: String(r.receiver_branch || ''),
+          registered_by_name: String(r.registered_by_name || ''),
+        } as ExpiryHistoryItem;
+      });
+    list.sort((a, b) => String(b.disposed_at || '').localeCompare(String(a.disposed_at || '')));
+    return list;
+  } catch {
+    return [];
+  }
 }
 
 export async function recordExpiry(input: {
@@ -106,6 +165,11 @@ export async function recordExpiry(input: {
   action: ExpiryAction;
   notes?: string;
   branches: { branch: string; quantity: number }[];
+  approved_by_name?: string;
+  approvedByName?: string;
+  receiver_name?: string;
+  receiver_branch?: string;
+  registered_by_name?: string;
 }): Promise<{ success: boolean; error?: string }> {
   try {
     const { user } = await getAuthSession();
@@ -114,10 +178,15 @@ export async function recordExpiry(input: {
     if (!input.qty_expired || input.qty_expired <= 0) return { success: false, error: 'Enter qty expired > 0.' };
     if (!input.supplier.trim()) return { success: false, error: 'Enter supplier.' };
     if (!input.action) return { success: false, error: 'Choose Exchanged, Replaced or Thrown Away.' };
+    // HISTORY: approval name is REQUIRED - no name, no disposal
+    const approvedByName = String((input as any).approved_by_name || (input as any).approvedByName || '').trim();
+    if (!approvedByName) return { success: false, error: 'Approval required: Type your full name to approve this disposal.' };
+
     const total_value = Number(input.qty_expired) * Number(input.unit_cost || 0);
     const now = new Date().toISOString();
-    const actionText = input.action === 'exchanged' ? 'Exchanged' : input.action === 'replaced' ? 'Replaced' : 'Thrown Away';
-    await addDoc(collection(db, 'expiry_history'), {
+    const clientId = `expiry-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const payload = {
+      productId: input.productId,
       productName: input.productName,
       sku: input.sku.toUpperCase(),
       barcode: input.barcode || '',
@@ -132,35 +201,36 @@ export async function recordExpiry(input: {
       disposed_at: input.disposed_at || now.slice(0, 10),
       action: input.action,
       notes: input.notes || '',
+      branches: input.branches || [],
       org_id: orgId,
       created_at: now,
-    });
-    let remaining = Number(input.qty_expired);
-    const sortedBranches = [...(input.branches || [])].sort((a, b) => b.quantity - a.quantity);
-    await runTransaction(db, async (t) => {
-      for (const b of sortedBranches) {
-        if (remaining <= 0) break;
-        const invId = `${orgId}_${input.sku.toUpperCase()}_${(b.branch || 'Main Warehouse').replace(/\s+/g, '_')}`;
-        const invRef = doc(db, 'inventory', invId);
-        const invDoc = await t.get(invRef);
-        if (!invDoc.exists()) continue;
-        const cur = Number(invDoc.data().quantity) || 0;
-        const take = Math.min(cur, remaining);
-        if (take > 0) {
-          t.update(invRef, { quantity: cur - take, updated_at: now });
-          remaining -= take;
-        }
+      clientId,
+      approved_by_name: approvedByName,
+      receiver_name: String((input as any).receiver_name || approvedByName || ''),
+      receiver_branch: String((input as any).receiver_branch || input.branches?.[0]?.branch || 'Main Warehouse'),
+      registered_by_name: String((input as any).registered_by_name || approvedByName || ''),
+    };
+
+    try {
+      const data = await callBackend('/api/history/disposal', payload);
+      if (!data?.success) return { success: false, error: data?.error || 'Failed to save expiry.' };
+      return { success: true };
+    } catch (netErr: any) {
+      const msg = String(netErr?.message || '');
+      if (msg.includes('APPROVAL_NAME_REQUIRED')) return { success: false, error: 'Approval required: Type your full name to approve this disposal.' };
+      if (msg.includes('Insufficient stock') || msg.includes('WRONG_ORG') || msg.includes('MISSING_SKU') || msg.includes('INVALID_QTY')) {
+        return { success: false, error: msg };
       }
-    });
-    await addDoc(collection(db, 'activity_logs'), {
-      org_id: orgId,
-      action: `Expiry: ${input.qty_expired} x ${input.productName} (${input.sku}) - ${actionText} - Value ₦${total_value.toLocaleString()}`,
-      timestamp: now,
-    });
-    return { success: true };
+      // Real network error only: queue offline WITH the approval name, so history is not lost on sync
+      await adjustInventoryLocal(orgId, payload.sku, payload.branches?.[0]?.branch || 'Main Warehouse', -payload.qty_expired).catch(() => {});
+      await addToOutbox(orgId, '/api/history/disposal', payload, clientId);
+      return { success: true };
+    }
   } catch (e: any) {
     let msg = e?.message || 'Failed to save expiry.';
-    if (msg.includes('Missing or insufficient') || msg.includes('permission')) msg = 'Missing or insufficient permissions. Go to Firebase Console > Firestore > Rules > allow expiry_history for logged in users, Publish, then log out and log in again.';
+    if (msg.includes('Missing or insufficient') || msg.includes('permission')) {
+      msg = 'Missing or insufficient permissions. Check backend rules, then log out and log in again.';
+    }
     return { success: false, error: msg };
   }
 }
