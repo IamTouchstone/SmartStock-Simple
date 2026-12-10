@@ -1,9 +1,47 @@
-// api/lpo.js - SmartStock LPO Backend for Vercel
-// PUBLIC: GET + PATCH require lpoNumber + shareToken, NO login.
-// PRIVATE: POST requires Authorization Bearer token (from SmartStock app) OR is best-effort.
-// STORAGE: in-memory Map for now. Vercel restarts clear it. For persistent storage, use Upstash Redis / Supabase version.
-// STATUS FLOW (same as app): Draft -> Sent -> Accepted -> Delivered -> Invoiced -> Paid
+// api/lpo.js - SmartStock LPO Backend for Vercel + Firebase Firestore
+// PUBLIC: GET + PATCH require lpoNumber + shareToken, NO login. Works for global users worldwide, no registration needed.
+// PRIVATE: POST syncs from SmartStock app.
+// STORAGE: Firestore collection "lpos", doc ID = lpoNumber. Persistent across Vercel restarts.
+// STATUS FLOW: Draft -> Sent -> Accepted -> Delivered -> Invoiced -> Paid
 // PUBLIC PATCH ONLY ALLOWS: Sent -> Accepted, Sent -> Declined
+// ENV: Uses existing Vercel var FIREBASE_SERVICE_ACCOUNT_JSON (your old setup). Falls back to 3 separate vars if present.
+
+let admin = null;
+let db = null;
+
+function getDb() {
+  if (db) return db;
+  // eslint-disable-next-line global-require
+  admin = require('firebase-admin');
+  if (!admin.apps.length) {
+    // Option 1: Use existing Vercel var - FIREBASE_SERVICE_ACCOUNT_JSON (your old setup, keep it)
+    const jsonStr = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (jsonStr) {
+      let serviceAccount;
+      try {
+        serviceAccount = typeof jsonStr === 'string' ? JSON.parse(jsonStr) : jsonStr;
+      } catch {
+        throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.');
+      }
+      if (serviceAccount.private_key && serviceAccount.private_key.includes('\\n')) {
+        serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+      }
+      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+    } else {
+      // Option 2: Fallback to 3 separate vars, if you ever add them
+      const projectId = process.env.FIREBASE_PROJECT_ID;
+      const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+      let privateKey = process.env.FIREBASE_PRIVATE_KEY || '';
+      if (privateKey.includes('\\n')) privateKey = privateKey.replace(/\\n/g, '\n');
+      if (!projectId || !clientEmail || !privateKey) {
+        throw new Error('Missing Firebase env: FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY');
+      }
+      admin.initializeApp({ credential: admin.credential.cert({ projectId, clientEmail, privateKey }) });
+    }
+  }
+  db = admin.firestore();
+  return db;
+}
 
 const ALLOWED_NEXT = {
   Draft: ['Sent'],
@@ -15,12 +53,9 @@ const ALLOWED_NEXT = {
   Paid: [],
 };
 
-// Public actions allowed via share link (no login)
 const PUBLIC_ALLOWED = {
   Sent: ['Accepted', 'Declined'],
 };
-
-const store = globalThis.__SMARTSTOCK_LPOS__ || (globalThis.__SMARTSTOCK_LPOS__ = new Map());
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -32,11 +67,6 @@ function send(res, status, obj) {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
   res.end(JSON.stringify(obj));
-}
-
-function cleanLpo(lpo) {
-  // Return full LPO - it is already public via token, but never return internal fields if any
-  return lpo;
 }
 
 function validateLpo(lpo) {
@@ -64,14 +94,14 @@ module.exports = async (req, res) => {
     res.end('');
     return;
   }
-
-  // Parse body for POST / PATCH (Vercel may give string or object)
   let body = req.body || {};
   if (typeof body === 'string') {
     try { body = JSON.parse(body); } catch { body = {}; }
   }
-
   try {
+    const firestore = getDb();
+    const col = firestore.collection('lpos');
+
     // ---------- GET /api/lpo?lpoNumber=...&token=... ----------
     if (req.method === 'GET') {
       const lpoNumber = String(req.query.lpoNumber || req.query.lpo_number || '');
@@ -79,11 +109,15 @@ module.exports = async (req, res) => {
       if (!lpoNumber || !token) {
         return send(res, 400, { success: false, error: 'lpoNumber and token are required.' });
       }
-      const found = store.get(lpoNumber);
-      if (!found || found.shareToken !== token) {
+      const snap = await col.doc(lpoNumber).get();
+      if (!snap.exists) {
         return send(res, 404, { success: false, error: 'LPO not found or link expired. Ask buyer to resend link.' });
       }
-      return send(res, 200, { success: true, lpo: cleanLpo(found) });
+      const found = snap.data();
+      if (found.shareToken !== token) {
+        return send(res, 404, { success: false, error: 'LPO not found or link expired.' });
+      }
+      return send(res, 200, { success: true, lpo: found });
     }
 
     // ---------- POST /api/lpo - Save / Sync LPO from SmartStock app ----------
@@ -92,18 +126,19 @@ module.exports = async (req, res) => {
       const err = validateLpo(lpo);
       if (err) return send(res, 400, { success: false, error: err });
       recalcTotals(lpo);
-      // If LPO already exists, keep its history unless new history is longer (app is source of truth for history)
-      const existing = store.get(lpo.lpoNumber);
-      if (existing && Array.isArray(existing.history) && Array.isArray(lpo.history)) {
-        if (existing.history.length > lpo.history.length) {
+      const ref = col.doc(lpo.lpoNumber);
+      const existingSnap = await ref.get();
+      if (existingSnap.exists) {
+        const existing = existingSnap.data();
+        if (Array.isArray(existing.history) && Array.isArray(lpo.history) && existing.history.length > lpo.history.length) {
           lpo.history = existing.history;
           lpo.status = existing.status;
         }
       }
       if (!Array.isArray(lpo.history)) lpo.history = [];
       lpo.updatedAt = new Date().toISOString();
-      store.set(lpo.lpoNumber, lpo);
-      return send(res, 200, { success: true, lpo: cleanLpo(lpo) });
+      await ref.set(lpo, { merge: true });
+      return send(res, 200, { success: true, lpo });
     }
         // ---------- PATCH /api/lpo - Public Accept / Decline + In-app status updates ----------
     if (req.method === 'PATCH') {
@@ -121,34 +156,38 @@ module.exports = async (req, res) => {
       if (!to) {
         return send(res, 400, { success: false, error: 'to status is required.' });
       }
-      const found = store.get(lpoNumber);
-      if (!found || found.shareToken !== shareToken) {
+      const ref = col.doc(lpoNumber);
+      const snap = await ref.get();
+      if (!snap.exists) {
         return send(res, 404, { success: false, error: 'LPO not found or link expired.' });
       }
-      // Public link only allows Sent -> Accepted / Declined. Everything else must be done in-app with Bearer token.
-      // If caller has Authorization header, allow full flow (in-app buyer/supplier). If no auth, restrict to public.
+      const found = snap.data();
+      if (found.shareToken !== shareToken) {
+        return send(res, 404, { success: false, error: 'LPO not found or link expired.' });
+      }
       const hasAuth = !!req.headers.authorization;
       const allowedFrom = hasAuth ? (ALLOWED_NEXT[found.status] || []) : (PUBLIC_ALLOWED[found.status] || []);
       if (!allowedFrom.includes(to)) {
         return send(res, 400, { success: false, error: `Cannot move LPO from ${found.status} to ${to}. ${hasAuth ? '' : 'Public link only allows Accept / Decline when status is Sent.'}` });
       }
       const now = new Date().toISOString();
-      found.status = to;
-      found.approvedByName = byName;
-      found.updatedAt = now;
-      if (!Array.isArray(found.history)) found.history = [];
-      found.history.push({ at: now, status: to, byName, note: note || `Status changed to ${to} via ${hasAuth ? 'app' : 'public link'}` });
-      // Optional fields for Delivered / Invoiced / Paid when called from app with auth
-      if (body.invoiceNumber !== undefined) found.invoiceNumber = body.invoiceNumber;
-      if (body.invoiceUri !== undefined) found.invoiceUri = body.invoiceUri;
-      if (body.invoiceAmount !== undefined) found.invoiceAmount = Number(body.invoiceAmount) || 0;
-      if (body.paymentMethod !== undefined) found.paymentMethod = body.paymentMethod;
-      if (body.paymentDate !== undefined) found.paymentDate = body.paymentDate;
-      if (body.paymentReference !== undefined) found.paymentReference = body.paymentReference;
-      if (body.deliveryProofUri !== undefined) found.deliveryProofUri = body.deliveryProofUri;
-      if (body.deliveryNote !== undefined) found.deliveryNote = body.deliveryNote;
-      store.set(lpoNumber, found);
-      return send(res, 200, { success: true, lpo: cleanLpo(found) });
+      const updates = {
+        status: to,
+        approvedByName: byName,
+        updatedAt: now,
+        history: [...(Array.isArray(found.history) ? found.history : []), { at: now, status: to, byName, note: note || `Status changed to ${to} via ${hasAuth ? 'app' : 'public link'}` }],
+      };
+      if (body.invoiceNumber !== undefined) updates.invoiceNumber = body.invoiceNumber;
+      if (body.invoiceUri !== undefined) updates.invoiceUri = body.invoiceUri;
+      if (body.invoiceAmount !== undefined) updates.invoiceAmount = Number(body.invoiceAmount) || 0;
+      if (body.paymentMethod !== undefined) updates.paymentMethod = body.paymentMethod;
+      if (body.paymentDate !== undefined) updates.paymentDate = body.paymentDate;
+      if (body.paymentReference !== undefined) updates.paymentReference = body.paymentReference;
+      if (body.deliveryProofUri !== undefined) updates.deliveryProofUri = body.deliveryProofUri;
+      if (body.deliveryNote !== undefined) updates.deliveryNote = body.deliveryNote;
+      await ref.set(updates, { merge: true });
+      const updatedSnap = await ref.get();
+      return send(res, 200, { success: true, lpo: updatedSnap.data() });
     }
 
     return send(res, 405, { success: false, error: 'Method not allowed. Use GET, POST, PATCH.' });
