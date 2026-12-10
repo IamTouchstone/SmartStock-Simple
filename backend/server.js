@@ -5,7 +5,7 @@ const admin = require('firebase-admin');
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '20mb' }));
-
+app.use('/api/lpo', require('./lpo'));
 // --- Firebase Admin (never crash on startup) ---
 let db = null;
 try {
