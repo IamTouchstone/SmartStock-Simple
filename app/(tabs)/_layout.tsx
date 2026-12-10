@@ -11,7 +11,7 @@ type Tab = { name: string; title: string; label: string; icon: Icon; active: Ico
 const TABS: Tab[] = [
   { name: 'dashboard', title: 'Dashboard', label: 'Home', icon: 'grid-outline', active: 'grid' },
   { name: 'inventory', title: 'Inventory', label: 'Stock', icon: 'cube-outline', active: 'cube' },
-  { name: 'market', title: 'Market Buy', label: 'Market', icon: 'storefront-outline', active: 'storefront' },
+   { name: 'orders', title: 'Orders', label: 'Orders', icon: 'document-text-outline', active: 'document-text' },
   { name: 'shelf', title: 'Shelf Display', label: 'Shelf', icon: 'layers-outline', active: 'layers' },
   { name: 'requests', title: 'Requests', label: 'Requests', icon: 'people-outline', active: 'people' },
   { name: 'pos', title: 'POS', label: 'POS', icon: 'calculator-outline', active: 'calculator' },
@@ -90,9 +90,10 @@ export default function TabsLayout() {
           }}
         />
 
-        <Tabs.Screen name="index" options={{ href: null }} />
+                <Tabs.Screen name="index" options={{ href: null }} />
         <Tabs.Screen name="add-request" options={{ href: null }} />
         <Tabs.Screen name="expiry-history" options={{ title: 'Expiry History', href: null }} />
+        <Tabs.Screen name="market" options={{ title: 'Market Buy', href: null }} />
       </Tabs>
 
       <Modal visible={showAddMenu} transparent animationType="slide" onRequestClose={() => setShowAddMenu(false)}>
