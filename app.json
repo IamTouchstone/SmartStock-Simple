@@ -2,7 +2,7 @@
   "expo": {
     "name": "SmartStock",
     "slug": "smartstock",
-    "version": "1.1.6",
+    "version": "1.1.7",
     "orientation": "portrait",
     "icon": "./assets/images/icon-512.png",
     "scheme": "smartstock",
@@ -22,7 +22,7 @@
         "backgroundColor": "#0B3B2E"
       },
       "package": "com.smartstock.app",
-      "versionCode": 10,
+      "versionCode": 11,
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",
@@ -52,7 +52,6 @@
           "cameraPermission": "Allow SmartStock to scan barcodes"
         }
       ],
-      "expo-av",
       [
         "expo-notifications",
         {
