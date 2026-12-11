@@ -19,7 +19,7 @@
         "EXPO_PUBLIC_OCR_API_KEY": "K88349281388957"
       }
     },
-    "production": {
+       "production-apk": {
       "android": {
         "buildType": "apk"
       },
