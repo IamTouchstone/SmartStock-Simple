@@ -20,11 +20,12 @@
       }
     },
       "production-apk": {
-        "distribution": "internal",
-        "android": {
-          "buildType": "apk"
-        },
-      "env": {
+  "distribution": "internal",
+  "android": {
+    "buildType": "apk",
+    "gradleCommand": ":app:assembleRelease -PreactNativeArchitectures=arm64-v8a"
+  },
+  "env": {
         "EAS_BUILD_NO_EXPO_GO_WARNING": "true",
         "EXPO_PUBLIC_FIREBASE_API_KEY": "AIzaSyDouC2zVQ3lRDONRJJFootUbKVU9YKiJ0g",
         "EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN": "smartstock-424c3.firebaseapp.com",
