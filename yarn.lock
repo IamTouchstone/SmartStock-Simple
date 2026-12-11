@@ -2753,6 +2753,11 @@ expo-asset@~58.0.20:
     "@expo/image-utils" "^0.12.6"
     expo-constants "~58.0.15"
 
+expo-audio@^58.0.12:
+  version "58.0.12"
+  resolved "https://registry.npmjs.org/expo-audio/-/expo-audio-58.0.12.tgz"
+  integrity sha512-PNVqGyxZET+hSQ/JfX29VPzdj+W5qo7zRSQabN4T/0+EmnnMvyPf5u6FbaGWQuerXKMvKIy7RwSc13ldaye1RA==
+
 expo-auth-session@~58.0.17:
   version "58.0.17"
   resolved "https://registry.npmjs.org/expo-auth-session/-/expo-auth-session-58.0.17.tgz"

@@ -1,34 +1,31 @@
 // services/voiceService.ts - Voice recording + transcription
-// FIXED to match real server contract in backend/server.js:
-// Server route is POST /api/voice/transcribe (NOT /api/transcribe)
-// Server expects JSON { audioBase64 } + Authorization: Bearer <token> (NOT FormData / multipart)
+// Migrated from expo-av (deprecated, crashes on New Architecture) to expo-audio
+// Server route is POST /api/voice/transcribe
+// Server expects JSON { audioBase64 } + Authorization: Bearer <token>
 // Server returns { ok: true, text, transcription }
-// Agent (app/(tabs)/agent.tsx) imports: startRecording, stopRecording, transcribeRecording, useVoiceService
-// This file now exports all 4. No FormData is used anywhere - that was the cause of
-// "Unsupported FormDataPart implementation" on Android.
 import { useEffect } from 'react';
-import { Audio } from 'expo-av';
+import { AudioModule, AudioRecorder, RecordingPresets } from 'expo-audio';
 import * as FileSystem from 'expo-file-system';
 import { BACKEND_URL, getAuthSession } from './inventoryService';
 
-let recording: Audio.Recording | null = null;
+let recorder: AudioRecorder | null = null;
 
 // Hook used by AgentScreen: useVoiceService() - prepares audio mode, cleans up on unmount
 export function useVoiceService() {
   useEffect(() => {
     (async () => {
       try {
-        await Audio.setAudioModeAsync({
-          allowsRecordingIOS: true,
-          playsInSilentModeIOS: true,
-          staysActiveInBackground: false,
+        await AudioModule.setAudioModeAsync({
+          allowsRecording: true,
+          playsInSilentMode: true,
+          shouldPlayInBackground: false,
         });
       } catch {}
     })();
     return () => {
-      if (recording) {
-        recording.stopAndUnloadAsync().catch(() => {});
-        recording = null;
+      if (recorder) {
+        recorder.stop().catch(() => {});
+        recorder = null;
       }
     };
   }, []);
@@ -37,23 +34,23 @@ export function useVoiceService() {
 
 export async function startVoiceRecording(): Promise<boolean> {
   try {
-    const perm = await Audio.requestPermissionsAsync();
+    const perm = await AudioModule.requestRecordingPermissionsAsync();
     if (perm.status !== 'granted') {
       throw new Error('Microphone permission denied. Allow mic in Settings to use voice.');
     }
-    await Audio.setAudioModeAsync({
-      allowsRecordingIOS: true,
-      playsInSilentModeIOS: true,
-      staysActiveInBackground: false,
+    await AudioModule.setAudioModeAsync({
+      allowsRecording: true,
+      playsInSilentMode: true,
+      shouldPlayInBackground: false,
     });
-    // Clean up any old recording
-    if (recording) {
-      try { await recording.stopAndUnloadAsync(); } catch {}
-      recording = null;
+    // Clean up any old recorder
+    if (recorder) {
+      try { await recorder.stop(); } catch {}
+      recorder = null;
     }
-    recording = new Audio.Recording();
-    await recording.prepareToRecordAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
-    await recording.startAsync();
+    recorder = new AudioRecorder(RecordingPresets.HIGH_QUALITY);
+    await recorder.prepareToRecordAsync();
+    recorder.record();
     return true;
   } catch (e: any) {
     console.log('startVoiceRecording error', e);
@@ -63,24 +60,24 @@ export async function startVoiceRecording(): Promise<boolean> {
 
 export async function stopVoiceRecording(): Promise<string | null> {
   try {
-    if (!recording) return null;
-    await recording.stopAndUnloadAsync();
-    const uri = recording.getURI();
-    recording = null;
-    await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
-    return uri;
+    if (!recorder) return null;
+    await recorder.stop();
+    const uri = recorder.uri;
+    recorder = null;
+    await AudioModule.setAudioModeAsync({ allowsRecording: false });
+    return uri ?? null;
   } catch (e) {
     console.log('stopVoiceRecording error', e);
-    recording = null;
+    recorder = null;
     return null;
   }
 }
 
 export async function cancelVoiceRecording(): Promise<void> {
   try {
-    if (recording) {
-      await recording.stopAndUnloadAsync();
-      recording = null;
+    if (recorder) {
+      await recorder.stop();
+      recorder = null;
     }
   } catch {}
 }
@@ -95,7 +92,6 @@ function getMimeFromUri(uri: string): string {
 }
 
 // Core transcribe - reads file as base64, POSTs JSON to /api/voice/transcribe with Bearer token
-// This matches backend/server.js exactly. No FormData, no multipart, no manual Content-Type boundary.
 export async function transcribeAudioFile(audioUri: string): Promise<string> {
   if (!audioUri) throw new Error('No audio file to transcribe.');
   const info = await FileSystem.getInfoAsync(audioUri);
@@ -103,12 +99,10 @@ export async function transcribeAudioFile(audioUri: string): Promise<string> {
   // @ts-ignore - fileInfo.size exists on FileInfo
   if ((info as any).size === 0) throw new Error('Audio file is empty. Hold mic longer and try again.');
 
-  // Auth - server calls verifyUser(req) which requires Bearer token
   const session = await getAuthSession();
   const token = (session as any)?.token || '';
   if (!token) throw new Error('Please log in again to use SmartStock Agent.');
 
-  // Convert audio file to base64 - server does Buffer.from(audioBase64, 'base64')
   const audioBase64 = await FileSystem.readAsStringAsync(audioUri, { encoding: 'base64' as any });
   if (!audioBase64) throw new Error('Could not read audio file. Try recording again.');
 
@@ -149,8 +143,6 @@ export async function recordAndTranscribe(): Promise<string> {
 }
 
 // Aliases - these are the exact names app/(tabs)/agent.tsx imports.
-// Previously transcribeRecording and useVoiceService did NOT exist, so Agent crashed.
-// Now they exist and point to the fixed implementation above.
 export const startRecording = startVoiceRecording;
 export const stopRecording = stopVoiceRecording;
 export const transcribeVoice = transcribeAudioFile;
@@ -159,7 +151,5 @@ export const transcribeRecording = transcribeAudioFile;
 export const cancelRecording = cancelVoiceRecording;
 
 export async function speakText(_text: string): Promise<void> {
-  // Placeholder - TTS is handled elsewhere if you use expo-speech
-  // Keep this so imports don't break
   return;
 }

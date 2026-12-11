@@ -22,7 +22,7 @@
         "backgroundColor": "#0B3B2E"
       },
       "package": "com.smartstock.app",
-      "versionCode": 11,
+      "versionCode": 12,
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",
