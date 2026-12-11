@@ -1,6 +1,7 @@
 // app/lpo-detail.tsx - LPO Detail
 // One screen for Buyer + Supplier. Status flow enforced. Approval name REQUIRED for every action.
 // PDF uses letterhead image if set, else logo + company text.
+// File 6 wired: Supplier Invoice + Receipt buttons in Actions card.
 import React, { useState, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput, Image, Share } from 'react-native';
 import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
@@ -136,7 +137,8 @@ export default function LpoDetailScreen() {
       await Share.share({ message: buildShareText(lpo), url: buildShareLink(lpo), title: `LPO ${lpo.lpoNumber}` });
     } catch {}
   };
-    const handleGeneratePdf = async () => {
+
+  const handleGeneratePdf = async () => {
     if (!lpo) return;
     setPdfBusy(true);
     try {
@@ -281,6 +283,16 @@ export default function LpoDetailScreen() {
               </TouchableOpacity>
             ))
           )}
+          {(lpo.status === 'Delivered' || lpo.status === 'Invoiced' || lpo.status === 'Paid') ? (
+            <TouchableOpacity onPress={() => router.push({ pathname: '/lpo-invoice', params: { id: lpo.id, mode: 'invoice' } } as any)} style={[styles.actionBtn, { backgroundColor: '#A78BFA' }]}>
+              <Text style={styles.actionText}>Generate Supplier Invoice PDF</Text>
+            </TouchableOpacity>
+          ) : null}
+          {lpo.status === 'Paid' ? (
+            <TouchableOpacity onPress={() => router.push({ pathname: '/lpo-invoice', params: { id: lpo.id, mode: 'receipt' } } as any)} style={[styles.actionBtn, { backgroundColor: '#10B981' }]}>
+              <Text style={styles.actionText}>Generate Receipt PDF (PAID)</Text>
+            </TouchableOpacity>
+          ) : null}
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
             <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share Link</Text></TouchableOpacity>
             <TouchableOpacity onPress={handleGeneratePdf} disabled={pdfBusy} style={[styles.secondaryBtn, { flex: 1 }]}>

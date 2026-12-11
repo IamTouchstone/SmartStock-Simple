@@ -1,6 +1,6 @@
 // app/(tabs)/orders.tsx - Orders home for LPOs
 // Clean: LPOs + Company only. Market Planner / Customer Requests stay in Market tab for now.
-// File 3 = Create LPO, File 4 = LPO Detail. Buttons for those show a message until File 3/4 land.
+// Wired: + New LPO -> /lpo-create, Tap LPO -> /lpo-detail, Invoice/Receipt in Detail.
 import React, { useState, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput, Image, Share, RefreshControl } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
@@ -152,15 +152,9 @@ export default function OrdersScreen() {
       await Share.share({ message: buildShareText(lpo), url: buildShareLink(lpo), title: `LPO ${lpo.lpoNumber}` });
     } catch {}
   };
+
   const handleOpenLpo = (lpo: Lpo) => {
-    Alert.alert(
-      `LPO ${lpo.lpoNumber}`,
-      `${lpo.supplierName}\n${currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')} • ${lpo.status}\nDelivery: ${lpo.deliveryDate || '-'}\n\nFile 4 (LPO Detail) is next - it will open the full view with Accept / Delivered / Paid here.`,
-      [
-        { text: 'Share Link', onPress: () => handleShareLpo(lpo) },
-        { text: 'Close', style: 'cancel' },
-      ]
-    );
+    router.push({ pathname: '/lpo-detail', params: { id: lpo.id } } as any);
   };
 
   const handleNewLpo = () => {
@@ -171,9 +165,10 @@ export default function OrdersScreen() {
       ]);
       return;
     }
-    Alert.alert('File 3 is next', 'Create LPO screen is File 3. Say "File 3" and I will give it to you - it will use this Company Profile automatically.');
+    router.push('/lpo-create' as any);
   };
-    if (loading) {
+
+  if (loading) {
     return (
       <View style={[styles.container, { justifyContent: 'center', alignItems: 'center' }]}>
         <ActivityIndicator color="#FDF6E9" size="large" />
@@ -285,6 +280,10 @@ export default function OrdersScreen() {
               <Ionicons name="create-outline" size={16} color="#0B3B2E" />
               <Text style={styles.editCompanyText}>Edit Company Profile</Text>
             </TouchableOpacity>
+            <TouchableOpacity onPress={() => router.push('/market-checklist' as any)} style={[styles.editCompanyBtn, { backgroundColor: '#10B981', marginTop: 10 }]}>
+  <Ionicons name="cart-outline" size={16} color="#fff" />
+  <Text style={[styles.editCompanyText, { color: '#fff' }]}>Open Market / Shopping List</Text>
+</TouchableOpacity>
             <Text style={styles.voiceHint}>Logo + Letterhead are optional. If no letterhead, PDF uses Logo + Company Name + Address — still professional.</Text>
           </View>
 

@@ -1138,29 +1138,83 @@ app.post('/api/receipt/get', async (req, res) => {
 });
 
 // --- Voice ---
+
+const GROQ_TRANSCRIPTION_URL = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const GROQ_TRANSCRIPTION_MODEL = 'whisper-large-v3';
+const VOICE_MIN_BYTES = 1000;
+const VOICE_FILE_NAME = 'voice.m4a';
+const VOICE_MIME_TYPE = 'audio/m4a';
+
+async function transcribeWithGroq({ apiKey, audioBuffer }) {
+  const formData = new FormData();
+  formData.append(
+    'file',
+    new Blob([audioBuffer], { type: VOICE_MIME_TYPE }),
+    VOICE_FILE_NAME
+  );
+  formData.append('model', GROQ_TRANSCRIPTION_MODEL);
+  formData.append('language', 'en');
+
+  const response = await fetch(GROQ_TRANSCRIPTION_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: formData,
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data?.error?.message || 'TRANSCRIBE_FAILED');
+  }
+
+  return String(data.text || '').trim();
+}
+
 app.post('/api/voice/transcribe', async (req, res) => {
   try {
     const user = await verifyUser(req);
     const { audioBase64 } = req.body || {};
-    if (!audioBase64) return res.status(400).json({ ok: false, error: 'MISSING_AUDIO' });
-    const key = process.env.GROQ_API_KEY || '';
-    if (!key) return res.status(500).json({ ok: false, error: 'VOICE_NOT_CONFIGURED' });
-    const boundary = '----smartstockvoice';
-    const buf = Buffer.from(audioBase64, 'base64');
-    const bodyParts = [];
-    bodyParts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.webm"\r\n\r\n`));
-    bodyParts.push(buf);
-    bodyParts.push(Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-large-v3\r\n--${boundary}--\r`));
-    const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': `multipart/form-data; boundary=${boundary}` },
-      body: Buffer.concat(bodyParts),
+
+    if (!audioBase64) {
+      return res.status(400).json({ ok: false, error: 'MISSING_AUDIO' });
+    }
+
+    const groqApiKey = process.env.GROQ_API_KEY || '';
+    if (!groqApiKey) {
+      return res.status(500).json({ ok: false, error: 'VOICE_NOT_CONFIGURED' });
+    }
+
+    const audioBuffer = Buffer.from(audioBase64, 'base64');
+
+    if (audioBuffer.length === 0) {
+      return res.status(400).json({ ok: false, error: 'EMPTY_AUDIO' });
+    }
+
+    if (audioBuffer.length < VOICE_MIN_BYTES) {
+      return res.status(400).json({ ok: false, error: 'AUDIO_TOO_SHORT' });
+    }
+
+    const text = await transcribeWithGroq({
+      apiKey: groqApiKey,
+      audioBuffer,
     });
-    const data = await r.json();
-    if (!r.ok) throw new Error(data?.error?.message || 'TRANSCRIBE_FAILED');
-    const text = data.text || '';
-    return res.json({ ok: true, text, transcription: text, org_id: user.org_id });
-  } catch (e) { console.error('[Voice]', e); return handleRouteError(res, e, 'VOICE_TRANSCRIBE_FAILED'); }
+
+    if (!text) {
+      return res.status(400).json({ ok: false, error: 'EMPTY_TRANSCRIPTION' });
+    }
+
+    return res.json({
+      ok: true,
+      text,
+      transcription: text,
+      org_id: user.org_id,
+    });
+  } catch (error) {
+    console.error('[Voice]', error);
+    return handleRouteError(res, error, 'VOICE_TRANSCRIBE_FAILED');
+  }
 });
 
 app._helpers = { verifyUser, assertOrgMatch, assertBranchAccess, checkClientId, needsWebSearch, ean13CheckDigit, handleRouteError, safeClientDocId, getApprovalName, requireApprovalName, buildHistoryEntry, getPerformerName };

@@ -2,7 +2,6 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { StyleSheet, Text, View, TextInput, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator, Alert, ScrollView, Modal, Platform, Image } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter, useLocalSearchParams } from 'expo-router';
-import { Picker } from '@react-native-picker/picker';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
@@ -25,25 +24,23 @@ function parseDate(raw: any): Date | null {
   }
   return null;
 }
-
 function startOfDay(d: Date): Date {
   const c = new Date(d);
   c.setHours(0, 0, 0, 0);
   return c;
 }
-
 function expiryDay(raw: any): Date | null {
   const d = parseDate(raw);
   if (!d) return null;
   return startOfDay(d);
 }
-
 function formatDate(raw: any): string {
   const d = parseDate(raw);
   if (!d) return '-';
   return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 }
-
+function normBranch(s: any): string { return String(s || '').trim().toLowerCase(); }
+function cleanBranch(s: any): string { return String(s || '').trim(); }
 function formatDateTime(raw: any): string {
   const d = parseDate(raw);
   if (!d) return '';
@@ -70,6 +67,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [fromBranch, setFromBranch] = useState('');
   const [toBranch, setToBranch] = useState('');
   const [transferQty, setTransferQty] = useState('');
+  const [transferSaving, setTransferSaving] = useState(false);
+  const [localHistory, setLocalHistory] = useState<any[]>([]);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editProduct, setEditProduct] = useState<ProductItem|null>(null);
   const [editName, setEditName] = useState('');
@@ -120,13 +119,16 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       setCurrencySymbol(user.currency_symbol || '₦');
       const [items, bList] = await Promise.all([getInventory(orgId), getBranches(orgId)]);
       setProducts(items);
-      if (bList.length > 0) setBranches(bList);
+      const fromApi: string[] = (bList || []).map((b: any) => typeof b === 'string' ? String(b).trim() : String(b?.branch || b?.name || '').trim()).filter(Boolean);
+      const fromProducts: string[] = [];
+      (items || []).forEach((p: any) => { (p.branches || []).forEach((br: any) => { if (br?.branch) fromProducts.push(String(br.branch)); }); });
+      const mergedBranches = Array.from(new Set([...fromApi, ...fromProducts]));
+      if (mergedBranches.length > 0) setBranches(mergedBranches);
     } catch (e) { console.error(e); } finally { setLoading(false); setRefreshing(false); }
   }, [router]);
 
   useEffect(() => { loadData(); }, [loadData]);
   useEffect(() => { if(initialFilter || paramFilter) setActiveFilter((initialFilter || paramFilter) as FilterType); }, [initialFilter, paramFilter]);
-
   const onRefresh = () => { setRefreshing(true); loadData(); };
 
   // --- APPROVAL FLOW ---
@@ -160,24 +162,27 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setHistoryLoading(true);
     try {
       const list = await getProductHistory(userOrgId);
-      setHistoryList(list);
-    } catch (e) { setHistoryList([]); }
+      const serverList = list || [];
+      const mineNotYetSaved = localHistory.filter((h: any) => !serverList.some((s: any) => s.sku === h.sku && s.details === h.details));
+      const merged = [...mineNotYetSaved, ...serverList].sort((a: any, b: any) => String(b.created_at || b.disposed_at || '').localeCompare(String(a.created_at || a.disposed_at || '')));
+      setHistoryList(merged);
+    } catch (e) { setHistoryList([...localHistory]); }
     finally { setHistoryLoading(false); }
   };
-
   const openHistory = () => { setShowHistoryModal(true); loadHistory(); };
-
   const openPerProductHistory = async (item: ProductItem) => {
     setPerProductHistoryProduct(item);
     setShowPerProductHistoryModal(true);
     setPerProductHistoryLoading(true);
     try {
       const list = await getProductHistoryBySku(item.sku, userOrgId);
-      setPerProductHistory(list);
-    } catch { setPerProductHistory([]); }
+      const serverPer = list || [];
+      const mine = localHistory.filter((h: any) => h.sku === item.sku && !serverPer.some((s: any) => s.details === h.details));
+      const merged = [...mine, ...serverPer].sort((a: any, b: any) => String(b.created_at || b.disposed_at || '').localeCompare(String(a.created_at || a.disposed_at || '')));
+      setPerProductHistory(merged);
+    } catch { setPerProductHistory(localHistory.filter((h: any) => h.sku === item.sku)); }
     finally { setPerProductHistoryLoading(false); }
   };
-
   const loadExpiryHistory = async () => {
     if (!userOrgId) return;
     setExpiryHistoryLoading(true);
@@ -187,13 +192,11 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     } catch { setExpiryHistoryList([]); }
     finally { setExpiryHistoryLoading(false); }
   };
-
   const openExpiryHistory = useCallback(() => {
     setShowExpiryModal(false);
     setShowExpiryHistoryModal(true);
     loadExpiryHistory();
   }, [userOrgId]);
-
   const openExpiryForm = async (item: ProductItem) => {
     setExpiryProduct(item);
     setExpiryQty('');
@@ -204,7 +207,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const sup = await getSupplierForSku(userOrgId, item.sku);
     if (sup) setExpirySupplier(sup);
   };
-
   // Disposal: validate -> approval popup -> doSaveExpiry(name)
   const saveExpiry = async () => {
     if (!expiryProduct) return;
@@ -217,7 +219,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const label = expiryAction === 'exchanged' ? 'Exchanged' : expiryAction === 'replaced' ? 'Replaced' : 'Thrown Away';
     openApproval('disposal', expiryProduct, 'Approve Disposal', `${qtyNum} x ${expiryProduct.name} as ${label}. Supplier: ${expirySupplier.trim()}. This will reduce stock and write to history.`);
   };
-
   const doSaveExpiry = async (approvedByName: string) => {
     if (!expiryProduct) return;
     const qtyNum = Number(expiryQty);
@@ -251,7 +252,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     } catch (e: any) { Alert.alert('Unable to save', e.message || 'Disposal could not be saved. Please try again.'); }
     finally { setExpirySaving(false); }
   };
-
   const handleChangeItemImage = (item: ProductItem) => {
     setImagePickerProduct(item);
     setShowImagePickerModal(true);
@@ -260,8 +260,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (!imagePickerProduct) return;
     setShowImagePickerModal(false);
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') { Alert.alert('Permission required', 'Allow camera access to take a photo.'); return; }
-    const result = await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.7 });
+    if (status !== 'granted') { Alert.alert('Permission required', 'Allow camera access to take a photo.'); return; }const result = await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.7 });
     if (!result.canceled) setPendingImage({ item: imagePickerProduct, uri: result.assets[0].uri });
     if (!result.canceled) openApproval('image', imagePickerProduct, 'Approve Photo Change', `Change photo for "${imagePickerProduct.name}". Type your full name to approve.`);
   };
@@ -281,7 +280,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setPendingImage({ item, uri: '' });
     openApproval('image', item, 'Approve Photo Removal', `Remove photo for "${item.name}". Type your full name to approve.`);
   };
-
   const doImageChange = async (approvedByName: string) => {
     const pending = pendingImage;
     if (!pending) return;
@@ -315,7 +313,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setPendingImage({ item, uri: imageUri });
     openApproval('image', item, imageUri ? 'Approve Photo Change' : 'Approve Photo Removal', imageUri ? `Change photo for "${item.name}".` : `Remove photo for "${item.name}".`);
   };
-
   const openEdit = (item: ProductItem) => {
     setEditProduct(item);
     setEditName(item.name);
@@ -327,14 +324,12 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setEditBatch((item as any).batch_no || (item as any).batchNo || '');
     setShowEditModal(true);
   };
-
   // Edit: validate -> approval popup -> doSaveEdit(name)
   const saveEdit = async () => {
     if (!editProduct) return;
     if (!editName.trim()) return Alert.alert('Required', 'Enter product name.');
     openApproval('edit', editProduct, 'Approve Edit', `Edit "${editProduct.name}" -> Name: ${editName.trim()}, Price: ${editPrice}, Qty: ${editQty}, Size: ${editSize}, Expiry: ${editExpiry || '-'}, Supplier: ${editSupplier || '-'}, Batch: ${editBatch || '-'}.`);
   };
-
   const doSaveEdit = async (approvedByName: string) => {
     if (!editProduct) return;
     try {
@@ -353,11 +348,9 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       loadData();
     } catch(e:any){ Alert.alert('Unable to save', e.message); }
   };
-
   const handleDelete = (item: ProductItem) => {
     openApproval('delete', item, 'Approve Delete', `Delete "${item.name}" (${item.sku}) permanently? Stock: ${item.total_stock || 0} units. This cannot be undone. History will keep a DELETED record.`);
   };
-
   const doDelete = async (approvedByName: string, item: ProductItem) => {
     try {
       await deleteProduct(item.sku, userOrgId, approvedByName);
@@ -365,7 +358,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       Alert.alert('Deleted', `Item has been removed. Approved by: ${approvedByName}`);
     } catch(e:any){ Alert.alert('Unable to delete', e.message); }
   };
-
   const handleAddMarketDate = async (product: ProductItem, date: Date) => {
     const dateStr = date.toISOString();
     const existing = (product as any).market_dates || (product as any).marketDates || [];
@@ -377,7 +369,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setProducts(prev => prev.map(p => p.sku === product.sku ? { ...p, market_dates: next, marketDates: next } as any : p));
     setShowMarketPicker(false); setMarketPickerProduct(null);
   };
-
   const handleRemoveMarketDate = async (product: ProductItem, dateIso: string) => {
     const existing = (product as any).market_dates || (product as any).marketDates || [];
     const filtered = existing.filter((d:string) => d !== dateIso);
@@ -391,37 +382,98 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       return p;
     }));
   };
-
+  // TRANSFER - editable names + numbers that actually change + history line written here
+  const branchQtyFor = (item: ProductItem | null, branchName: string): number => {
+    if (!item) return 0;
+    const found = (item.branches || []).find((b: any) => normBranch(b?.branch) === normBranch(branchName));
+    return found?.quantity || 0;
+  };
+  const allBranchNamesFor = (item: ProductItem | null) => {
+    const productNames: string[] = (item?.branches || []).map((b: any) => String(b?.branch || '')).filter(Boolean);
+    return Array.from(new Set([...productNames, ...branches]));
+  };
   const openTransfer = (item: ProductItem) => {
     setTransferProduct(item);
-    const withStock = item.branches?.filter(b=>b.quantity>0) || [];
-    setFromBranch(withStock[0]?.branch || branches[0] || 'Main Warehouse');
-    const other = branches.filter(b=> b !== (withStock[0]?.branch || branches[0]));
-    setToBranch(other[0] || branches[1] || 'Main Warehouse');
-    setTransferQty(''); setShowTransferModal(true);
+    const allNames = allBranchNamesFor(item);
+    const withStock = (item.branches || []).filter((b: any) => (b?.quantity || 0) > 0);
+    const from = withStock[0]?.branch || allNames[0] || 'Main Warehouse';
+    const to = allNames.find((n) => normBranch(n) !== normBranch(from)) || (normBranch(from) === 'main warehouse' ? 'South Branch' : 'Main Warehouse');
+    setFromBranch(from);
+    setToBranch(to);
+    setTransferQty('');
+    setShowTransferModal(true);
   };
-
+  const previewQty = Number(transferQty) || 0;
+  const previewFromQty = branchQtyFor(transferProduct, fromBranch);
+  const previewToQty = branchQtyFor(transferProduct, toBranch);
+  const previewFromAfter = Math.max(0, previewFromQty - previewQty);
+  const previewToAfter = previewToQty + previewQty;
+  const isSameBranch = !!cleanBranch(fromBranch) && normBranch(fromBranch) === normBranch(toBranch);
   // Move: validate -> approval popup -> doTransfer(name)
   const confirmTransfer = async () => {
     if (!transferProduct) return;
-    if (fromBranch === toBranch) return Alert.alert('Invalid transfer', 'Source and destination must be different.');
+    const from = cleanBranch(fromBranch);
+    const to = cleanBranch(toBranch);
+    if (!from || !to) return Alert.alert('Select branch', 'Type both From and To branch names.');
+    if (normBranch(from) === normBranch(to)) return Alert.alert('Invalid transfer', 'Source and destination must be different. Change the To name.');
     const qtyNum = Number(transferQty);
-    if (!qtyNum || qtyNum <=0) return Alert.alert('Required', 'Enter a valid quantity.');
-    const srcQty = transferProduct.branches?.find(b=>b.branch===fromBranch)?.quantity || 0;
-    if (srcQty < qtyNum) return Alert.alert('Insufficient stock', `Only ${srcQty} available in ${fromBranch}.`);
-    openApproval('transfer', transferProduct, 'Approve Move', `Move ${qtyNum} unit(s) of "${transferProduct.name}" from ${fromBranch} to ${toBranch}.`);
+    if (!qtyNum || qtyNum <= 0) return Alert.alert('Required', 'Enter a valid quantity.');
+    const srcQty = branchQtyFor(transferProduct, from);
+    const fromExists = (transferProduct.branches || []).some((b: any) => normBranch(b?.branch) === normBranch(from));
+    if (!fromExists) return Alert.alert('Unknown From branch', `"${from}" has 0 units of this product. Tap a branch name from the list below, or type the exact branch name shown on the card.`);
+    if (srcQty < qtyNum) return Alert.alert('Insufficient stock', `Only ${srcQty} available in ${from}.`);
+    openApproval('transfer', transferProduct, 'Approve Move', `Move ${qtyNum} unit(s) of "${transferProduct.name}" from ${from} (${srcQty} -> ${srcQty - qtyNum}) to ${to} (${previewToQty} -> ${previewToQty + qtyNum}).`);
   };
-
   const doTransfer = async (approvedByName: string) => {
-    if (!transferProduct) return;
+    if (!transferProduct || transferSaving) return;
+    const from = cleanBranch(fromBranch);
+    const to = cleanBranch(toBranch);
+    if (!from || !to || normBranch(from) === normBranch(to)) { Alert.alert('Invalid transfer', 'Source and destination must be different.'); return; }
     const qtyNum = Number(transferQty);
+    if (!qtyNum || qtyNum <= 0) return;
+    setTransferSaving(true);
+    const productSnapshot = transferProduct;
+    const fromQtyBefore = branchQtyFor(productSnapshot, from);
+    const toQtyBefore = branchQtyFor(productSnapshot, to);
+    const transferDetails = `Moved ${qtyNum} x ${productSnapshot.name} from ${from} (${fromQtyBefore} -> ${fromQtyBefore - qtyNum}) to ${to} (${toQtyBefore} -> ${toQtyBefore + qtyNum})`;
     try {
-      const res = await approveRedistribution(transferProduct.sku, fromBranch, toBranch, qtyNum, userOrgId, approvedByName);
-      if (res.success) { Alert.alert('Transfer complete', `${qtyNum} units moved to ${toBranch}. Approved by: ${approvedByName}`); setShowTransferModal(false); loadData(); }
-      else Alert.alert('Unable to transfer', res.error);
-    } catch(e:any){ Alert.alert('Unable to transfer', e.message); }
+      const res = await approveRedistribution(productSnapshot.sku, from, to, qtyNum, userOrgId, approvedByName, productSnapshot.name, transferDetails);
+      if (!res.success) { Alert.alert('Unable to transfer', res.error || 'Transfer failed on the server. Numbers were NOT changed.'); return; }
+      const newBranches = [...(productSnapshot.branches || [])];
+      const fromIdx = newBranches.findIndex((b: any) => normBranch(b?.branch) === normBranch(from));
+      if (fromIdx >= 0) newBranches[fromIdx] = { ...newBranches[fromIdx], quantity: Math.max(0, (newBranches[fromIdx].quantity || 0) - qtyNum) };
+      const toIdx = newBranches.findIndex((b: any) => normBranch(b?.branch) === normBranch(to));
+      if (toIdx >= 0) newBranches[toIdx] = { ...newBranches[toIdx], quantity: (newBranches[toIdx].quantity || 0) + qtyNum };
+      else newBranches.push({ branch: to, quantity: qtyNum });
+      const updatedProduct = { ...productSnapshot, branches: newBranches, total_stock: newBranches.reduce((s: number, b: any) => s + (b.quantity || 0), 0) } as any;
+      setProducts(prev => prev.map(p => p.sku === productSnapshot.sku ? updatedProduct : p));
+      setTransferProduct(updatedProduct);
+      setBranches(prev => Array.from(new Set([...prev, from, to])));
+      // HISTORY FIX: the server move does not write history, so we write it here.
+      const nowIso = new Date().toISOString();
+      const historyEntry: any = {
+        id: `local-transfer-${Date.now()}`,
+        action: 'TRANSFER',
+        productName: productSnapshot.name,
+        product_name: productSnapshot.name,
+        name: productSnapshot.name,
+        sku: productSnapshot.sku,
+        details: transferDetails,
+        from_branch: from,
+        to_branch: to,
+        qty: qtyNum,
+        quantity: qtyNum,
+        approved_by_name: approvedByName,
+        created_at: nowIso,
+      };
+      setLocalHistory(prev => [historyEntry, ...prev]);
+      setHistoryList(prev => [historyEntry, ...prev]);
+      if (perProductHistoryProduct?.sku === productSnapshot.sku) setPerProductHistory(prev => [historyEntry, ...prev]);
+      setShowTransferModal(false);
+      Alert.alert('Transfer complete', `${qtyNum} units moved: ${from} ${fromQtyBefore} -> ${fromQtyBefore - qtyNum}, ${to} ${toQtyBefore} -> ${toQtyBefore + qtyNum}. Approved by: ${approvedByName}`);
+    } catch(e:any){ Alert.alert('Unable to transfer', e.message || 'Transfer failed. Numbers were NOT changed.'); }
+    finally { setTransferSaving(false); }
   };
-
   const isCustomerRequest = (p: any) => {
     if (!p) return false;
     const getStr = (v: any) => String(v || '').trim().toLowerCase();
@@ -434,7 +486,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (category.includes('customer') || category.includes('request')) return true;
     return false;
   };
-
   const getFiltered = () => {
     let list = products.filter(p =>
       p.sku.toLowerCase().includes(search.toLowerCase()) ||
@@ -463,7 +514,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     }
   };
   const filteredProducts = getFiltered();
-
   const nowForTotals = new Date();
   const monthKey = `${nowForTotals.getFullYear()}-${String(nowForTotals.getMonth()+1).padStart(2,'0')}`;
   const yearKey = `${nowForTotals.getFullYear()}`;
@@ -481,7 +531,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const yearList = expiryHistoryList.filter((r: any) => String(r.disposed_at || '').startsWith(yearKey));
   const monthTotals = calcTotals(monthList);
   const yearTotals = calcTotals(yearList);
-
   const filters: { key: FilterType, label: string, icon: any }[] = [
     { key: 'all', label: 'All Items', icon: 'cube-outline' },
     { key: 'expired', label: 'Expired', icon: 'alert-circle-outline' },
@@ -493,7 +542,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     { key: 'fastest', label: 'Fastest Selling', icon: 'flame-outline' },
     { key: 'stagnated', label: 'Stagnated', icon: 'moon-outline' },
   ];
-
   const renderProductItem = ({ item }: { item: ProductItem }) => {
     const isLowStock = (item.total_stock || 0) <= (item.safety_stock || 10);
     const expiry = expiryDay((item as any).expiry_date);
@@ -571,9 +619,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       </View>
     );
   };
-
   if (loading) return <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading inventory...</Text></View>;
-
   return (
     <View style={styles.container}>
       <StatusBar style="light" />
@@ -593,7 +639,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
         </ScrollView>
       </View>
       <FlatList data={filteredProducts} keyExtractor={(item:any) => item.sku} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/(tabs)/add-request')}><Text style={styles.addBtnText}>Add Customer Request</Text></TouchableOpacity></View>} />
-
       {/* APPROVAL MODAL - shown before Edit/Delete/Move/Disposal/Photo */}
       <Modal visible={showApprovalModal} transparent animationType="slide" onRequestClose={closeApproval}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
@@ -608,7 +653,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View></View>
       </Modal>
-
       {/* PER-PRODUCT HISTORY MODAL */}
       <Modal visible={showPerProductHistoryModal} transparent animationType="slide" onRequestClose={() => setShowPerProductHistoryModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
@@ -625,7 +669,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
                   <View key={h.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
                     <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
                     <Text style={{ color: '#FDF6E9', fontSize: 13, marginTop: 2 }}>{h.details || ''}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.disposed_at)}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}{h.performed_by_name ? ` • By: ${h.performed_by_name}` : ''}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.disposed_at)}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : (h.performed_by_name ? ` • Approved by: ${h.performed_by_name}` : '')}</Text>
                     {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
                     {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
                     {h.from_branch || h.to_branch ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Move: {h.from_branch || '-'} → {h.to_branch || '-'}</Text> : null}
@@ -636,7 +680,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View>
       </Modal>
-
       <Modal visible={showEditModal} transparent animationType="slide" onRequestClose={() => setShowEditModal(false)}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
           <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:12}}>Edit Item</Text>
@@ -653,10 +696,33 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View></View>
       </Modal>
-
       {showMarketPicker && (<View style={{position:'absolute', bottom:0, left:0, right:0, backgroundColor:'#0B3B2E', padding:20, borderTopLeftRadius:20, borderTopRightRadius:20, borderWidth:1, borderColor:'#2A4A3E'}}><Text style={{color:'#FDF6E9', fontWeight:'800', fontSize:16, marginBottom:10}}>Select Market Date for {marketPickerProduct?.name}</Text><DateTimePicker value={tempMarketDate} mode="date" display={Platform.OS==='ios' ? 'spinner' : 'default'} onChange={(e,d)=>{ if(d) setTempMarketDate(d); if(Platform.OS==='android' && d) handleAddMarketDate(marketPickerProduct!, d); }} />{Platform.OS==='ios' && (<View style={{flexDirection:'row', gap:10, marginTop:12}}><TouchableOpacity onPress={()=>setShowMarketPicker(false)} style={[styles.primaryBtn, {flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity><TouchableOpacity onPress={()=>handleAddMarketDate(marketPickerProduct!, tempMarketDate)} style={[styles.primaryBtn, {flex:1, backgroundColor:'#F59E0B'}]}><Text style={[styles.primaryBtnText, {color:'#000'}]}>Select Date</Text></TouchableOpacity></View>)}</View>)}
-      <Modal visible={showTransferModal} transparent animationType="slide" onRequestClose={() => setShowTransferModal(false)}><View style={{flex:1, backgroundColor:'rgba(0,0,0,0.7)', justifyContent:'flex-end'}}><View style={{backgroundColor:'#0B3B2E', borderTopLeftRadius:20, borderTopRightRadius:20, padding:20, paddingBottom:40}}><Text style={{color:'#FDF6E9', fontSize:18, fontWeight:'800'}}>Transfer Stock</Text><Text style={{color:'#8AA99B', fontSize:12, marginBottom:16}}>{transferProduct?.name}</Text><Text style={styles.label}>From</Text><View style={styles.pickerBox}><Picker selectedValue={fromBranch} onValueChange={setFromBranch} style={{color:'#FDF6E9'}}>{branches.map(b=>{ const qty = transferProduct?.branches?.find(x=>x.branch===b)?.quantity || 0; return <Picker.Item key={b} label={`${b} — ${qty} units`} value={b} />})}</Picker></View><Text style={styles.label}>To</Text><View style={styles.pickerBox}><Picker selectedValue={toBranch} onValueChange={setToBranch} style={{color:'#FDF6E9'}}>{branches.filter(b=>b!==fromBranch).map(b=> <Picker.Item key={b} label={b} value={b} />)}</Picker></View><Text style={styles.label}>Quantity</Text><TextInput value={transferQty} onChangeText={setTransferQty} keyboardType="numeric" placeholder="Quantity" placeholderTextColor="#8AA99B" style={styles.searchInput} /><View style={{flexDirection:'row', gap:10, marginTop:20}}><TouchableOpacity onPress={()=>setShowTransferModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity><TouchableOpacity onPress={confirmTransfer} style={[styles.primaryBtn,{flex:1}]}><Text style={styles.primaryBtnText}>Confirm Transfer</Text></TouchableOpacity></View></View></View></Modal>
-
+      <Modal visible={showTransferModal} transparent animationType="slide" onRequestClose={() => setShowTransferModal(false)}>
+        <View style={{flex:1, backgroundColor:'rgba(0,0,0,0.7)', justifyContent:'flex-end'}}>
+          <ScrollView style={{backgroundColor:'#0B3B2E', borderTopLeftRadius:20, borderTopRightRadius:20, padding:20, paddingBottom:40, maxHeight:'92%'}}>
+            <Text style={{color:'#FDF6E9', fontSize:18, fontWeight:'800'}}>Transfer Stock</Text>
+            <Text style={{color:'#8AA99B', fontSize:12, marginBottom:4}}>{transferProduct?.name}</Text>
+            <Text style={{color:'#8AA99B', fontSize:11, marginBottom:12}}>Current: {(transferProduct?.branches || []).map((b:any)=>`${b.branch}: ${b.quantity}`).join('  •  ') || 'No branches'}</Text>
+            <Text style={styles.label}>From - Type branch name</Text>
+            <TextInput value={fromBranch} onChangeText={setFromBranch} placeholder="Type From branch, e.g. South Branch" placeholderTextColor="#8AA99B" style={styles.editInput} autoCapitalize="words" />
+            <Text style={{color:'#8AA99B', fontSize:11, marginTop:4}}>Available here: {previewFromQty} units {previewQty>0 ? `-> after move: ${previewFromAfter}` : ''}</Text>
+            <View style={{flexDirection:'row', flexWrap:'wrap', gap:6, marginTop:8}}>
+              {allBranchNamesFor(transferProduct).map((b:string)=>(<TouchableOpacity key={'from-'+b} onPress={()=>setFromBranch(b)} style={{backgroundColor: normBranch(fromBranch)===normBranch(b) ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor:'#2A4A3E', paddingHorizontal:10, paddingVertical:6, borderRadius:16}}><Text style={{color: normBranch(fromBranch)===normBranch(b) ? '#000' : '#FDF6E9', fontSize:11, fontWeight:'700'}}>{b} ({branchQtyFor(transferProduct,b)})</Text></TouchableOpacity>))}
+            </View>
+            <Text style={styles.label}>To - Type branch name</Text>
+            <TextInput value={toBranch} onChangeText={setToBranch} placeholder="Type To branch, e.g. Main Warehouse" placeholderTextColor="#8AA99B" style={styles.editInput} autoCapitalize="words" />
+            <Text style={{color:'#8AA99B', fontSize:11, marginTop:4}}>Available here: {previewToQty} units {previewQty>0 ? `-> after move: ${previewToAfter}` : ''} {previewToQty===0 && cleanBranch(toBranch) ? '(new branch for this product - will be created)' : ''}</Text>
+            <View style={{flexDirection:'row', flexWrap:'wrap', gap:6, marginTop:8}}>
+              {allBranchNamesFor(transferProduct).filter((b:string)=>normBranch(b)!==normBranch(fromBranch)).map((b:string)=>(<TouchableOpacity key={'to-'+b} onPress={()=>setToBranch(b)} style={{backgroundColor: normBranch(toBranch)===normBranch(b) ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor:'#2A4A3E', paddingHorizontal:10, paddingVertical:6, borderRadius:16}}><Text style={{color: normBranch(toBranch)===normBranch(b) ? '#000' : '#FDF6E9', fontSize:11, fontWeight:'700'}}>{b} ({branchQtyFor(transferProduct,b)})</Text></TouchableOpacity>))}
+            </View>
+            {isSameBranch ? <Text style={{color:'#FCA5A5', fontSize:12, marginTop:10, fontWeight:'700'}}>From and To are the same. Change the To name.</Text> : null}
+            {previewQty>0 && !isSameBranch ? <View style={{backgroundColor:'#1E3A30', borderWidth:1, borderColor:'#2A4A3E', borderRadius:10, padding:12, marginTop:14}}><Text style={{color:'#FBBF24', fontSize:12, fontWeight:'800'}}>PREVIEW AFTER MOVE</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:6}}>{cleanBranch(fromBranch)}: {previewFromQty} -> {previewFromAfter}</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:2}}>{cleanBranch(toBranch)}: {previewToQty} -> {previewToAfter}</Text></View> : null}
+            <Text style={styles.label}>Quantity</Text>
+            <TextInput value={transferQty} onChangeText={setTransferQty} keyboardType="numeric" placeholder="Quantity" placeholderTextColor="#8AA99B" style={styles.searchInput} />
+            <View style={{flexDirection:'row', gap:10, marginTop:20}}><TouchableOpacity onPress={()=>setShowTransferModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity><TouchableOpacity onPress={confirmTransfer} disabled={transferSaving} style={[styles.primaryBtn,{flex:1, opacity: transferSaving ? 0.6 : 1}]}><Text style={styles.primaryBtnText}>{transferSaving ? 'Moving...' : 'Confirm Transfer'}</Text></TouchableOpacity></View>
+          </ScrollView>
+        </View>
+      </Modal>
       <Modal visible={showHistoryModal} transparent animationType="slide" onRequestClose={() => setShowHistoryModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
           <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
@@ -684,7 +750,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View>
       </Modal>
-
       <Modal visible={showExpiryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryModal(false)}>
         <View style={styles.modalOverlay}>
           <View style={[styles.modalContent, { maxHeight: '90%' }]}>
@@ -703,7 +768,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
               <TextInput value={expirySupplier} onChangeText={setExpirySupplier} placeholder="Supplier name" placeholderTextColor="#8AA99B" style={styles.editInput} />
               <Text style={styles.label}>Disposal Outcome *</Text>
               <View style={{flexDirection:'row', flexWrap:'wrap', gap:8}}>
-                <TouchableOpacity onPress={() => setExpiryAction('exchanged')} style={{backgroundColor: expiryAction==='exchanged' ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='exchanged' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
+                <TouchableOpacity onPress={() => setExpiryAction('exchanged')} style={{backgroundColor: expiryAction==='exchanged'
+                 ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='exchanged' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
                   <Text style={{color: expiryAction==='exchanged' ? '#000' : '#FDF6E9', fontWeight:'800'}}>Exchanged</Text><Text style={{color: expiryAction==='exchanged' ? '#000' : '#8AA99B', fontSize:10, marginTop:2}}>Recovered</Text>
                 </TouchableOpacity>
                 <TouchableOpacity onPress={() => setExpiryAction('replaced')} style={{backgroundColor: expiryAction==='replaced' ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='replaced' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
@@ -724,7 +790,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View>
       </Modal>
-
       <Modal visible={showExpiryHistoryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryHistoryModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
           <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '92%' }}>
@@ -777,7 +842,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View>
       </Modal>
-
       <Modal visible={showImagePickerModal} transparent animationType="slide" onRequestClose={() => setShowImagePickerModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
           <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setShowImagePickerModal(false)} />
@@ -794,7 +858,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     </View>
   );
 }
-
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0F241D' },
   loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#0F241D' },

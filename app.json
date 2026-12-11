@@ -53,7 +53,7 @@
         }
       ],
       [
-        "expo-audio",
+        
         {
           "microphonePermission": "Allow SmartStock to use your microphone for the voice agent."
         }
@@ -77,7 +77,8 @@
       ],
       "expo-splash-screen",
       "expo-speech-recognition",
-      "expo-sqlite"
+      "expo-sqlite",
+      "expo-sharing"
     ],
     "experiments": {
       "typedRoutes": true

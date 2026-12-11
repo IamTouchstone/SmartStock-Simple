@@ -795,7 +795,7 @@ export async function approvePO(poId: string, orgId: string, approval?: Approval
   } catch (err: any) { return { success: false, error: friendlyError(err) }; }
 }
 
-export async function approveRedistribution(sku: string, sourceBranch: string, targetBranch: string, quantity: number, orgId: string, approval?: ApprovalOptions): Promise<{ success: boolean; error?: string }> {
+export async function approveRedistribution(sku: string, sourceBranch: string, targetBranch: string, quantity: number, orgId: string, approval?: ApprovalOptions, productName?: string, details?: string): Promise<{ success: boolean; error?: string }> {
   try {
     const cleanSku = sku.trim().toUpperCase();
     const qty = Number(quantity);
@@ -804,7 +804,16 @@ export async function approveRedistribution(sku: string, sourceBranch: string, t
     const clientId = genClientId();
     const approvedByName = resolveApprovalName(approval, undefined);
     const data = await postToBackend('/api/inventory/approve-redistribution', { sku: cleanSku, sourceBranch, targetBranch, quantity: qty, org_id: orgId, clientId, approved_by_name: approvedByName });
-    if (data?.ok || data?.success) return { success: true };
+    if (data?.ok || data?.success) {
+      // PERMANENT HISTORY: save this move on the server, so it stays after restart / on another phone.
+      // If history save fails, do NOT fail the move - the move already happened.
+      try {
+        const name = String(productName || cleanSku || '').trim() || cleanSku;
+        const line = details || `Moved ${qty} x ${name} from ${sourceBranch} to ${targetBranch}`;
+        await logHistory(orgId, { action: 'TRANSFER', productName: name, product_name: name, sku: cleanSku, details: line, quantity: qty, from_branch: sourceBranch, to_branch: targetBranch }, approvedByName);
+      } catch {}
+      return { success: true };
+    }
     return { success: false, error: data?.error || 'Redistribution failed.' };
   } catch (err: any) {
     return { success: false, error: friendlyError(err) };
