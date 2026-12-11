@@ -52,12 +52,7 @@
           "cameraPermission": "Allow SmartStock to scan barcodes"
         }
       ],
-      [
-        
-        {
-          "microphonePermission": "Allow SmartStock to use your microphone for the voice agent."
-        }
-      ],
+      "expo-av",
       [
         "expo-notifications",
         {
