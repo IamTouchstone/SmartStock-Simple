@@ -34,6 +34,8 @@ type Stats = {
   expiring3MonthsCount: number;
 };
 
+type HomeTab = 'alerts' | 'home';
+
 function normalizeNgPhone(raw: string): string {
   const digits = String(raw || '').replace(/[^0-9]/g, '');
   if (!digits) return '';
@@ -45,6 +47,7 @@ function normalizeNgPhone(raw: string): string {
 
 export default function DashboardScreen() {
   const router = useRouter();
+  const [homeTab, setHomeTab] = useState<HomeTab>('alerts');
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
@@ -106,7 +109,6 @@ export default function DashboardScreen() {
           message: `${summary.expiring3MonthsCount} items expire in next 3 months - sell first!`,
         });
       }
-      // Market Day - only if a real market date is tomorrow. No fake alert.
       try {
         const items = await getInventory(user.org_id).catch(() => []);
         const tomorrow = new Date();
@@ -230,8 +232,7 @@ export default function DashboardScreen() {
       </View>
     );
   }
-
-  return (
+    return (
     <View style={styles.container}>
       <StatusBar barStyle="light-content" />
       <View style={styles.header}>
@@ -252,126 +253,179 @@ export default function DashboardScreen() {
         </TouchableOpacity>
       </View>
 
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />
-        }
-      >
-        {alerts.length > 0 && (
-          <>
-            <View style={styles.sectionRow}>
-              <Ionicons name="notifications-outline" size={16} color="#8AA99B" />
-              <Text style={styles.sectionTitle}>Alerts - {alerts.length}</Text>
-            </View>
-            {alerts.map((alert) => (
-              <View
-                key={alert.id}
-                style={[styles.alertCard, { borderLeftColor: getAlertColor(alert.type) }]}
-              >
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <View style={[styles.alertIconWrap, { backgroundColor: getAlertColor(alert.type) + '22' }]}>
-                    <Ionicons name={getAlertIcon(alert.type)} size={18} color={getAlertColor(alert.type)} />
-                  </View>
-                  <View style={[styles.alertBadge, { backgroundColor: getAlertColor(alert.type) }]}>
-                    <Text style={styles.alertBadgeText}>{alert.type.replace('_', ' ')}</Text>
-                  </View>
-                </View>
-                <Text style={styles.alertMessage}>{alert.message}</Text>
-                <View style={styles.alertActions}>
-                  <TouchableOpacity style={styles.smallBtn} onPress={() => sendEmail(alert)}>
-                    <Ionicons name="mail-outline" size={14} color="#fff" />
-                    <Text style={styles.smallBtnText}>Email</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.smallBtn, { backgroundColor: '#25D366' }]}
-                    onPress={() => sendWhatsApp(alert)}
-                  >
-                    <Ionicons name="logo-whatsapp" size={14} color="#fff" />
-                    <Text style={styles.smallBtnText}>WhatsApp</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.smallBtn, { backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E' }]}
-                    onPress={() => openSnooze(alert)}
-                  >
-                    <Ionicons name="time-outline" size={14} color="#fff" />
-                    <Text style={styles.smallBtnText}>Snooze</Text>
-                  </TouchableOpacity>
-                </View>
+      {/* BATCH 4 - HOME DOUBLE SCREEN TOGGLE */}
+      <View style={styles.tabToggle}>
+        <TouchableOpacity onPress={() => setHomeTab('alerts')} style={[styles.tabToggleBtn, homeTab === 'alerts' && styles.tabToggleBtnActive]}>
+          <Ionicons name="notifications-outline" size={16} color={homeTab === 'alerts' ? '#0B3B2E' : '#8AA99B'} />
+          <Text style={[styles.tabToggleText, homeTab === 'alerts' && styles.tabToggleTextActive]}>Alerts{alerts.length > 0 ? ` - ${alerts.length}` : ''}</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={() => setHomeTab('home')} style={[styles.tabToggleBtn, homeTab === 'home' && styles.tabToggleBtnActive]}>
+          <Ionicons name="grid-outline" size={16} color={homeTab === 'home' ? '#0B3B2E' : '#8AA99B'} />
+          <Text style={[styles.tabToggleText, homeTab === 'home' && styles.tabToggleTextActive]}>Home</Text>
+        </TouchableOpacity>
+      </View>
+
+      {homeTab === 'alerts' ? (
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />}
+        >
+          {/* SCREEN 1 - ALERTS - EXACTLY AS BEFORE, UNTOUCHED DESIGN */}
+          {alerts.length > 0 ? (
+            <>
+              <View style={styles.sectionRow}>
+                <Ionicons name="notifications-outline" size={16} color="#8AA99B" />
+                <Text style={styles.sectionTitle}>Alerts - {alerts.length}</Text>
               </View>
-            ))}
-          </>
-        )}
-
-        <Text style={styles.sectionTitle}>Overview</Text>
-
-        <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'all' } })} activeOpacity={0.7}>
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Text style={styles.cardLabel}>TOTAL PRODUCTS</Text>
-              <View style={styles.cardIconWrap}><Ionicons name="cube-outline" size={20} color="#FDF6E9" /></View>
+              {alerts.map((alert) => (
+                <View key={alert.id} style={[styles.alertCard, { borderLeftColor: getAlertColor(alert.type) }]}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <View style={[styles.alertIconWrap, { backgroundColor: getAlertColor(alert.type) + '22' }]}>
+                      <Ionicons name={getAlertIcon(alert.type)} size={18} color={getAlertColor(alert.type)} />
+                    </View>
+                    <View style={[styles.alertBadge, { backgroundColor: getAlertColor(alert.type) }]}>
+                      <Text style={styles.alertBadgeText}>{alert.type.replace('_', ' ')}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.alertMessage}>{alert.message}</Text>
+                  <View style={styles.alertActions}>
+                    <TouchableOpacity style={styles.smallBtn} onPress={() => sendEmail(alert)}>
+                      <Ionicons name="mail-outline" size={14} color="#fff" />
+                      <Text style={styles.smallBtnText}>Email</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={[styles.smallBtn, { backgroundColor: '#25D366' }]} onPress={() => sendWhatsApp(alert)}>
+                      <Ionicons name="logo-whatsapp" size={14} color="#fff" />
+                      <Text style={styles.smallBtnText}>WhatsApp</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={[styles.smallBtn, { backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E' }]} onPress={() => openSnooze(alert)}>
+                      <Ionicons name="time-outline" size={14} color="#fff" />
+                      <Text style={styles.smallBtnText}>Snooze</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </>
+          ) : (
+            <View style={styles.emptyAlerts}>
+              <Ionicons name="notifications-off-outline" size={48} color="#8AA99B" />
+              <Text style={styles.emptyAlertsTitle}>No alerts</Text>
+              <Text style={styles.emptyAlertsSub}>All stock levels healthy. Switch to Home to see your overview.</Text>
+              <TouchableOpacity onPress={() => setHomeTab('home')} style={styles.emptyAlertsBtn}>
+                <Text style={styles.emptyAlertsBtnText}>Go to Home →</Text>
+              </TouchableOpacity>
             </View>
-            <Text style={styles.cardNumber}>{stats.totalProducts}</Text>
-            <Text style={styles.cardCaption}>Active items registered in catalog - Tap to view</Text>
+          )}
+        </ScrollView>
+      ) : (
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />}
+        >
+          {/* SCREEN 2 - OPAY-STYLE HOME */}
+          <View style={styles.opayGreeting}>
+            <Text style={styles.opayHello}>Hello, {orgName}</Text>
+            <Text style={styles.opaySub}>Here is what is happening in your store today</Text>
           </View>
-        </TouchableOpacity>
 
-        <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'lowstock' } })} activeOpacity={0.7}>
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Text style={styles.cardLabel}>LOW STOCK ALERTS</Text>
-              <View style={styles.cardIconWrap}><Ionicons name="warning-outline" size={20} color="#F59E0B" /></View>
+          <View style={styles.opayBalanceCard}>
+            <Text style={styles.opayBalanceLabel}>TOTAL INVENTORY</Text>
+            <Text style={styles.opayBalanceValue}>{stats.totalUnits} units</Text>
+            <Text style={styles.opayBalanceSub}>{stats.totalProducts} products across all branches</Text>
+            <View style={styles.opayBalanceRow}>
+              <View style={styles.opayMiniStat}>
+                <Text style={[styles.opayMiniValue, { color: '#F59E0B' }]}>{stats.lowStockAlerts}</Text>
+                <Text style={styles.opayMiniLabel}>Low Stock</Text>
+              </View>
+              <View style={styles.opayDivider} />
+              <View style={styles.opayMiniStat}>
+                <Text style={[styles.opayMiniValue, { color: '#EF4444' }]}>{stats.expiredCount}</Text>
+                <Text style={styles.opayMiniLabel}>Expired</Text>
+              </View>
+              <View style={styles.opayDivider} />
+              <View style={styles.opayMiniStat}>
+                <Text style={[styles.opayMiniValue, { color: '#F97316' }]}>{stats.expiring3MonthsCount}</Text>
+                <Text style={styles.opayMiniLabel}>Expiring 3mo</Text>
+              </View>
             </View>
-            <Text style={[styles.cardNumber, { color: stats.lowStockAlerts > 0 ? '#F59E0B' : '#FDF6E9' }]}>{stats.lowStockAlerts}</Text>
-            <Text style={styles.cardCaption}>{stats.lowStockAlerts > 0 ? 'Items below minimum safety threshold - Tap to see' : 'All stock levels healthy'}</Text>
           </View>
-        </TouchableOpacity>
+<Text style={styles.sectionTitle}>QUICK ACTIONS</Text>
+<View style={styles.opayGrid}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/add-item')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#FDF6E9' }]}><Ionicons name="add" size={22} color="#0B3B2E" /></View>
+    <Text style={styles.opayGridText}>Add Item</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/market-checklist' as any)}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#25D366' }]}><Ionicons name="cart-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Market</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/orders')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#38BDF8' }]}><Ionicons name="document-text-outline" size={22} color="#000" /></View>
+    <Text style={styles.opayGridText}>Orders</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/requests')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#10B981' }]}><Ionicons name="people-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Requests</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/shelf')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#F97316' }]}><Ionicons name="layers-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Shelf</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/inventory')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#EF4444' }]}><Ionicons name="alert-circle-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Expiry</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/inventory')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#A78BFA' }]}><Ionicons name="time-outline" size={22} color="#000" /></View>
+    <Text style={styles.opayGridText}>Activity</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/orders')}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#F59E0B' }]}><Ionicons name="business-outline" size={22} color="#000" /></View>
+    <Text style={styles.opayGridText}>Company</Text>
+  </TouchableOpacity>
+</View>
 
-        <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expired' } })} activeOpacity={0.7}>
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Text style={styles.cardLabel}>EXPIRED ITEMS</Text>
-              <View style={styles.cardIconWrap}><Ionicons name="close-circle-outline" size={20} color="#EF4444" /></View>
+          <Text style={styles.sectionTitle}>OVERVIEW</Text>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'all' } })} activeOpacity={0.7}>
+            <View style={styles.card}>
+              <View style={styles.cardHeader}><Text style={styles.cardLabel}>TOTAL PRODUCTS</Text><View style={styles.cardIconWrap}><Ionicons name="cube-outline" size={20} color="#FDF6E9" /></View></View>
+              <Text style={styles.cardNumber}>{stats.totalProducts}</Text>
+              <Text style={styles.cardCaption}>Active items registered in catalog - Tap to view</Text>
             </View>
-            <Text style={[styles.cardNumber, { color: stats.expiredCount > 0 ? '#EF4444' : '#FDF6E9' }]}>{stats.expiredCount}</Text>
-            <Text style={styles.cardCaption}>{stats.expiredCount > 0 ? 'Remove from shelf now - Tap to see' : 'No expired items'}</Text>
-          </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expiring' } })} activeOpacity={0.7}>
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Text style={styles.cardLabel}>EXPIRING IN 3 MONTHS</Text>
-              <View style={styles.cardIconWrap}><Ionicons name="time-outline" size={20} color="#F97316" /></View>
-            </View>
-            <Text style={[styles.cardNumber, { color: stats.expiring3MonthsCount > 0 ? '#F97316' : '#FDF6E9' }]}>{stats.expiring3MonthsCount}</Text>
-            <Text style={styles.cardCaption}>{stats.expiring3MonthsCount > 0 ? 'Sell these first - Tap to see' : 'No items expiring soon'}</Text>
-          </View>
-        </TouchableOpacity>
-
-        <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'units' } })} activeOpacity={0.7}>
-          <View style={styles.card}>
-            <View style={styles.cardHeader}>
-              <Text style={styles.cardLabel}>TOTAL INVENTORY UNITS</Text>
-              <View style={styles.cardIconWrap}><Ionicons name="business-outline" size={20} color="#FDF6E9" /></View>
-            </View>
-            <Text style={styles.cardNumber}>{stats.totalUnits}</Text>
-            <Text style={styles.cardCaption}>Units stored across all active branches - Tap to view details</Text>
-          </View>
-        </TouchableOpacity>
-
-        <Text style={[styles.sectionTitle, { marginTop: 24 }]}>Quick Actions</Text>
-        <View style={styles.actionRow}>
-          <TouchableOpacity style={[styles.actionBtn, styles.actionPrimary]} onPress={() => router.push('/(tabs)/add-item')} activeOpacity={0.8}>
-            <Ionicons name="add" size={18} color="#0B3B2E" />
-            <Text style={[styles.actionText, { color: '#0B3B2E' }]}>Add Item</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={[styles.actionBtn, styles.actionSecondary]} onPress={() => router.push('/(tabs)/inventory')} activeOpacity={0.8}>
-            <Ionicons name="list-outline" size={18} color="#FDF6E9" />
-            <Text style={styles.actionText}>View Catalog</Text>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'lowstock' } })} activeOpacity={0.7}>
+            <View style={styles.card}>
+              <View style={styles.cardHeader}><Text style={styles.cardLabel}>LOW STOCK ALERTS</Text><View style={styles.cardIconWrap}><Ionicons name="warning-outline" size={20} color="#F59E0B" /></View></View>
+              <Text style={[styles.cardNumber, { color: stats.lowStockAlerts > 0 ? '#F59E0B' : '#FDF6E9' }]}>{stats.lowStockAlerts}</Text>
+              <Text style={styles.cardCaption}>{stats.lowStockAlerts > 0 ? 'Items below minimum safety threshold - Tap to see' : 'All stock levels healthy'}</Text>
+            </View>
           </TouchableOpacity>
-        </View>
-      </ScrollView>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expired' } })} activeOpacity={0.7}>
+            <View style={styles.card}>
+              <View style={styles.cardHeader}><Text style={styles.cardLabel}>EXPIRED ITEMS</Text><View style={styles.cardIconWrap}><Ionicons name="close-circle-outline" size={20} color="#EF4444" /></View></View>
+              <Text style={[styles.cardNumber, { color: stats.expiredCount > 0 ? '#EF4444' : '#FDF6E9' }]}>{stats.expiredCount}</Text>
+              <Text style={styles.cardCaption}>{stats.expiredCount > 0 ? 'Remove from shelf now - Tap to see' : 'No expired items'}</Text>
+            </View>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expiring' } })} activeOpacity={0.7}>
+            <View style={styles.card}>
+              <View style={styles.cardHeader}><Text style={styles.cardLabel}>EXPIRING IN 3 MONTHS</Text><View style={styles.cardIconWrap}><Ionicons name="time-outline" size={20} color="#F97316" /></View></View>
+              <Text style={[styles.cardNumber, { color: stats.expiring3MonthsCount > 0 ? '#F97316' : '#FDF6E9' }]}>{stats.expiring3MonthsCount}</Text>
+              <Text style={styles.cardCaption}>{stats.expiring3MonthsCount > 0 ? 'Sell these first - Tap to see' : 'No items expiring soon'}</Text>
+            </View>
+          </TouchableOpacity>
+
+          <Text style={[styles.sectionTitle, { marginTop: 10 }]}>RECENT ALERTS</Text>
+          {alerts.length === 0 ? (
+            <View style={styles.card}><Text style={styles.cardCaption}>No alerts right now. Your store is healthy.</Text></View>
+          ) : alerts.slice(0, 3).map((a) => (
+            <TouchableOpacity key={a.id} onPress={() => setHomeTab('alerts')} style={styles.recentAlert}>
+              <View style={[styles.alertIconWrap, { backgroundColor: getAlertColor(a.type) + '22' }]}><Ionicons name={getAlertIcon(a.type)} size={16} color={getAlertColor(a.type)} /></View>
+              <Text style={styles.recentAlertText} numberOfLines={2}>{a.message}</Text>
+              <Ionicons name="chevron-forward-outline" size={16} color="#8AA99B" />
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+      )}
 
       <Modal visible={showSnooze} transparent animationType="slide">
         <View style={styles.modalOverlay}>
@@ -415,6 +469,11 @@ const styles = StyleSheet.create({
   roleSubtitle: { color: '#8AA99B', fontSize: 12, marginTop: 2 },
   refreshBadge: { backgroundColor: '#1E3A30', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 6, borderWidth: 1, borderColor: '#2A4A3E' },
   refreshBadgeText: { color: '#FDF6E9', fontSize: 12, fontWeight: '700' },
+  tabToggle: { flexDirection: 'row', gap: 8, paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4, backgroundColor: '#0B3B2E' },
+  tabToggleBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 10, borderRadius: 20, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E' },
+  tabToggleBtnActive: { backgroundColor: '#FDF6E9', borderColor: '#FDF6E9' },
+  tabToggleText: { color: '#8AA99B', fontSize: 13, fontWeight: '800' },
+  tabToggleTextActive: { color: '#0B3B2E' },
   scrollContent: { padding: 20, paddingBottom: 40 },
   sectionRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 12 },
   sectionTitle: { color: '#8AA99B', fontSize: 12, fontWeight: '700', letterSpacing: 0.5, textTransform: 'uppercase', marginBottom: 12 },
@@ -437,6 +496,29 @@ const styles = StyleSheet.create({
   alertActions: { flexDirection: 'row', gap: 8 },
   smallBtn: { backgroundColor: '#0B3B2E', paddingVertical: 9, paddingHorizontal: 10, borderRadius: 8, flex: 1, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6, borderWidth: 1, borderColor: '#2A4A3E' },
   smallBtnText: { color: '#FFF', fontSize: 12, fontWeight: '600' },
+  emptyAlerts: { alignItems: 'center', marginTop: 60, paddingHorizontal: 20 },
+  emptyAlertsTitle: { color: '#FDF6E9', fontSize: 18, fontWeight: '800', marginTop: 12 },
+  emptyAlertsSub: { color: '#8AA99B', fontSize: 13, marginTop: 6, textAlign: 'center', lineHeight: 18 },
+  emptyAlertsBtn: { backgroundColor: '#FDF6E9', paddingHorizontal: 18, paddingVertical: 12, borderRadius: 10, marginTop: 16 },
+  emptyAlertsBtnText: { color: '#0B3B2E', fontWeight: '800', fontSize: 14 },
+  opayGreeting: { marginBottom: 14 },
+  opayHello: { color: '#FDF6E9', fontSize: 22, fontWeight: '800' },
+  opaySub: { color: '#8AA99B', fontSize: 13, marginTop: 4 },
+  opayBalanceCard: { backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 18, padding: 18, marginBottom: 18 },
+  opayBalanceLabel: { color: '#8AA99B', fontSize: 11, fontWeight: '800', letterSpacing: 0.5 },
+  opayBalanceValue: { color: '#FDF6E9', fontSize: 32, fontWeight: '800', marginTop: 6 },
+  opayBalanceSub: { color: '#8AA99B', fontSize: 12, marginTop: 4 },
+  opayBalanceRow: { flexDirection: 'row', alignItems: 'center', marginTop: 16, backgroundColor: '#1E3A30', borderRadius: 12, paddingVertical: 12 },
+  opayMiniStat: { flex: 1, alignItems: 'center' },
+  opayMiniValue: { color: '#FDF6E9', fontSize: 18, fontWeight: '800' },
+  opayMiniLabel: { color: '#8AA99B', fontSize: 11, marginTop: 2 },
+  opayDivider: { width: 1, height: 28, backgroundColor: '#2A4A3E' },
+  opayGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12, marginBottom: 18 },
+  opayGridBtn: { width: '22%', alignItems: 'center', gap: 6 },
+  opayGridIcon: { width: 52, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center' },
+  opayGridText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700', textAlign: 'center' },
+  recentAlert: { flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 12, padding: 12, marginBottom: 8 },
+  recentAlertText: { flex: 1, color: '#FDF6E9', fontSize: 13, lineHeight: 18 },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' },
   modalBox: { backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 30 },
   modalTitle: { color: '#FFF', fontSize: 18, fontWeight: '800', marginBottom: 8 },

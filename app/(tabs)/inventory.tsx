@@ -93,7 +93,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [expiryHistoryLoading, setExpiryHistoryLoading] = useState(false);
   const [showImagePickerModal, setShowImagePickerModal] = useState(false);
   const [imagePickerProduct, setImagePickerProduct] = useState<ProductItem | null>(null);
-  // HISTORY + APPROVAL (Priority 3)
   const [showApprovalModal, setShowApprovalModal] = useState(false);
   const [approvalName, setApprovalName] = useState('');
   const [approvalTitle, setApprovalTitle] = useState('');
@@ -131,8 +130,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   useEffect(() => { if(initialFilter || paramFilter) setActiveFilter((initialFilter || paramFilter) as FilterType); }, [initialFilter, paramFilter]);
   const onRefresh = () => { setRefreshing(true); loadData(); };
 
-  // --- APPROVAL FLOW ---
-  // Every destructive / movement action goes through this. No name = no action.
   const openApproval = (kind: ApprovalKind, product: ProductItem | null, title: string, details: string) => {
     setApprovalKind(kind);
     setApprovalProduct(product);
@@ -207,7 +204,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const sup = await getSupplierForSku(userOrgId, item.sku);
     if (sup) setExpirySupplier(sup);
   };
-  // Disposal: validate -> approval popup -> doSaveExpiry(name)
   const saveExpiry = async () => {
     if (!expiryProduct) return;
     if (expirySaving) return;
@@ -224,8 +220,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const qtyNum = Number(expiryQty);
     setExpirySaving(true);
     try {
-      // NOTE: recordExpiry lives in expiryHistoryService - it will be updated in a later priority
-      // to accept approved_by_name. Until then, backend still requires it, so we pass it through.
       const res = await (recordExpiry as any)({
         productId: (expiryProduct as any).id || '',
         productName: expiryProduct.name,
@@ -260,7 +254,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     if (!imagePickerProduct) return;
     setShowImagePickerModal(false);
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
-    if (status !== 'granted') { Alert.alert('Permission required', 'Allow camera access to take a photo.'); return; }const result = await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.7 });
+    if (status !== 'granted') { Alert.alert('Permission required', 'Allow camera access to take a photo.'); return; }
+    const result = await ImagePicker.launchCameraAsync({ allowsEditing: true, aspect: [1, 1], quality: 0.7 });
     if (!result.canceled) setPendingImage({ item: imagePickerProduct, uri: result.assets[0].uri });
     if (!result.canceled) openApproval('image', imagePickerProduct, 'Approve Photo Change', `Change photo for "${imagePickerProduct.name}". Type your full name to approve.`);
   };
@@ -288,9 +283,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setPendingImage(null);
     if (!imageUri) {
       setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: '' } as any : p));
-      try {
-        await updateProduct(item.sku, userOrgId, { image_url: '' }, approvedByName);
-      } catch (e: any) { Alert.alert('Unable to save', e.message); loadData(); }
+      try { await updateProduct(item.sku, userOrgId, { image_url: '' }, approvedByName); }
+      catch (e: any) { Alert.alert('Unable to save', e.message); loadData(); }
       return;
     }
     setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: imageUri } as any : p));
@@ -308,7 +302,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       loadData();
     }
   };
-  // Back-compat: old code called updateItemImage directly
   const updateItemImage = async (item: ProductItem, imageUri: string) => {
     setPendingImage({ item, uri: imageUri });
     openApproval('image', item, imageUri ? 'Approve Photo Change' : 'Approve Photo Removal', imageUri ? `Change photo for "${item.name}".` : `Remove photo for "${item.name}".`);
@@ -324,7 +317,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setEditBatch((item as any).batch_no || (item as any).batchNo || '');
     setShowEditModal(true);
   };
-  // Edit: validate -> approval popup -> doSaveEdit(name)
   const saveEdit = async () => {
     if (!editProduct) return;
     if (!editName.trim()) return Alert.alert('Required', 'Enter product name.');
@@ -363,26 +355,19 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const existing = (product as any).market_dates || (product as any).marketDates || [];
     if (existing.some((d:string) => parseDate(d)?.toDateString() === date.toDateString())) { Alert.alert('Already selected', 'This market date has already been added.'); return; }
     const next = [...existing, dateStr];
-    try {
-      await updateMarketDates(product.sku, userOrgId, next);
-    } catch {}
+    try { await updateMarketDates(product.sku, userOrgId, next); } catch {}
     setProducts(prev => prev.map(p => p.sku === product.sku ? { ...p, market_dates: next, marketDates: next } as any : p));
     setShowMarketPicker(false); setMarketPickerProduct(null);
   };
   const handleRemoveMarketDate = async (product: ProductItem, dateIso: string) => {
     const existing = (product as any).market_dates || (product as any).marketDates || [];
     const filtered = existing.filter((d:string) => d !== dateIso);
-    try {
-      await updateMarketDates(product.sku, userOrgId, filtered);
-    } catch {}
+    try { await updateMarketDates(product.sku, userOrgId, filtered); } catch {}
     setProducts(prev => prev.map(p => {
-      if (p.sku === product.sku) {
-        return { ...p, market_dates: filtered, marketDates: filtered } as any;
-      }
+      if (p.sku === product.sku) { return { ...p, market_dates: filtered, marketDates: filtered } as any; }
       return p;
     }));
   };
-  // TRANSFER - editable names + numbers that actually change + history line written here
   const branchQtyFor = (item: ProductItem | null, branchName: string): number => {
     if (!item) return 0;
     const found = (item.branches || []).find((b: any) => normBranch(b?.branch) === normBranch(branchName));
@@ -409,7 +394,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const previewFromAfter = Math.max(0, previewFromQty - previewQty);
   const previewToAfter = previewToQty + previewQty;
   const isSameBranch = !!cleanBranch(fromBranch) && normBranch(fromBranch) === normBranch(toBranch);
-  // Move: validate -> approval popup -> doTransfer(name)
   const confirmTransfer = async () => {
     if (!transferProduct) return;
     const from = cleanBranch(fromBranch);
@@ -449,7 +433,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       setProducts(prev => prev.map(p => p.sku === productSnapshot.sku ? updatedProduct : p));
       setTransferProduct(updatedProduct);
       setBranches(prev => Array.from(new Set([...prev, from, to])));
-      // HISTORY FIX: the server move does not write history, so we write it here.
       const nowIso = new Date().toISOString();
       const historyEntry: any = {
         id: `local-transfer-${Date.now()}`,
@@ -579,7 +562,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
             </>)}
             <View style={{flexDirection:'row', gap:6, marginTop:4}}><Text style={{color:'#8AA99B', fontSize:10, fontWeight:'700'}}>BARCODE:</Text><Text style={{color:'#FDF6E9', fontSize:11, fontWeight:'700'}}>{(item as any).barcode || 'No barcode'}</Text></View>
             {expiry && <Text style={[styles.expiryText, daysLeft! <=0 ? {color:'#EF4444'} : daysLeft! <=30 ? {color:'#F59E0B'} : {color:'#8AA99B'}]}>Expiry: {formatDate(expiry)} ({daysLeft} days)</Text>}
-            {/* HISTORY SUMMARY ON CARD */}
             <View style={{ marginTop: 8, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 10, padding: 10 }}>
               {hasHistory ? (<>
                 <Text style={{ color: '#8AA99B', fontSize: 11 }}>Registered: {formatDateTime((item as any).created_at)}{registeredByVal ? ` by ${registeredByVal}` : ''}</Text>
@@ -619,12 +601,19 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       </View>
     );
   };
-  if (loading) return <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading inventory...</Text></View>;
+    if (loading) return <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading inventory...</Text></View>;
   return (
     <View style={styles.container}>
       <StatusBar style="light" />
       <View style={styles.header}>
         <Text style={styles.title}>Inventory Catalog ({products.length} total)</Text>
+
+        {/* BATCH 2 - ADD MOVED INTO STOCK */}
+        <TouchableOpacity style={styles.addItemBtn} onPress={() => router.push('/(tabs)/add-item')} activeOpacity={0.85}>
+          <Ionicons name="add-circle" size={22} color="#FDF6E9" />
+          <Text style={styles.addItemBtnText}>Add Item</Text>
+        </TouchableOpacity>
+
         <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
           <TouchableOpacity onPress={openHistory} style={{ backgroundColor: '#FDF6E9', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             <Ionicons name="time-outline" size={14} color="#0B3B2E" /><Text style={{ color: '#0B3B2E', fontSize: 12, fontWeight: '800' }}>Activity History</Text>
@@ -638,8 +627,9 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           {filters.map(f => (<TouchableOpacity key={f.key} onPress={() => setActiveFilter(f.key)} style={[styles.filterChip, activeFilter === f.key && styles.filterChipActive]}><Ionicons name={f.icon} size={13} color={activeFilter === f.key ? '#0B3B2E' : '#8AA99B'} /><Text style={[styles.filterText, activeFilter === f.key && styles.filterTextActive]}>{f.label}</Text></TouchableOpacity>))}
         </ScrollView>
       </View>
-      <FlatList data={filteredProducts} keyExtractor={(item:any) => item.sku} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/(tabs)/add-request')}><Text style={styles.addBtnText}>Add Customer Request</Text></TouchableOpacity></View>} />
-      {/* APPROVAL MODAL - shown before Edit/Delete/Move/Disposal/Photo */}
+      <FlatList data={filteredProducts} keyExtractor={(item:any) => item.sku} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/(tabs)/add-item')}><Text style={styles.addBtnText}>Add Item</Text></TouchableOpacity></View>} />
+
+      {/* APPROVAL MODAL */}
       <Modal visible={showApprovalModal} transparent animationType="slide" onRequestClose={closeApproval}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
           <Text style={{color:'#fff', fontSize:18, fontWeight:'800'}}>{approvalTitle || 'Approve Action'}</Text>
@@ -653,6 +643,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View></View>
       </Modal>
+
       {/* PER-PRODUCT HISTORY MODAL */}
       <Modal visible={showPerProductHistoryModal} transparent animationType="slide" onRequestClose={() => setShowPerProductHistoryModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
@@ -680,6 +671,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View>
       </Modal>
+
+      {/* EDIT MODAL */}
       <Modal visible={showEditModal} transparent animationType="slide" onRequestClose={() => setShowEditModal(false)}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
           <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:12}}>Edit Item</Text>
@@ -696,7 +689,98 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </View>
         </View></View>
       </Modal>
+
+      {/* EXPIRY MODAL */}
+      <Modal visible={showExpiryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryModal(false)}>
+        <View style={styles.modalOverlay}><View style={styles.modalContent}>
+          <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:4}}>Record Disposal</Text>
+          <Text style={{color:'#8AA99B', fontSize:13}}>{expiryProduct?.name}</Text>
+          <Text style={styles.label}>Quantity Disposed</Text><TextInput value={expiryQty} onChangeText={setExpiryQty} keyboardType="numeric" style={styles.editInput} placeholder="e.g. 2" placeholderTextColor="#8AA99B" />
+          <Text style={styles.label}>Supplier</Text><TextInput value={expirySupplier} onChangeText={setExpirySupplier} style={styles.editInput} placeholder="Supplier name" placeholderTextColor="#8AA99B" />
+          <Text style={styles.label}>Action</Text>
+          <View style={{flexDirection:'row', gap:8, marginTop:6}}>
+            {(['exchanged','replaced','thrown_away'] as const).map(a => (
+              <TouchableOpacity key={a} onPress={() => setExpiryAction(a)} style={{flex:1, backgroundColor: expiryAction===a ? '#F59E0B' : '#1E3A30', paddingVertical:10, borderRadius:10, alignItems:'center'}}>
+                <Text style={{color: expiryAction===a ? '#000' : '#FDF6E9', fontSize:12, fontWeight:'800'}}>{a==='exchanged' ? 'Exchanged' : a==='replaced' ? 'Replaced' : 'Thrown Away'}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+          <Text style={styles.label}>Notes</Text><TextInput value={expiryNotes} onChangeText={setExpiryNotes} style={styles.editInput} placeholder="Optional notes" placeholderTextColor="#8AA99B" />
+          <View style={{flexDirection:'row', gap:10, marginTop:20}}>
+            <TouchableOpacity onPress={()=>setShowExpiryModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
+            <TouchableOpacity onPress={saveExpiry} disabled={expirySaving} style={[styles.primaryBtn,{flex:1, opacity: expirySaving ? 0.6 : 1}]}><Text style={styles.primaryBtnText}>{expirySaving ? 'Saving...' : 'Continue'}</Text></TouchableOpacity>
+          </View>
+        </View></View>
+      </Modal>
+
+      {/* EXPIRY HISTORY MODAL */}
+      <Modal visible={showExpiryHistoryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryHistoryModal(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
+          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Expiry History</Text>
+              <TouchableOpacity onPress={() => setShowExpiryHistoryModal(false)}><Ionicons name="close-outline" size={24} color="#FDF6E9" /></TouchableOpacity>
+            </View>
+            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 6 }}>This month: {monthTotals.count} items • {formatMoney(monthTotals.totalValue)} • Recovered {formatMoney(monthTotals.recovered)} • Net loss {formatMoney(monthTotals.netLoss)}</Text>
+            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>This year: {yearTotals.count} items • {formatMoney(yearTotals.totalValue)}</Text>
+            {expiryHistoryLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
+              <ScrollView style={{ marginTop: 12 }}>
+                {expiryHistoryList.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No expiry records yet.</Text> : expiryHistoryList.map((h: any, i: number) => (
+                  <View key={h.id || i} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                    <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700' }}>{h.productName || h.product_name || '-'}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.details || `${h.qty_expired || 0} x ${h.action || ''} • ${h.supplier || ''}`}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.disposed_at)}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}</Text>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* ACTIVITY HISTORY MODAL */}
+      <Modal visible={showHistoryModal} transparent animationType="slide" onRequestClose={() => setShowHistoryModal(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
+          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Activity History</Text>
+              <TouchableOpacity onPress={() => setShowHistoryModal(false)}><Ionicons name="close-outline" size={24} color="#FDF6E9" /></TouchableOpacity>
+            </View>
+            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>Changes to inventory, by item and date</Text>
+            {historyLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
+              <ScrollView style={{ marginTop: 12 }}>
+                {historyList.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No activity yet. Add, edit, delete or move an item to see it here.</Text> : historyList.map((h: any) => (
+                  <View key={h.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                    <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
+                    <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', marginTop: 2 }}>{h.productName || h.product_name || '-'}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.details || ''}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.createdAt || h.disposed_at)} {h.sku ? `• ${h.sku}` : ''}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}</Text>
+                    {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
+                    {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
+                  </View>
+                ))}
+              </ScrollView>
+            )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* IMAGE PICKER MODAL */}
+      <Modal visible={showImagePickerModal} transparent animationType="slide" onRequestClose={() => setShowImagePickerModal(false)}>
+        <View style={styles.modalOverlay}><View style={styles.modalContent}>
+          <Text style={{color:'#fff', fontSize:18, fontWeight:'800'}}>Change Photo</Text>
+          <Text style={{color:'#8AA99B', fontSize:13, marginTop:4}}>{imagePickerProduct?.name}</Text>
+          <TouchableOpacity onPress={pickImageFromCamera} style={[styles.primaryBtn, {marginTop:16}]}><Text style={styles.primaryBtnText}>Take Photo</Text></TouchableOpacity>
+          <TouchableOpacity onPress={pickImageFromGallery} style={[styles.primaryBtn, {marginTop:10, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Choose from Gallery</Text></TouchableOpacity>
+          <TouchableOpacity onPress={removeItemImage} style={[styles.primaryBtn, {marginTop:10, backgroundColor:'#7F1D1D'}]}><Text style={styles.primaryBtnText}>Remove Photo</Text></TouchableOpacity>
+          <TouchableOpacity onPress={()=>setShowImagePickerModal(false)} style={[styles.primaryBtn, {marginTop:10, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
+        </View></View>
+      </Modal>
+
+      {/* MARKET DATE PICKER */}
       {showMarketPicker && (<View style={{position:'absolute', bottom:0, left:0, right:0, backgroundColor:'#0B3B2E', padding:20, borderTopLeftRadius:20, borderTopRightRadius:20, borderWidth:1, borderColor:'#2A4A3E'}}><Text style={{color:'#FDF6E9', fontWeight:'800', fontSize:16, marginBottom:10}}>Select Market Date for {marketPickerProduct?.name}</Text><DateTimePicker value={tempMarketDate} mode="date" display={Platform.OS==='ios' ? 'spinner' : 'default'} onChange={(e,d)=>{ if(d) setTempMarketDate(d); if(Platform.OS==='android' && d) handleAddMarketDate(marketPickerProduct!, d); }} />{Platform.OS==='ios' && (<View style={{flexDirection:'row', gap:10, marginTop:12}}><TouchableOpacity onPress={()=>setShowMarketPicker(false)} style={[styles.primaryBtn, {flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity><TouchableOpacity onPress={()=>handleAddMarketDate(marketPickerProduct!, tempMarketDate)} style={[styles.primaryBtn, {flex:1, backgroundColor:'#F59E0B'}]}><Text style={[styles.primaryBtnText, {color:'#000'}]}>Select Date</Text></TouchableOpacity></View>)}</View>)}
+
+      {/* TRANSFER MODAL */}
       <Modal visible={showTransferModal} transparent animationType="slide" onRequestClose={() => setShowTransferModal(false)}>
         <View style={{flex:1, backgroundColor:'rgba(0,0,0,0.7)', justifyContent:'flex-end'}}>
           <ScrollView style={{backgroundColor:'#0B3B2E', borderTopLeftRadius:20, borderTopRightRadius:20, padding:20, paddingBottom:40, maxHeight:'92%'}}>
@@ -723,188 +807,58 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </ScrollView>
         </View>
       </Modal>
-      <Modal visible={showHistoryModal} transparent animationType="slide" onRequestClose={() => setShowHistoryModal(false)}>
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
-          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Activity History</Text>
-              <TouchableOpacity onPress={() => setShowHistoryModal(false)}><Ionicons name="close-outline" size={24} color="#FDF6E9" /></TouchableOpacity>
-            </View>
-            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>Changes to inventory, by item and date</Text>
-            {historyLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
-              <ScrollView style={{ marginTop: 12 }}>
-                {historyList.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No activity yet. Add, edit, delete or move an item to see it here.</Text> : historyList.map((h: any) => {
-                  return (
-                    <View key={h.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
-                      <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
-                      <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', marginTop: 2 }}>{h.productName || h.product_name || '-'}</Text>
-                      <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.details || ''}</Text>
-                      <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.createdAt || h.disposed_at)} {h.sku ? `• ${h.sku}` : ''}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}</Text>
-                      {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
-                      {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
-                    </View>
-                  );
-                })}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
-      <Modal visible={showExpiryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryModal(false)}>
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContent, { maxHeight: '90%' }]}>
-            <ScrollView showsVerticalScrollIndicator={false}>
-              <TouchableOpacity onPress={() => setShowExpiryModal(false)} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 8, alignSelf: 'flex-start' }}>
-                <Ionicons name="arrow-back" size={18} color="#FDF6E9" /><Text style={{ color: '#FDF6E9', fontWeight: '800', fontSize: 15 }}>Back</Text>
-              </TouchableOpacity>
-              <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:4}}>Record Disposal</Text>
-              <Text style={{color:'#FBBF24', fontSize:14, fontWeight:'700'}}>{expiryProduct?.name}</Text>
-              <Text style={{color:'#8AA99B', fontSize:12, marginTop:4}}>SKU: {expiryProduct?.sku}  •  Sold: {expiryProduct?.sales_count || 0}  •  In stock: {expiryProduct?.total_stock || 0}  •  Expiry: {expiryProduct?.expiry_date ? formatDate(expiryProduct.expiry_date) : '-'}</Text>
-              <Text style={{color:'#FDE68A', fontSize:12, fontWeight:'700', marginTop:8}}>Unit cost: {formatMoney(expiryProduct?.cost || 0)}  •  Unit price: {formatMoney(expiryProduct?.price || 0)}</Text>
-              <Text style={{color:'#FDE68A', fontSize:12, marginTop:2}}>Total value: {formatMoney((Number(expiryQty) || 0) * (expiryProduct?.cost || 0))}  ({expiryQty || 0} × {formatMoney(expiryProduct?.cost || 0)})</Text>
-              <Text style={styles.label}>Quantity Disposed *</Text>
-              <TextInput value={expiryQty} onChangeText={setExpiryQty} keyboardType="numeric" placeholder="e.g. 12" placeholderTextColor="#8AA99B" style={styles.editInput} />
-              <Text style={styles.label}>Supplier *</Text>
-              <TextInput value={expirySupplier} onChangeText={setExpirySupplier} placeholder="Supplier name" placeholderTextColor="#8AA99B" style={styles.editInput} />
-              <Text style={styles.label}>Disposal Outcome *</Text>
-              <View style={{flexDirection:'row', flexWrap:'wrap', gap:8}}>
-                <TouchableOpacity onPress={() => setExpiryAction('exchanged')} style={{backgroundColor: expiryAction==='exchanged'
-                 ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='exchanged' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
-                  <Text style={{color: expiryAction==='exchanged' ? '#000' : '#FDF6E9', fontWeight:'800'}}>Exchanged</Text><Text style={{color: expiryAction==='exchanged' ? '#000' : '#8AA99B', fontSize:10, marginTop:2}}>Recovered</Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => setExpiryAction('replaced')} style={{backgroundColor: expiryAction==='replaced' ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='replaced' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
-                  <Text style={{color: expiryAction==='replaced' ? '#000' : '#FDF6E9', fontWeight:'800'}}>Replaced</Text><Text style={{color: expiryAction==='replaced' ? '#000' : '#8AA99B', fontSize:10, marginTop:2}}>New stock given</Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => setExpiryAction('thrown_away')} style={{backgroundColor: expiryAction==='thrown_away' ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor: expiryAction==='thrown_away' ? '#F59E0B' : '#2A4A3E', paddingHorizontal:14, paddingVertical:10, borderRadius:20, alignItems:'center'}}>
-                  <Text style={{color: expiryAction==='thrown_away' ? '#000' : '#FDF6E9', fontWeight:'800'}}>Thrown Away</Text><Text style={{color: expiryAction==='thrown_away' ? '#000' : '#8AA99B', fontSize:10, marginTop:2}}>Net loss</Text>
-                </TouchableOpacity>
-              </View>
-              <Text style={styles.label}>Note (Optional)</Text>
-              <TextInput value={expiryNotes} onChangeText={setExpiryNotes} placeholder="e.g. Supplier provided a replacement" placeholderTextColor="#8AA99B" style={styles.editInput} />
-              <View style={{flexDirection:'row', gap:10, marginTop:20}}>
-                <TouchableOpacity onPress={()=>setShowExpiryModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
-                <TouchableOpacity onPress={saveExpiry} disabled={expirySaving} style={[styles.primaryBtn,{flex:1, opacity: expirySaving ? 0.6 : 1}]}><Text style={styles.primaryBtnText}>{expirySaving ? 'Saving...' : 'Save Disposal'}</Text></TouchableOpacity>
-              </View>
-              <TouchableOpacity onPress={openExpiryHistory} style={{marginTop:12, alignItems:'center'}}><Text style={{color:'#FBBF24', fontWeight:'700', fontSize:13}}>View Expiry History →</Text></TouchableOpacity>
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
-      <Modal visible={showExpiryHistoryModal} transparent animationType="slide" onRequestClose={() => setShowExpiryHistoryModal(false)}>
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
-          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '92%' }}>
-            <TouchableOpacity onPress={() => setShowExpiryHistoryModal(false)} style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingVertical: 4, marginBottom: 8, alignSelf: 'flex-start' }}>
-              <Ionicons name="arrow-back" size={18} color="#FDF6E9" /><Text style={{ color: '#FDF6E9', fontWeight: '800', fontSize: 15 }}>Back</Text>
-            </TouchableOpacity>
-            <Text style={{ color: '#FDF6E9', fontSize: 20, fontWeight: '800' }}>Expiry History</Text>
-            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>{expiryHistoryList.length} disposal records • All branches</Text>
-            {expiryHistoryLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
-              <ScrollView style={{ marginTop: 12 }} showsVerticalScrollIndicator={false}>
-                <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800', marginBottom: 8, letterSpacing: 0.5 }}>SUMMARY</Text>
-                <View style={{ flexDirection: 'row', gap: 10 }}>
-                  <View style={{ flex: 1, backgroundColor: '#1E3A30', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#2A4A3E' }}>
-                    <Text style={{ color: '#FBBF24', fontSize: 11, fontWeight: '800' }}>This Month</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{nowForTotals.toLocaleString('en-GB', { month: 'long', year: 'numeric' })}</Text>
-                    <Text style={{ color: '#FDF6E9', fontSize: 20, fontWeight: '800', marginTop: 6 }}>{formatMoney(monthTotals.totalValue)}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>Total disposed value</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 8 }}>{monthTotals.totalQty} units • {monthTotals.count} entries</Text>
-                    <Text style={{ color: '#34D399', fontSize: 11, marginTop: 2 }}>Recovered value: {formatMoney(monthTotals.recovered)}</Text>
-                    <Text style={{ color: '#F87171', fontSize: 11, marginTop: 2 }}>Net loss: {formatMoney(monthTotals.netLoss)}</Text>
-                  </View>
-                  <View style={{ flex: 1, backgroundColor: '#1E3A30', borderRadius: 12, padding: 12, borderWidth: 1, borderColor: '#2A4A3E' }}>
-                    <Text style={{ color: '#FBBF24', fontSize: 11, fontWeight: '800' }}>This Year</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{yearKey}</Text>
-                    <Text style={{ color: '#FDF6E9', fontSize: 20, fontWeight: '800', marginTop: 6 }}>{formatMoney(yearTotals.totalValue)}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>Total disposed value</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 8 }}>{yearTotals.totalQty} units • {yearTotals.count} entries</Text>
-                    <Text style={{ color: '#34D399', fontSize: 11, marginTop: 2 }}>Recovered value: {formatMoney(yearTotals.recovered)}</Text>
-                    <Text style={{ color: '#F87171', fontSize: 11, marginTop: 2 }}>Net loss: {formatMoney(yearTotals.netLoss)}</Text>
-                  </View>
-                </View>
-                <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '800', marginTop: 16, marginBottom: 8 }}>Disposal Records</Text>
-                {expiryHistoryList.length === 0 ? (
-                  <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No disposal records yet. Record a disposal to see it here.</Text>
-                ) : expiryHistoryList.map((r: any) => (
-                  <View key={r.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
-                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', flex: 1, paddingRight: 8 }}>{r.productName || r.product_name || r.name || '-'}</Text>
-                      <Text style={{ color: '#000', backgroundColor: '#F59E0B', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 10, fontSize: 10, fontWeight: '800' }}>{String(r.action || '').toUpperCase().replace('_', ' ')}</Text>
-                    </View>
-                    <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '700', marginTop: 4 }}>{r.qty_expired || 0} units disposed • {formatMoney(Number(r.total_value || (Number(r.qty_expired||0)*Number(r.unit_cost||0))))}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{r.qty_expired || 0} × {formatMoney(Number(r.unit_cost||0))} unit cost</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>Supplier: {r.supplier || '-'}  •  SKU: {r.sku || '-'}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 2 }}>{formatDate(r.disposed_at)}{r.notes ? `  •  ${r.notes}` : ''}{r.approved_by_name ? `  •  Approved by: ${r.approved_by_name}` : ''}</Text>
-                  </View>
-                ))}
-                <TouchableOpacity onPress={() => setShowExpiryHistoryModal(false)} style={[styles.primaryBtn, { marginTop: 12 }]}><Text style={styles.primaryBtnText}>Back to Inventory</Text></TouchableOpacity>
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      </Modal>
-      <Modal visible={showImagePickerModal} transparent animationType="slide" onRequestClose={() => setShowImagePickerModal(false)}>
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
-          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setShowImagePickerModal(false)} />
-          <View style={{ backgroundColor: '#FDF6E9', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 32 }}>
-            <Text style={{ color: '#0B3B2E', fontSize: 18, fontWeight: '800' }}>Change Item Photo</Text>
-            <Text style={{ color: '#64748B', fontSize: 13, marginTop: 4 }}>Select a photo for "{imagePickerProduct?.name}"</Text>
-            <TouchableOpacity onPress={pickImageFromCamera} style={{ backgroundColor: '#fff', borderRadius: 12, padding: 14, marginTop: 16, borderWidth: 1, borderColor: '#E2E8F0', alignItems: 'center' }}><Text style={{ color: '#0B3B2E', fontWeight: '800' }}>Take Photo</Text></TouchableOpacity>
-            <TouchableOpacity onPress={pickImageFromGallery} style={{ backgroundColor: '#fff', borderRadius: 12, padding: 14, marginTop: 10, borderWidth: 1, borderColor: '#E2E8F0', alignItems: 'center' }}><Text style={{ color: '#0B3B2E', fontWeight: '800' }}>Choose from Gallery</Text></TouchableOpacity>
-            <TouchableOpacity onPress={removeItemImage} style={{ backgroundColor: '#fff', borderRadius: 12, padding: 14, marginTop: 10, borderWidth: 1, borderColor: '#FECACA', alignItems: 'center' }}><Text style={{ color: '#DC2626', fontWeight: '800' }}>Remove Photo</Text></TouchableOpacity>
-            <TouchableOpacity onPress={() => setShowImagePickerModal(false)} style={{ backgroundColor: '#0B3B2E', borderRadius: 12, padding: 14, marginTop: 10, alignItems: 'center' }}><Text style={{ color: '#FDF6E9', fontWeight: '800' }}>Cancel</Text></TouchableOpacity>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }
+
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#0F241D' },
-  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#0F241D' },
-  loadingText: { color: '#8AA99B', marginTop: 12 },
-  header: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 12, backgroundColor: '#0B3B2E' },
-  title: { color: '#FDF6E9', fontSize: 18, fontWeight: '800', marginBottom: 12 },
-  searchInput: { backgroundColor: '#1E3A30', color: '#FFFFFF', paddingHorizontal: 16, paddingVertical: 12, borderRadius: 10, borderWidth: 1, borderColor: '#2A4A3E', fontSize: 14 },
-  editInput: { backgroundColor: '#1E3A30', color: '#FFFFFF', paddingHorizontal: 16, paddingVertical: 12, borderRadius: 10, borderWidth: 1, borderColor: '#2A4A3E', fontSize: 14, marginTop: 4 },
-  label: { color: '#8AA99B', fontSize: 11, fontWeight: '700', marginTop: 12, marginBottom: 6, letterSpacing: 0.5 },
-  pickerBox: { backgroundColor: '#1E3A30', borderRadius: 10, borderWidth: 1, borderColor: '#2A4A3E', overflow: 'hidden' },
-  filterChip: { backgroundColor: '#1E3A30', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 20, borderWidth: 1, borderColor: '#2A4A3E', flexDirection: 'row', alignItems: 'center', gap: 6 },
-  filterChipActive: { backgroundColor: '#FDF6E9', borderColor: '#FDF6E9' },
-  filterText: { color: '#8AA99B', fontSize: 12, fontWeight: '600' },
+  container: { flex: 1, backgroundColor: '#0B3B2E' },
+  loadingContainer: { flex: 1, backgroundColor: '#0B3B2E', alignItems: 'center', justifyContent: 'center' },
+  loadingText: { color: '#FDF6E9', marginTop: 10 },
+  header: { paddingHorizontal: 16, paddingTop: 12, paddingBottom: 8 },
+  title: { color: '#FDF6E9', fontSize: 18, fontWeight: '800', marginBottom: 10 },
+  addItemBtn: { backgroundColor: '#F59E0B', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 13, paddingHorizontal: 16, borderRadius: 12, marginBottom: 12 },
+  addItemBtnText: { color: '#000', fontSize: 15, fontWeight: '800' },
+  searchInput: { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11, color: '#FDF6E9', fontSize: 14 },
+  filterChip: { flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 20 },
+  filterChipActive: { backgroundColor: '#F59E0B', borderColor: '#F59E0B' },
+  filterText: { color: '#8AA99B', fontSize: 12, fontWeight: '700' },
   filterTextActive: { color: '#0B3B2E' },
-  listContent: { padding: 20, paddingBottom: 120 },
-  card: { backgroundColor: '#1E3A30', borderRadius: 14, padding: 16, marginBottom: 14, borderWidth: 1, borderColor: '#2A4A3E' },
-  cardTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10, gap: 12 },
-  productImage: { width: 64, height: 64, borderRadius: 10, backgroundColor: '#0B3B2E' },
-  productImagePlaceholder: { width: 64, height: 64, borderRadius: 10, backgroundColor: '#0B3B2E', alignItems: 'center', justifyContent: 'center' },
-  tapToAddText: { fontSize: 8, color: '#8AA99B', marginTop: 2, fontWeight: '700' },
-  itemName: { color: '#FDF6E9', fontSize: 16, fontWeight: '700', marginBottom: 2 },
-  itemSku: { color: '#8AA99B', fontSize: 12 },
-  expiryText: { fontSize: 11, marginTop: 4, fontWeight: '600' },
-  stockBadge: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 8 },
-  stockBadgeOk: { backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E' },
-  stockBadgeLow: { backgroundColor: '#78350F' },
-  stockBadgeText: { fontSize: 12, fontWeight: '700' },
+  listContent: { padding: 16, paddingTop: 4, paddingBottom: 40 },
+  emptyContainer: { alignItems: 'center', marginTop: 40, paddingHorizontal: 20 },
+  emptyTitle: { color: '#FDF6E9', fontSize: 16, fontWeight: '800', marginTop: 12, textAlign: 'center' },
+  emptySubtitle: { color: '#8AA99B', fontSize: 13, marginTop: 6, textAlign: 'center' },
+  addBtn: { backgroundColor: '#F59E0B', paddingHorizontal: 18, paddingVertical: 12, borderRadius: 10, marginTop: 16 },
+  addBtnText: { color: '#000', fontSize: 14, fontWeight: '800' },
+  card: { backgroundColor: '#123F31', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 14, padding: 12, marginBottom: 12 },
+  cardTop: { flexDirection: 'row', gap: 10, alignItems: 'flex-start' },
+  productImage: { width: 72, height: 72, borderRadius: 10 },
+  productImagePlaceholder: { width: 72, height: 72, borderRadius: 10, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E', alignItems: 'center', justifyContent: 'center' },
+  tapToAddText: { color: '#8AA99B', fontSize: 9, marginTop: 2 },
+  itemName: { color: '#FDF6E9', fontSize: 15, fontWeight: '800', flexShrink: 1 },
+  itemSku: { color: '#8AA99B', fontSize: 11, marginTop: 3 },
+  expiryText: { fontSize: 11, marginTop: 4, fontWeight: '700' },
+  stockBadge: { paddingHorizontal: 8, paddingVertical: 5, borderRadius: 8, borderWidth: 1 },
+  stockBadgeLow: { backgroundColor: '#7F1D1D', borderColor: '#EF4444' },
+  stockBadgeOk: { backgroundColor: '#1E3A30', borderColor: '#2A4A3E' },
+  stockBadgeText: { fontSize: 11, fontWeight: '800' },
+  stockTextLow: { color: '#FCA5A5' },
   stockTextOk: { color: '#FDF6E9' },
-  stockTextLow: { color: '#FBBF24' },
-  branchBreakdown: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginVertical: 8 },
-  branchPill: { flexDirection: 'row', backgroundColor: '#0B3B2E', paddingVertical: 3, paddingHorizontal: 8, borderRadius: 6, alignItems: 'center', gap: 4 },
+  branchBreakdown: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  branchPill: { flexDirection: 'row', gap: 4, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 12 },
   branchName: { color: '#8AA99B', fontSize: 11 },
-  branchQty: { color: '#FDF6E9', fontSize: 11, fontWeight: '600' },
-  cardBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#2A4A3E' },
-  priceText: { color: '#8AA99B', fontSize: 13 },
-  priceValue: { color: '#FDF6E9', fontWeight: '700' },
-  transferButton: { backgroundColor: '#0B3B2E', paddingVertical: 6, paddingHorizontal: 12, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: '#2A4A3E' },
-  transferButtonText: { color: '#FDF6E9', fontSize: 12, fontWeight: '600' },
-  actionBtn: { paddingVertical: 6, paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, flexDirection: 'row', alignItems: 'center', gap: 5 },
+  branchQty: { color: '#FDF6E9', fontSize: 11, fontWeight: '800' },
+  cardBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10 },
+  priceText: { color: '#8AA99B', fontSize: 12 },
+  priceValue: { color: '#FDF6E9', fontSize: 14, fontWeight: '800' },
+  actionBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
   actionText: { fontSize: 12, fontWeight: '700' },
-  emptyContainer: { alignItems: 'center', justifyContent: 'center', paddingVertical: 60 },
-  emptyTitle: { color: '#FDF6E9', fontSize: 18, fontWeight: '700', marginBottom: 6, textAlign: 'center', marginTop: 12 },
-  emptySubtitle: { color: '#8AA99B', fontSize: 13, textAlign: 'center', paddingHorizontal: 20, marginBottom: 20 },
-  addBtn: { backgroundColor: '#FDF6E9', paddingHorizontal: 20, paddingVertical: 12, borderRadius: 10, marginTop: 12 },
-  addBtnText: { color: '#0B3B2E', fontWeight: '700' },
-  primaryBtn: { backgroundColor: '#0B3B2E', paddingVertical: 14, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' },
-  primaryBtnText: { color: '#FFFFFF', textAlign: 'center', fontWeight: '700' },
-  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', padding: 20 },
-  modalContent: { backgroundColor: '#0B3B2E', borderRadius: 16, padding: 20, borderWidth: 1, borderColor: '#2A4A3E' },
+  transferButton: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: '#F59E0B' },
+  transferButtonText: { color: '#000', fontSize: 12, fontWeight: '800' },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' },
+  modalContent: { backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 32, maxHeight: '88%' },
+  label: { color: '#8AA99B', fontSize: 11, fontWeight: '800', marginTop: 14, marginBottom: 4 },
+  editInput: { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11, color: '#FDF6E9', fontSize: 14 },
+  primaryBtn: { backgroundColor: '#F59E0B', paddingVertical: 13, borderRadius: 10, alignItems: 'center' },
+  primaryBtnText: { color: '#000', fontSize: 14, fontWeight: '800' },
 });

@@ -3,9 +3,11 @@ import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ScrollView,
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import { useRouter } from 'expo-router';
 import { addProduct, generateUniqueBarcode, getAuthSession } from '../../services/inventoryService';
 
 export default function CustomerRequestsScreen() {
+  const router = useRouter();
   const [name, setName] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [sellingPrice, setSellingPrice] = useState('');
@@ -103,6 +105,13 @@ export default function CustomerRequestsScreen() {
     <ScrollView style={styles.container} contentContainerStyle={{ padding: 16, paddingBottom: 120 }}>
       <Text style={styles.title}>Customer Request</Text>
       <Text style={styles.sub}>Add item a customer asked for + plan market trip</Text>
+
+      {/* BATCH 3 - OPEN MARKET MOVED HERE FROM ORDERS */}
+      <TouchableOpacity onPress={() => router.push('/market-checklist' as any)} style={styles.marketBtn}>
+        <Ionicons name="cart-outline" size={18} color="#fff" />
+        <Text style={styles.marketBtnText}>Open Market / Shopping List</Text>
+        <Ionicons name="chevron-forward-outline" size={16} color="#fff" />
+      </TouchableOpacity>
 
       <Text style={styles.label}>PRODUCT NAME * - SCAN OR TYPE</Text>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -210,6 +219,8 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0F241D' },
   title: { color: '#FDF6E9', fontSize: 26, fontWeight: '800' },
   sub: { color: '#8AA99B', marginBottom: 16, marginTop: 4, fontSize: 13 },
+  marketBtn: { backgroundColor: '#10B981', paddingVertical: 14, paddingHorizontal: 16, borderRadius: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 4 },
+  marketBtnText: { color: '#fff', fontWeight: '800', fontSize: 15, flex: 1, textAlign: 'center' },
   label: { color: '#8AA99B', fontSize: 11, marginTop: 14, marginBottom: 6, fontWeight: '700', letterSpacing: 0.5 },
   input: { backgroundColor: '#1E3A30', color: '#fff', padding: 14, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' },
   row: { flexDirection: 'row', marginTop: 4 },

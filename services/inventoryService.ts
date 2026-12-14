@@ -124,7 +124,7 @@ export function resolveApprovalName(opts: ApprovalOptions, fallbackObj?: any): s
   return '';
 }
 
-const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
+export const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 const SAVE_TIMEOUT_MS = 15000;
 
 function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
