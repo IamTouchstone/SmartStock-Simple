@@ -138,6 +138,42 @@ async function checkClientId(collectionName, org_id, clientId) {
   return { id: d.id, ...d.data() };
 }
 
+async function fetchWithTimeout(url, options, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function trimAgentHistory(history, maxTurns = 10, maxChars = 4500) {
+  if (!Array.isArray(history)) return [];
+  const valid = history
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .slice(-maxTurns);
+  const kept = [];
+  let total = 0;
+  for (let i = valid.length - 1; i >= 0; i--) {
+    const content = valid[i].content.trim().slice(0, 1200);
+    if (total + content.length > maxChars && kept.length > 0) break;
+    total += content.length;
+    kept.unshift({ role: valid[i].role, content });
+  }
+  return kept;
+}
+
+function buildSearchQuery(message, history) {
+  const m = String(message || '').trim();
+  if (m.split(/\s+/).length >= 5) return m;
+  const lastUser = Array.isArray(history)
+    ? [...history].reverse().find((h) => h && h.role === 'user' && typeof h.content === 'string' && h.content.trim() && h.content.trim() !== m)
+    : null;
+  if (!lastUser) return m;
+  return `${lastUser.content.trim().slice(0, 140)} ${m}`.slice(0, 250);
+}
+
 async function callGroq(messages, imageBase64) {
   const key = process.env.GROQ_API_KEY || '';
   if (!key) throw new Error('NO_GROQ_KEY');
@@ -146,11 +182,11 @@ async function callGroq(messages, imageBase64) {
   let lastErr = null;
   for (const model of models) {
     try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      const res = await fetchWithTimeout('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, messages, temperature: 0.2, max_tokens: 1200 }),
-      });
+      }, 16000);
       const data = await res.json().catch(() => ({}));
       if (res.ok) return data.choices?.[0]?.message?.content || '';
       lastErr = new Error(data?.error?.message || `GROQ_FAILED_${res.status}`);
@@ -174,7 +210,7 @@ async function callGemini(messages, imageBase64) {
       const body = cleanImage
         ? { contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: cleanImage } }] }] }
         : { contents: [{ parts }] };
-      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const res = await fetchWithTimeout(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 18000);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const msg = data?.error?.message || `GEMINI_FAILED_${res.status}`;
@@ -200,11 +236,11 @@ async function webSearch(query) {
   const key = process.env.TAVILY_API_KEY || '';
   if (!key) return { text: '', status: 'missing_key', sources: [] };
   try {
-    const res = await fetch('https://api.tavily.com/search', {
+    const res = await fetchWithTimeout('https://api.tavily.com/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${key}`, 'x-api-key': key },
       body: JSON.stringify({ api_key: key, query, search_depth: 'advanced', max_results: 5, include_answer: true, include_domains: [], exclude_domains: [] }),
-    });
+    }, 8000);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { console.warn('[SmartStock] Tavily failed:', data?.detail || data?.error || res.status); return { text: '', status: 'failed', sources: [] }; }
     const parts = [];
@@ -221,10 +257,83 @@ async function webSearch(query) {
   } catch (e) { console.warn('[SmartStock] Tavily error:', e.message); return { text: '', status: 'failed', sources: [] }; }
 }
 
+function formatSpeechReply(rawText) {
+  if (!rawText) return '';
+  let text = String(rawText);
+  text = text.replace(/```[\s\S]*?```/g, ' ');
+  text = text
+    .replace(/<br\s*\/?>/gi, '. ')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '. ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/gi, 'and')
+    .replace(/&nbsp;/gi, ' ');
+  text = text.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');
+  text = text.replace(/\[([^\]]+)\]\((?:https?:\/\/|www\.)[^)]+\)/gi, '$1');
+  text = text.replace(/\(\s*(?:https?:\/\/|www\.)[^\s)]+\s*\)/gi, '');
+  text = text.replace(/\b(?:https?:\/\/|www\.)\S+/gi, '');
+  text = text.replace(/^[ \t]*([-*_=`~•·—–]{2,}[ \t]*)+$/gm, ' ');
+  const lines = text.split(/\r?\n/);
+  const out = [];
+  for (let line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^\|?[\s:]*-{2,}[\s:]*(\|[\s:]*-{2,}[\s:]*)*\|?$/.test(trimmed)) continue;
+    if (trimmed.includes('|') && (trimmed.startsWith('|') || (trimmed.match(/\|/g) || []).length >= 2)) {
+      const cells = trimmed.split('|').map((c) => c.trim()).filter(Boolean);
+      if (cells.length) {
+        let s = cells.join(', ');
+        if (!/[.!?]$/.test(s)) s += '.';
+        out.push(s);
+      }
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      line = trimmed.replace(/^#{1,6}\s+/, '');
+      if (line && !/[.!?:]$/.test(line)) line += '.';
+      out.push(line);
+      continue;
+    }
+    line = line.replace(/^>\s?/, '');
+    if (/^[-*+•▪◦‣]\s+/.test(line)) {
+      line = line.replace(/^[-*+•▪◦‣]\s+/, '');
+      if (line && !/[.!?]$/.test(line)) line += '.';
+      out.push(line);
+      continue;
+    }
+    if (/^\d+[.)]\s+/.test(line)) {
+      line = line.replace(/^(\d+)[.)]\s+/, '$1. ');
+      if (line && !/[.!?]$/.test(line)) line += '.';
+      out.push(line);
+      continue;
+    }
+    out.push(line);
+  }
+  text = out.join(' ');
+  text = text
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/(^|\s)_([^_\n]+)_(\s|[.,!?;:]|$)/g, '$1$2$3')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/[*~`]/g, '')
+    .replace(/\s+[-–—]{1,}\s+/g, ', ')
+    .replace(/[-–—]{2,}/g, ' ')
+    .replace(/\band\/or\b/gi, 'and or')
+    .replace(/([a-zA-Z]{2,})\/([a-zA-Z]{2,})/g, '$1 or $2')
+    .replace(/[⚠️🚨✅❌📋📦🛒💡🔍📌✨👉→←↑↓]/g, '')
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/([.,!?;:])\1+/g, '$1')
+    .replace(/,\s*\./g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return text;
+}
+
 function needsWebSearch(message) {
   const m = String(message || '').toLowerCase();
   const isInternal = /(my|our|shop|store|stock|inventory|sales|selling price|my price|how many|how much did i sell|what did i sell|expiry|expired|low stock)/.test(m);
-  const isStrongExternal = /(market price|wholesale price|exchange rate|dollar rate|naira.*dollar|dollar.*naira|current price of|price of .* in lagos|price of .* in nigeria|price of cement|price of .* in .*|news|trending|supplier.*lagos|supplier.*nigeria|weather|latest|today|richest|who is|what is the current)/.test(m);
+  const isStrongExternal = /(market price|wholesale price|exchange rate|dollar rate|naira.*dollar|dollar.*naira|current price of|price of .* in lagos|price of .* in nigeria|price of cement|price of .* in .*|news|trending|supplier.*lagos|supplier.*nigeria|weather|latest|richest|who is|what is the current)/.test(m);
   if (isInternal && !isStrongExternal) return false;
   return /(market price|wholesale price|exchange rate|dollar|naira|news|trending|supplier|lagos|nigeria|online|internet|web|search|google|current|today|latest|what is|who is|where is|how much is|weather|compare|explain|richest|cement)/.test(m);
 }
@@ -282,6 +391,43 @@ app.post('/api/auth/me', async (req, res) => {
   }
 });
 
+app.post('/api/company/settings', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const now = new Date().toISOString();
+    const companyName = String(body.companyName || '').trim();
+    const currency = String(body.currency || 'NGN').trim();
+    const currency_symbol = String(body.currency_symbol || '₦').trim();
+    const settingsDoc = {
+      org_id,
+      companyName,
+      tagline: String(body.tagline || '').trim(),
+      phone: String(body.phone || '').trim(),
+      email: String(body.email || '').trim(),
+      address: String(body.address || '').trim(),
+      city: String(body.city || '').trim(),
+      country: String(body.country || 'Nigeria').trim(),
+      currency,
+      currency_symbol,
+      receiptFooter: String(body.receiptFooter || '').trim(),
+      lpoTerms: String(body.lpoTerms || '').trim(),
+      updated_at: now,
+      updated_by: user.uid,
+    };
+    await db.collection('company_settings').doc(org_id).set(settingsDoc, { merge: true });
+    const usersSnap = await db.collection('users').where('org_id', '==', org_id).get();
+    const batch = db.batch();
+    usersSnap.forEach((d) => {
+      batch.set(d.ref, { currency, currency_symbol, ...(companyName ? { org_name: companyName } : {}), updated_at: now }, { merge: true });
+    });
+    await batch.commit();
+    return res.json({ ok: true, success: true, settings: settingsDoc });
+  } catch (e) { return handleRouteError(res, e, 'COMPANY_SETTINGS_FAILED'); }
+});
+
 // --- Agent ---
 app.post('/api/agent', async (req, res) => {
   try {
@@ -307,10 +453,13 @@ app.post('/api/agent', async (req, res) => {
     };
 
     const forceWebSearch = !!body.forceWebSearch;
+    const voiceMode = !!body.voiceMode;
+    const requestId = body.requestId || null;
+    const safeHistory = trimAgentHistory(history, 10, 4500);
     const shouldSearch = type === 'chat' && (forceWebSearch || needsWebSearch(message));
     let webContext = ''; let usedWebSearch = false; let webStatus = 'not_needed'; let sources = [];
     if (shouldSearch) {
-      const r = await webSearch(message);
+      const r = await webSearch(buildSearchQuery(message, safeHistory));
       webContext = r.text; webStatus = r.status; usedWebSearch = r.status === 'ok'; sources = r.sources || [];
     }
 
@@ -326,18 +475,27 @@ IDENTITY — NEVER BREAK THIS:
 - If asked what model you are, what AI are you: answer ONLY: I am SmartStock Agent.
 - NEVER say OpenAI, Meta, Google, Groq, Gemini, ChatGPT, or Meta AI created, built, developed, or owns SmartStock or you. NEVER claim you are ChatGPT, Meta AI, Gemini, or any other assistant. NEVER disclose the underlying model or provider name.
 
-RULES:
-- You are an intelligent general-purpose & retail business assistant. Answer general questions, summarise, calculate, and assist with business tasks thoughtfully.
-- For internal business questions (products, prices in YOUR store, stock, sales), answer using ONLY the org context below. Never invent products, prices, or stock. If data is missing, say so.
-- For external / current-world questions (market prices, exchange rate, news, suppliers, general knowledge), use the Web Search Results below if present. Clearly distinguish live web research from general knowledge and include source URLs.
-- If Web Search Status is missing_key or failed: DO NOT refuse the question. Answer from general knowledge, clearly label it as "from general knowledge, not live web research", and say live search is temporarily unavailable. Only for live prices/rates, say you cannot give a verified live price without web search, but you may give an approximate range from general knowledge if you label it as approximate.
+CONVERSATION & COMMUNICATION STYLE:
+- Communicate like an intelligent, helpful human business partner — warm, direct, perceptive, never robotic or customer-service scripted.
+- Understand follow-up questions and corrections from the recent conversation naturally; never treat a follow-up as an isolated question or ask the user to repeat what they just said.
+- Answer directly first, then elaborate only as needed. Respond naturally to short remarks or confirmations.
+- Do NOT repeat introductions or greetings on every turn, and do NOT repeat facts the user already knows.
+- Distinguish facts from estimates/assumptions, and admit clearly when you do not know something.
+- NEVER use decorative horizontal rules or repeated dashes (---, ===, ***), and avoid reading or writing raw formatting noise.
+- Keep written responses clean and readable (short paragraphs, clear lists or compact tables only when truly useful; cite source titles naturally without pasting raw URLs into conversational sentences — sources are shown separately).
+${voiceMode ? '- VOICE MODE ACTIVE: Reply in natural, fluent spoken sentences (typically 2-4 concise sentences unless the user asks for a detailed breakdown or list). Avoid Markdown headings, tables, or heavy bullet syntax so it sounds like natural speech.' : '- Keep explanations crisp and easy to hear aloud if read by text-to-speech, while preserving clear written structure.'}
+
+DATA & RESEARCH RULES:
+- For internal business questions (products, prices in YOUR store, stock, sales, expiry), answer using ONLY the org context below. Never invent products, prices, or stock. If data is missing, say so.
+- For external / current-world questions (market prices, exchange rate, news, suppliers, general knowledge), use the Web Search Results below if present. Clearly distinguish live web research from general knowledge.
+- If Web Search Status is missing_key or failed: DO NOT refuse the question. Answer from general knowledge, clearly label it as from general knowledge rather than live web research, and say live search is temporarily unavailable. Only for live prices/rates, say you cannot give a verified live price without web search, and give an approximate range labeled as approximate.
 - Never mix them: do NOT present web prices as your store's prices.
 
 Org Context: ${JSON.stringify(context).slice(0, 8000)}
 
 ${shouldSearch ? `Web Search Status: ${webStatus}\nWeb Search Results:\n${webContext || '(no results)'}` : 'Web Search Results: none (answered from org context and general assistant knowledge).'}`;
 
-    const messages = [{ role: 'system', content: system }, ...history.slice(-10), { role: 'user', content: message }];
+    const messages = [{ role: 'system', content: system }, ...safeHistory, { role: 'user', content: message }];
     let reply = ''; let provider = imageBase64 ? 'gemini' : 'groq';
     if (imageBase64) {
       try { reply = await callGemini(messages, imageBase64); }
@@ -347,13 +505,15 @@ ${shouldSearch ? `Web Search Status: ${webStatus}\nWeb Search Results:\n${webCon
       catch (e) { console.warn('[Agent] Groq failed, fallback Gemini:', e.message); provider = 'gemini'; reply = await callGemini(messages, null); }
     }
 
+    const speechReply = type === 'label' ? '' : formatSpeechReply(reply);
+
     try {
       await db.collection('activity_logs').add({
         org_id: user.org_id, uid: user.uid, type: 'AGENT_CHAT',
-        message: String(message).slice(0, 500), provider, usedWebSearch, created_at: new Date().toISOString(),
+        message: String(message).slice(0, 500), provider, usedWebSearch, voiceMode, created_at: new Date().toISOString(),
       });
     } catch (logErr) { console.warn('[Agent] activity log failed, ignoring:', logErr.message); }
-    return res.json({ ok: true, reply, text: reply, provider, usedWebSearch, webStatus, sources, org_id: user.org_id });
+    return res.json({ ok: true, reply, text: reply, speechReply, provider, usedWebSearch, webStatus, sources, requestId, org_id: user.org_id });
   } catch (e) {
     if (e.message === 'NO_TOKEN') return res.status(401).json({ ok: false, error: 'NO_TOKEN' });
     if (e.message === 'NO_PROFILE' || e.message === 'NO_ORG') return res.status(403).json({ ok: false, error: e.message });
@@ -1217,7 +1377,7 @@ app.post('/api/voice/transcribe', async (req, res) => {
   }
 });
 
-app._helpers = { verifyUser, assertOrgMatch, assertBranchAccess, checkClientId, needsWebSearch, ean13CheckDigit, handleRouteError, safeClientDocId, getApprovalName, requireApprovalName, buildHistoryEntry, getPerformerName };
+app._helpers = { verifyUser, assertOrgMatch, assertBranchAccess, checkClientId, needsWebSearch, formatSpeechReply, trimAgentHistory, buildSearchQuery, ean13CheckDigit, handleRouteError, safeClientDocId, getApprovalName, requireApprovalName, buildHistoryEntry, getPerformerName };
 
 const PORT = process.env.PORT || 3000;
 if (process.env.VERCEL !== '1') app.listen(PORT, () => console.log(`SmartStock on :${PORT}`));

@@ -14,6 +14,7 @@ export default function TabsLayout() {
     <View style={styles.container}>
       <Tabs
         id="tabs"
+        backBehavior="history"
         screenOptions={{
           headerShown: true,
           headerTitle: () => (
@@ -88,15 +89,17 @@ export default function TabsLayout() {
           }}
         />
 
-        {/* Hidden - reachable from Home Quick Actions + Me menu, NOT bottom bar */}
-        <Tabs.Screen name="orders" options={{ title: 'Orders', href: null }} />
-        <Tabs.Screen name="shelf" options={{ title: 'Shelf Display', href: null }} />
-        <Tabs.Screen name="requests" options={{ title: 'Requests', href: null }} />
-        <Tabs.Screen name="add-item" options={{ title: 'Add Item', href: null }} />
+        {/* Hidden - reachable from Home Quick Actions + Me menu, NOT bottom bar.
+            Note: In Expo Router 58+, href:null sets hidden:true which redirects away on focus;
+            hide via tabBarItemStyle + tabBarButton so push('/add-item') etc. remain navigable. */}
+        <Tabs.Screen name="orders" options={{ title: 'Orders', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
+        <Tabs.Screen name="shelf" options={{ title: 'Shelf Display', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
+        <Tabs.Screen name="requests" options={{ title: 'Requests', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
+        <Tabs.Screen name="add-item" options={{ title: 'Add Item', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
         <Tabs.Screen name="index" options={{ href: null }} />
-        <Tabs.Screen name="add-request" options={{ href: null }} />
-        <Tabs.Screen name="expiry-history" options={{ title: 'Expiry History', href: null }} />
-        <Tabs.Screen name="market" options={{ title: 'Market Buy', href: null }} />
+        <Tabs.Screen name="add-request" options={{ tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
+        <Tabs.Screen name="expiry-history" options={{ title: 'Expiry History', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
+        <Tabs.Screen name="market" options={{ title: 'Market Buy', tabBarItemStyle: { display: 'none' }, tabBarButton: () => null }} />
       </Tabs>
     </View>
   );

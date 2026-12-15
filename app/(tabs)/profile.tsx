@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { 
   StyleSheet, 
   Text, 
@@ -10,7 +10,7 @@ import {
   Image
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { signOut, sendEmailVerification, sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../../firebaseConfig';
 import { getAuthSession, clearAuthSession } from '../../services/inventoryService';
@@ -26,6 +26,14 @@ export default function ProfileScreen() {
       setUser(session.user);
     })();
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      getAuthSession().then((session) => {
+        if (session?.user) setUser(session.user);
+      }).catch(() => {});
+    }, [])
+  );
 
   const handleResendVerification = async () => {
     if (!auth.currentUser) {
@@ -153,7 +161,10 @@ export default function ProfileScreen() {
             <Text style={styles.actionArrow}>›</Text>
           </TouchableOpacity>
         </View>
-
+<TouchableOpacity style={styles.actionRow} onPress={() => router.push('/company-settings' as any)}>
+  <Text style={styles.actionLabel}>Company Settings</Text>
+  <Text style={styles.actionArrow}>›</Text>
+</TouchableOpacity>
         {/* System Info */}
         <View style={styles.infoCard}>
           <Text style={styles.infoTitle}>APPLICATION INFO</Text>

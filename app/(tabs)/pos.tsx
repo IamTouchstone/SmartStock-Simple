@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { StyleSheet, Text, View, FlatList, TextInput, TouchableOpacity, Alert, ActivityIndicator, Modal } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { getAuthSession, getInventory, ProductItem, recordSale } from '../../services/inventoryService';
 import { getProductsLocal, saveProductsLocal, addToOutbox, adjustInventoryLocal } from '../../services/localDb';
@@ -15,6 +15,7 @@ export default function POSScreen() {
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [orgId, setOrgId] = useState('');
+  const [currencySymbol, setCurrencySymbol] = useState('₦');
   const [showScanner, setShowScanner] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
   const scannedRef = useRef(false);
@@ -24,6 +25,7 @@ export default function POSScreen() {
       const { user } = await getAuthSession();
       const oid = user?.org_id || '';
       setOrgId(oid);
+      setCurrencySymbol(user?.currency_symbol || '₦');
       const local = await getProductsLocal(oid).catch(() => []);
       if (local.length > 0) setProducts(local as any);
       const items = await getInventory(oid);
@@ -36,6 +38,11 @@ export default function POSScreen() {
     }
   }, []);
   useEffect(() => { load(); }, [load]);
+  useFocusEffect(useCallback(() => {
+    getAuthSession().then(({ user }) => {
+      if (user?.currency_symbol) setCurrencySymbol(user.currency_symbol);
+    }).catch(() => {});
+  }, []));
 
   const addToCart = (p: ProductItem) => {
     const inCart = cart.find(c => c.sku === p.sku)?.qty || 0;
@@ -82,7 +89,7 @@ export default function POSScreen() {
         `No product found with barcode "${code}". Register it now?`,
         [
           { text: 'Cancel', style: 'cancel' },
-          { text: 'Register', onPress: () => router.push({ pathname: '/(tabs)/add-item', params: { barcode: code } }) }
+          { text: 'Register', onPress: () => router.push({ pathname: '/add-item', params: { barcode: code } }) }
         ]
       );
     }
@@ -103,7 +110,7 @@ export default function POSScreen() {
         for (const item of cartSnapshot) {
           await recordSale(item.sku, orgId, item.qty, 'Main Warehouse');
         }
-        Alert.alert('Sale Completed', `Sold ${cartSnapshot.length} items. Total: ₦${total.toFixed(2)}`);
+        Alert.alert('Sale Completed', `Sold ${cartSnapshot.length} items. Total: ${currencySymbol}${total.toFixed(2)}`);
       } else {
         for (const item of cartSnapshot) {
           const clientId = `client-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
@@ -115,7 +122,7 @@ export default function POSScreen() {
           if (!c) return p;
           return { ...p, total_stock: Math.max(0, (p.total_stock || 0) - c.qty) } as any;
         }));
-        Alert.alert('Saved Offline', `Sale saved locally. Total: ₦${total.toFixed(2)}\nWill sync automatically when back online.`);
+        Alert.alert('Saved Offline', `Sale saved locally. Total: ${currencySymbol}${total.toFixed(2)}\nWill sync automatically when back online.`);
       }
       setCart([]);
       await load();
@@ -148,12 +155,12 @@ export default function POSScreen() {
       </View>
 
       <View style={{ flexDirection: 'row', flex: 1 }}>
-        <FlatList style={{ flex: 2 }} data={filtered} keyExtractor={i => i.sku} contentContainerStyle={{ padding: 12 }}
+        <FlatList style={{ flex: 2 }} data={filtered} keyExtractor={(i, index) => `${i.sku}-${index}`} contentContainerStyle={{ padding: 12 }}
           renderItem={({ item }) => (
             <TouchableOpacity onPress={() => addToCart(item)} style={s.prodCard}>
               <Text style={s.prodName}>{item.name}</Text>
               <Text style={s.prodSku}>{item.sku} • BARCODE: {(item as any).barcode || 'N/A'} • {item.total_stock} left</Text>
-              <Text style={s.prodPrice}>₦{item.price.toFixed(2)} • Sold {(item as any).sales_count || 0}</Text>
+              <Text style={s.prodPrice}>{currencySymbol}{item.price.toFixed(2)} • Sold {(item as any).sales_count || 0}</Text>
               <View style={{ flexDirection: 'row', height: 12, marginTop: 4, gap: 1 }}>
                 {((item as any).barcode || '0000000').split('').slice(0, 10).map((d: any, i: number) => (
                   <View key={i} style={{ flex: 1, backgroundColor: i % 2 === 0 ? '#F8FAFC' : '#1E293B', height: 6 + (parseInt(d || '0') % 3) * 4 }} />
@@ -171,7 +178,7 @@ export default function POSScreen() {
                   <Text style={{ color: '#F1F5F9', fontSize: 12 }}>{c.name} x{c.qty}</Text>
                   <Text style={{ color: '#64748B', fontSize: 9 }}>{c.barcode}</Text>
                 </View>
-                <Text style={{ color: '#94A3B8', fontSize: 12 }}>₦{(c.price * c.qty).toFixed(0)}</Text>
+                <Text style={{ color: '#94A3B8', fontSize: 12 }}>{currencySymbol}{(c.price * c.qty).toFixed(0)}</Text>
               </View>
               <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
                 <TouchableOpacity onPress={() => changeQty(c.sku, -1)} style={s.qtyBtn}><Text style={s.qtyText}>-</Text></TouchableOpacity>
@@ -181,7 +188,7 @@ export default function POSScreen() {
             </View>
           ))}
           <View style={s.divider} />
-          <Text style={s.total}>Total: ₦{total.toFixed(2)}</Text>
+          <Text style={s.total}>Total: {currencySymbol}{total.toFixed(2)}</Text>
           <TouchableOpacity onPress={handleCompleteSale} disabled={processing} style={s.payBtn}>
             <Text style={s.payText}>{processing ? 'Processing...' : 'Complete Sale'}</Text>
           </TouchableOpacity>

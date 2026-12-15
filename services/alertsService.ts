@@ -27,11 +27,18 @@ export async function requestNotificationPermission(): Promise<boolean> {
   }
 }
 
-async function getDismissed(): Promise<string[]> {
+async function getDismissedMap(): Promise<Record<string, number>> {
   try {
     const raw = await AsyncStorage.getItem(DISMISSED_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch { return []; }
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    // Migrate legacy permanent string[] dismissals so old stale DISMISS entries do not hide alerts forever
+    if (Array.isArray(parsed)) {
+      await AsyncStorage.removeItem(DISMISSED_KEY);
+      return {};
+    }
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
 }
 
 async function getSnoozed(): Promise<Record<string, number>> {
@@ -43,20 +50,23 @@ async function getSnoozed(): Promise<Record<string, number>> {
 
 // ✅ Dashboard should call this to hide dismissed / snoozed alerts
 export async function isAlertHidden(alertId: string): Promise<boolean> {
-  const dismissed = await getDismissed();
-  if (dismissed.includes(alertId)) return true;
+  const now = Date.now();
+  const dismissed = await getDismissedMap();
+  const dismissedUntil = dismissed[alertId];
+  if (dismissedUntil && now < dismissedUntil) return true;
   const snoozed = await getSnoozed();
   const until = snoozed[alertId];
-  if (until && Date.now() < until) return true;
+  if (until && now < until) return true;
   return false;
 }
 
 export async function filterVisibleAlerts<T extends { id: string }>(alerts: T[]): Promise<T[]> {
-  const dismissed = await getDismissed();
+  const dismissed = await getDismissedMap();
   const snoozed = await getSnoozed();
   const now = Date.now();
   return alerts.filter(a => {
-    if (dismissed.includes(a.id)) return false;
+    const dismissedUntil = dismissed[a.id];
+    if (dismissedUntil && now < dismissedUntil) return false;
     const until = snoozed[a.id];
     if (until && now < until) return false;
     return true;
@@ -65,11 +75,9 @@ export async function filterVisibleAlerts<T extends { id: string }>(alerts: T[])
 
 export async function snoozeAlert(alertId: string, option: SnoozeOption) {
   if (option === 'DISMISS') {
-    const dismissed = await getDismissed();
-    if (!dismissed.includes(alertId)) {
-      dismissed.push(alertId);
-      await AsyncStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
-    }
+    const dismissed = await getDismissedMap();
+    dismissed[alertId] = Date.now() + 24 * 60 * 60 * 1000;
+    await AsyncStorage.setItem(DISMISSED_KEY, JSON.stringify(dismissed));
     return;
   }
   const mins: Record<string, number> = {

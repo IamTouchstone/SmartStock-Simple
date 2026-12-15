@@ -13,10 +13,10 @@ import {
   Linking,
   Alert
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession, getDashboardSummary, getInventory } from '../../services/inventoryService';
-import { snoozeAlert, SnoozeOption, filterVisibleAlerts } from '../../services/alertsService';
+import { snoozeAlert, SnoozeOption, filterVisibleAlerts, clearAllSnoozedAlerts } from '../../services/alertsService';
 import { syncAll } from '../../services/syncService';
 
 type AlertItem = {
@@ -61,6 +61,7 @@ export default function DashboardScreen() {
     expiring3MonthsCount: 0,
   });
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
+  const [hiddenAlertCount, setHiddenAlertCount] = useState<number>(0);
   const [selectedAlert, setSelectedAlert] = useState<AlertItem | null>(null);
   const [showSnooze, setShowSnooze] = useState<boolean>(false);
   const [userEmail, setUserEmail] = useState<string>('');
@@ -130,6 +131,7 @@ export default function DashboardScreen() {
         }
       } catch {}
       const visibleAlerts = await filterVisibleAlerts(newAlerts);
+      setHiddenAlertCount(Math.max(0, newAlerts.length - visibleAlerts.length));
       setAlerts(visibleAlerts);
     } catch (err) {
       console.error('Dashboard load error:', err);
@@ -142,6 +144,12 @@ export default function DashboardScreen() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadData();
+    }, [loadData])
+  );
 
   const onRefresh = () => {
     setRefreshing(true);
@@ -178,12 +186,20 @@ export default function DashboardScreen() {
       await snoozeAlert(selectedAlert.id, option);
     } catch {}
     setAlerts((prev) => prev.filter((a) => a.id !== selectedAlert.id));
+    setHiddenAlertCount((prev) => prev + 1);
     setShowSnooze(false);
     setSelectedAlert(null);
     Alert.alert(
       'Done',
-      option === 'DISMISS' ? 'Alert dismissed - will not show again' : `Remind in ${label}`
+      option === 'DISMISS' ? 'Alert hidden for 24 hours' : `Remind in ${label}`
     );
+  };
+
+  const handleResetHiddenAlerts = async () => {
+    try {
+      await clearAllSnoozedAlerts();
+      await loadData();
+    } catch {}
   };
 
   const sendWhatsApp = (alert: AlertItem) => {
@@ -253,7 +269,6 @@ export default function DashboardScreen() {
         </TouchableOpacity>
       </View>
 
-      {/* BATCH 4 - HOME DOUBLE SCREEN TOGGLE */}
       <View style={styles.tabToggle}>
         <TouchableOpacity onPress={() => setHomeTab('alerts')} style={[styles.tabToggleBtn, homeTab === 'alerts' && styles.tabToggleBtnActive]}>
           <Ionicons name="notifications-outline" size={16} color={homeTab === 'alerts' ? '#0B3B2E' : '#8AA99B'} />
@@ -270,12 +285,18 @@ export default function DashboardScreen() {
           contentContainerStyle={styles.scrollContent}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />}
         >
-          {/* SCREEN 1 - ALERTS - EXACTLY AS BEFORE, UNTOUCHED DESIGN */}
           {alerts.length > 0 ? (
             <>
-              <View style={styles.sectionRow}>
-                <Ionicons name="notifications-outline" size={16} color="#8AA99B" />
-                <Text style={styles.sectionTitle}>Alerts - {alerts.length}</Text>
+              <View style={[styles.sectionRow, { justifyContent: 'space-between' }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <Ionicons name="notifications-outline" size={16} color="#8AA99B" />
+                  <Text style={[styles.sectionTitle, { marginBottom: 0 }]}>Alerts - {alerts.length}</Text>
+                </View>
+                {hiddenAlertCount > 0 ? (
+                  <TouchableOpacity onPress={handleResetHiddenAlerts} style={styles.resetHiddenBtn}>
+                    <Text style={styles.resetHiddenText}>Show hidden alerts ({hiddenAlertCount})</Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
               {alerts.map((alert) => (
                 <View key={alert.id} style={[styles.alertCard, { borderLeftColor: getAlertColor(alert.type) }]}>
@@ -290,16 +311,16 @@ export default function DashboardScreen() {
                   <Text style={styles.alertMessage}>{alert.message}</Text>
                   <View style={styles.alertActions}>
                     <TouchableOpacity style={styles.smallBtn} onPress={() => sendEmail(alert)}>
-                      <Ionicons name="mail-outline" size={14} color="#fff" />
-                      <Text style={styles.smallBtnText}>Email</Text>
+                      <Ionicons name="mail-outline" size={13} color="#fff" />
+                      <Text style={styles.smallBtnText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>Email</Text>
                     </TouchableOpacity>
-                    <TouchableOpacity style={[styles.smallBtn, { backgroundColor: '#25D366' }]} onPress={() => sendWhatsApp(alert)}>
-                      <Ionicons name="logo-whatsapp" size={14} color="#fff" />
-                      <Text style={styles.smallBtnText}>WhatsApp</Text>
+                    <TouchableOpacity style={[styles.smallBtn, { backgroundColor: '#25D366', borderColor: '#25D366' }]} onPress={() => sendWhatsApp(alert)}>
+                      <Ionicons name="logo-whatsapp" size={13} color="#fff" />
+                      <Text style={styles.smallBtnText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>WhatsApp</Text>
                     </TouchableOpacity>
                     <TouchableOpacity style={[styles.smallBtn, { backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E' }]} onPress={() => openSnooze(alert)}>
-                      <Ionicons name="time-outline" size={14} color="#fff" />
-                      <Text style={styles.smallBtnText}>Snooze</Text>
+                      <Ionicons name="time-outline" size={13} color="#fff" />
+                      <Text style={styles.smallBtnText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>Snooze</Text>
                     </TouchableOpacity>
                   </View>
                 </View>
@@ -309,7 +330,16 @@ export default function DashboardScreen() {
             <View style={styles.emptyAlerts}>
               <Ionicons name="notifications-off-outline" size={48} color="#8AA99B" />
               <Text style={styles.emptyAlertsTitle}>No alerts</Text>
-              <Text style={styles.emptyAlertsSub}>All stock levels healthy. Switch to Home to see your overview.</Text>
+              <Text style={styles.emptyAlertsSub}>
+                {hiddenAlertCount > 0
+                  ? `${hiddenAlertCount} alert(s) are currently snoozed or hidden.`
+                  : 'All stock levels healthy. Switch to Home to see your overview.'}
+              </Text>
+              {hiddenAlertCount > 0 ? (
+                <TouchableOpacity onPress={handleResetHiddenAlerts} style={[styles.emptyAlertsBtn, { backgroundColor: '#F59E0B' }]}>
+                  <Text style={styles.emptyAlertsBtnText}>Reset hidden alerts ({hiddenAlertCount})</Text>
+                </TouchableOpacity>
+              ) : null}
               <TouchableOpacity onPress={() => setHomeTab('home')} style={styles.emptyAlertsBtn}>
                 <Text style={styles.emptyAlertsBtnText}>Go to Home →</Text>
               </TouchableOpacity>
@@ -321,7 +351,6 @@ export default function DashboardScreen() {
           contentContainerStyle={styles.scrollContent}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />}
         >
-          {/* SCREEN 2 - OPAY-STYLE HOME */}
           <View style={styles.opayGreeting}>
             <Text style={styles.opayHello}>Hello, {orgName}</Text>
             <Text style={styles.opaySub}>Here is what is happening in your store today</Text>
@@ -350,63 +379,62 @@ export default function DashboardScreen() {
           </View>
 <Text style={styles.sectionTitle}>QUICK ACTIONS</Text>
 <View style={styles.opayGrid}>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/add-item')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/add-item' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#FDF6E9' }]}><Ionicons name="add" size={22} color="#0B3B2E" /></View>
     <Text style={styles.opayGridText}>Add Item</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/market-checklist' as any)}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/market' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#25D366' }]}><Ionicons name="cart-outline" size={22} color="#fff" /></View>
     <Text style={styles.opayGridText}>Market</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/orders')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/orders' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#38BDF8' }]}><Ionicons name="document-text-outline" size={22} color="#000" /></View>
     <Text style={styles.opayGridText}>Orders</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/requests')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/requests' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#10B981' }]}><Ionicons name="people-outline" size={22} color="#fff" /></View>
     <Text style={styles.opayGridText}>Requests</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/shelf')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/shelf' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#F97316' }]}><Ionicons name="layers-outline" size={22} color="#fff" /></View>
     <Text style={styles.opayGridText}>Shelf</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/inventory')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push({ pathname: '/inventory', params: { filter: 'expired', open: 'expiry' } } as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#EF4444' }]}><Ionicons name="alert-circle-outline" size={22} color="#fff" /></View>
     <Text style={styles.opayGridText}>Expiry</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/inventory')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push({ pathname: '/inventory', params: { filter: 'all', open: 'activity' } } as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#A78BFA' }]}><Ionicons name="time-outline" size={22} color="#000" /></View>
     <Text style={styles.opayGridText}>Activity</Text>
   </TouchableOpacity>
-  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/(tabs)/orders')}>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/company-settings' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#F59E0B' }]}><Ionicons name="business-outline" size={22} color="#000" /></View>
     <Text style={styles.opayGridText}>Company</Text>
   </TouchableOpacity>
 </View>
-
           <Text style={styles.sectionTitle}>OVERVIEW</Text>
-          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'all' } })} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/inventory', params: { filter: 'all' } } as any)} activeOpacity={0.7}>
             <View style={styles.card}>
               <View style={styles.cardHeader}><Text style={styles.cardLabel}>TOTAL PRODUCTS</Text><View style={styles.cardIconWrap}><Ionicons name="cube-outline" size={20} color="#FDF6E9" /></View></View>
               <Text style={styles.cardNumber}>{stats.totalProducts}</Text>
               <Text style={styles.cardCaption}>Active items registered in catalog - Tap to view</Text>
             </View>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'lowstock' } })} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/inventory', params: { filter: 'lowstock' } } as any)} activeOpacity={0.7}>
             <View style={styles.card}>
               <View style={styles.cardHeader}><Text style={styles.cardLabel}>LOW STOCK ALERTS</Text><View style={styles.cardIconWrap}><Ionicons name="warning-outline" size={20} color="#F59E0B" /></View></View>
               <Text style={[styles.cardNumber, { color: stats.lowStockAlerts > 0 ? '#F59E0B' : '#FDF6E9' }]}>{stats.lowStockAlerts}</Text>
               <Text style={styles.cardCaption}>{stats.lowStockAlerts > 0 ? 'Items below minimum safety threshold - Tap to see' : 'All stock levels healthy'}</Text>
             </View>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expired' } })} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/inventory', params: { filter: 'expired' } } as any)} activeOpacity={0.7}>
             <View style={styles.card}>
               <View style={styles.cardHeader}><Text style={styles.cardLabel}>EXPIRED ITEMS</Text><View style={styles.cardIconWrap}><Ionicons name="close-circle-outline" size={20} color="#EF4444" /></View></View>
               <Text style={[styles.cardNumber, { color: stats.expiredCount > 0 ? '#EF4444' : '#FDF6E9' }]}>{stats.expiredCount}</Text>
               <Text style={styles.cardCaption}>{stats.expiredCount > 0 ? 'Remove from shelf now - Tap to see' : 'No expired items'}</Text>
             </View>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => router.push({ pathname: '/(tabs)/inventory', params: { filter: 'expiring' } })} activeOpacity={0.7}>
+          <TouchableOpacity onPress={() => router.push({ pathname: '/inventory', params: { filter: 'expiring' } } as any)} activeOpacity={0.7}>
             <View style={styles.card}>
               <View style={styles.cardHeader}><Text style={styles.cardLabel}>EXPIRING IN 3 MONTHS</Text><View style={styles.cardIconWrap}><Ionicons name="time-outline" size={20} color="#F97316" /></View></View>
               <Text style={[styles.cardNumber, { color: stats.expiring3MonthsCount > 0 ? '#F97316' : '#FDF6E9' }]}>{stats.expiring3MonthsCount}</Text>
@@ -432,8 +460,8 @@ export default function DashboardScreen() {
           <View style={styles.modalBox}>
             <Text style={styles.modalTitle}>Snooze Alert?</Text>
             <Text style={styles.modalMsg}>{selectedAlert?.message}</Text>
-            <TouchableOpacity style={[styles.snoozeBtn, { backgroundColor: '#EF4444' }]} onPress={() => handleSnooze('DISMISS', 'never')}>
-              <Text style={styles.snoozeText}>Do not show again</Text>
+            <TouchableOpacity style={[styles.snoozeBtn, { backgroundColor: '#EF4444' }]} onPress={() => handleSnooze('DISMISS', '24 hours')}>
+              <Text style={styles.snoozeText}>Hide for 24 hours</Text>
             </TouchableOpacity>
             <TouchableOpacity style={styles.snoozeBtn} onPress={() => handleSnooze('30MIN', '30 mins')}>
               <Text style={styles.snoozeText}>Remind in 30 mins</Text>
@@ -493,9 +521,12 @@ const styles = StyleSheet.create({
   alertBadge: { paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 },
   alertBadgeText: { color: '#FFF', fontSize: 10, fontWeight: '700' },
   alertMessage: { color: '#FDF6E9', fontSize: 14, fontWeight: '600', marginVertical: 10, lineHeight: 20 },
-  alertActions: { flexDirection: 'row', gap: 8 },
-  smallBtn: { backgroundColor: '#0B3B2E', paddingVertical: 9, paddingHorizontal: 10, borderRadius: 8, flex: 1, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6, borderWidth: 1, borderColor: '#2A4A3E' },
-  smallBtnText: { color: '#FFF', fontSize: 12, fontWeight: '600' },
+  alertActions: { flexDirection: 'row', gap: 6 },
+  smallBtn: { backgroundColor: '#0B3B2E', paddingVertical: 9, paddingHorizontal: 4, borderRadius: 8, flex: 1, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 3, borderWidth: 1, borderColor: '#2A4A3E' },
+  smallBtnText: { color: '#FFF', fontSize: 11, fontWeight: '600', textAlign: 'center' },
+  resetHiddenBtn: { backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: '#2A4A3E' },
+  resetHiddenText: { color: '#F59E0B', fontSize: 11, fontWeight: '700' },
+  
   emptyAlerts: { alignItems: 'center', marginTop: 60, paddingHorizontal: 20 },
   emptyAlertsTitle: { color: '#FDF6E9', fontSize: 18, fontWeight: '800', marginTop: 12 },
   emptyAlertsSub: { color: '#8AA99B', fontSize: 13, marginTop: 6, textAlign: 'center', lineHeight: 18 },

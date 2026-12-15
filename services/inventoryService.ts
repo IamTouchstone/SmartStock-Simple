@@ -1,4 +1,4 @@
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, auth, storage } from '../firebaseConfig';
 import * as SecureStore from 'expo-secure-store';
@@ -822,4 +822,96 @@ export async function approveRedistribution(sku: string, sourceBranch: string, t
 
 export async function extractInvoiceWithOCR(_imageUri: string): Promise<{ invoiceNumber?: string; totalAmount?: number; extractedText: string; }> {
   throw new Error('Invoice OCR is not available yet. Please enter invoice details manually.');
+}
+
+export interface CompanySettingsData {
+  org_id: string;
+  companyName: string;
+  tagline?: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  city?: string;
+  country?: string;
+  currency: string;
+  currency_symbol: string;
+  receiptFooter?: string;
+  lpoTerms?: string;
+  updated_at?: string;
+}
+
+const COMPANY_SETTINGS_KEY = (orgId: string) => `smartstock_company_settings_${orgId}`;
+
+export async function getCompanySettings(orgId: string): Promise<CompanySettingsData | null> {
+  if (!orgId) return null;
+  try {
+    const raw = await AsyncStorage.getItem(COMPANY_SETTINGS_KEY(orgId));
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  try {
+    const snap = await withTimeout(getDoc(doc(db, 'company_settings', orgId)), 'Loading company settings');
+    if (snap.exists()) {
+      const data = snap.data() as CompanySettingsData;
+      await AsyncStorage.setItem(COMPANY_SETTINGS_KEY(orgId), JSON.stringify(data)).catch(() => {});
+      return data;
+    }
+  } catch {}
+  return null;
+}
+
+export async function saveCompanySettings(
+  settings: CompanySettingsData
+): Promise<{ success: boolean; error?: string }> {
+  const { token, user } = await getAuthSession();
+  const orgId = String(settings.org_id || user?.org_id || '').trim().toUpperCase();
+  if (!orgId) return { success: false, error: 'Not logged in. Please log in again.' };
+
+  const now = new Date().toISOString();
+  const payload: CompanySettingsData = {
+    ...settings,
+    org_id: orgId,
+    companyName: settings.companyName.trim(),
+    currency: settings.currency || 'NGN',
+    currency_symbol: settings.currency_symbol || '₦',
+    updated_at: now,
+  };
+
+  await AsyncStorage.setItem(COMPANY_SETTINGS_KEY(orgId), JSON.stringify(payload)).catch(() => {});
+
+  if (user) {
+    const updatedUser = {
+      ...user,
+      org_name: payload.companyName || user.org_name,
+      currency: payload.currency,
+      currency_symbol: payload.currency_symbol,
+      phone: payload.phone || user.phone,
+      email: payload.email || user.email,
+    };
+    await saveAuthSession(token || '', updatedUser).catch(() => {});
+  }
+
+  try {
+    await postToBackend('/api/company/settings', payload);
+  } catch {
+    // Fallback to direct Firestore persistence when backend route isn't deployed yet
+    try {
+      await setDoc(doc(db, 'company_settings', orgId), payload, { merge: true });
+      const uid = user?.uid || auth?.currentUser?.uid;
+      if (uid) {
+        await setDoc(
+          doc(db, 'users', uid),
+          {
+            org_name: payload.companyName,
+            currency: payload.currency,
+            currency_symbol: payload.currency_symbol,
+            updated_at: now,
+          },
+          { merge: true }
+        );
+      }
+    } catch (e: any) {
+      return { success: false, error: friendlyError(e) };
+    }
+  }
+  return { success: true };
 }

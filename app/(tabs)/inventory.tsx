@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { StyleSheet, Text, View, TextInput, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator, Alert, ScrollView, Modal, Platform, Image } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { useRouter, useLocalSearchParams } from 'expo-router';
+import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
@@ -11,7 +11,7 @@ import { getAuthSession, getInventory, ProductItem, approveRedistribution, getBr
 import { getSupplierForSku, recordExpiry, getExpiryHistory } from '../../services/expiryHistoryService';
 import { getProductHistory } from '../../services/historyService';
 
-type FilterType = 'all' | 'market' | 'requests' | 'customer' | 'fastest' | 'stagnated' | 'expiring90' | 'expiring' | 'expiring7' | 'expiring30' | 'countdown' | 'expired' | 'lowstock' | 'units';
+type FilterType = 'all' | 'market' | 'requests' | 'customer' | 'fastest' | 'stagnated' | 'expiring90' | 'expiring' | 'expiring7' | 'expiring30' | 'countdown' | 'expired' | 'lowstock' | 'units' | 'shelf' | 'activity' | 'expiry';
 type ApprovalKind = 'edit' | 'delete' | 'transfer' | 'disposal' | 'image' | null;
 
 function parseDate(raw: any): Date | null {
@@ -51,6 +51,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const router = useRouter();
   const params = useLocalSearchParams() as any;
   const paramFilter = params?.filter as FilterType | undefined;
+  const paramOpen = params?.open as string | undefined;
+  const paramOpenAdd = params?.openAdd as string | undefined;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [products, setProducts] = useState<ProductItem[]>([]);
@@ -127,7 +129,6 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   }, [router]);
 
   useEffect(() => { loadData(); }, [loadData]);
-  useEffect(() => { if(initialFilter || paramFilter) setActiveFilter((initialFilter || paramFilter) as FilterType); }, [initialFilter, paramFilter]);
   const onRefresh = () => { setRefreshing(true); loadData(); };
 
   const openApproval = (kind: ApprovalKind, product: ProductItem | null, title: string, details: string) => {
@@ -155,10 +156,16 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   };
 
   const loadHistory = async () => {
-    if (!userOrgId) return;
+    let orgId = userOrgId;
+    if (!orgId) {
+      const { user } = await getAuthSession();
+      orgId = user?.org_id || '';
+      if (orgId) setUserOrgId(orgId);
+    }
+    if (!orgId) return;
     setHistoryLoading(true);
     try {
-      const list = await getProductHistory(userOrgId);
+      const list = await getProductHistory(orgId);
       const serverList = list || [];
       const mineNotYetSaved = localHistory.filter((h: any) => !serverList.some((s: any) => s.sku === h.sku && s.details === h.details));
       const merged = [...mineNotYetSaved, ...serverList].sort((a: any, b: any) => String(b.created_at || b.disposed_at || '').localeCompare(String(a.created_at || a.disposed_at || '')));
@@ -181,10 +188,16 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     finally { setPerProductHistoryLoading(false); }
   };
   const loadExpiryHistory = async () => {
-    if (!userOrgId) return;
+    let orgId = userOrgId;
+    if (!orgId) {
+      const { user } = await getAuthSession();
+      orgId = user?.org_id || '';
+      if (orgId) setUserOrgId(orgId);
+    }
+    if (!orgId) return;
     setExpiryHistoryLoading(true);
     try {
-      const list = await getExpiryHistory(userOrgId);
+      const list = await getExpiryHistory(orgId);
       setExpiryHistoryList(list);
     } catch { setExpiryHistoryList([]); }
     finally { setExpiryHistoryLoading(false); }
@@ -194,6 +207,34 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setShowExpiryHistoryModal(true);
     loadExpiryHistory();
   }, [userOrgId]);
+
+  // 1-7 FIX: runs EVERY time you return to Stock, not just first mount.
+  // Clears transient open/openAdd params so Back never loops or re-opens stale modals, and repeated taps work.
+  useFocusEffect(
+    useCallback(() => {
+      const f = (initialFilter || paramFilter) as FilterType | undefined;
+      if (f === 'shelf') setActiveFilter('all');
+      else if (f === 'expiry') setActiveFilter('expired');
+      else if (f === 'activity') setActiveFilter('all');
+      else if (f) setActiveFilter(f);
+      const wantsActivity = paramOpen === 'activity' || paramOpen === 'history' || f === 'activity';
+      const wantsExpiry = paramOpen === 'expiry' || paramOpen === 'expiryHistory' || f === 'expiry';
+      const wantsAdd = paramOpenAdd === '1';
+      if (paramOpen !== undefined || paramOpenAdd !== undefined) {
+        router.setParams({ open: undefined, openAdd: undefined } as any);
+      }
+      if (wantsActivity) {
+        setTimeout(() => { setShowHistoryModal(true); loadHistory(); }, 150);
+      }
+      if (wantsExpiry) {
+        setTimeout(() => { openExpiryHistory(); }, 150);
+      }
+      if (wantsAdd) {
+        setTimeout(() => { router.push('/add-item' as any); }, 100);
+      }
+    }, [initialFilter, paramFilter, paramOpen, paramOpenAdd])
+  );
+
   const openExpiryForm = async (item: ProductItem) => {
     setExpiryProduct(item);
     setExpiryQty('');
@@ -492,8 +533,8 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       case 'expiring7': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in7Days; });
       case 'expiring30': case 'countdown': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in30Days; });
       case 'expiring90': case 'expiring': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp>=today && exp<=in90Days; });
-      case 'expired': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp<today; });
-      default: return list;
+      case 'expired': case 'expiry': return list.filter(p => { const exp = expiryDay((p as any).expiry_date); return exp && exp<today; });
+      case 'shelf': case 'activity': default: return list;
     }
   };
   const filteredProducts = getFiltered();
@@ -609,7 +650,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
         <Text style={styles.title}>Inventory Catalog ({products.length} total)</Text>
 
         {/* BATCH 2 - ADD MOVED INTO STOCK */}
-        <TouchableOpacity style={styles.addItemBtn} onPress={() => router.push('/(tabs)/add-item')} activeOpacity={0.85}>
+        <TouchableOpacity style={styles.addItemBtn} onPress={() => router.push('/add-item' as any)} activeOpacity={0.85}>
           <Ionicons name="add-circle" size={22} color="#FDF6E9" />
           <Text style={styles.addItemBtnText}>Add Item</Text>
         </TouchableOpacity>
@@ -627,7 +668,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           {filters.map(f => (<TouchableOpacity key={f.key} onPress={() => setActiveFilter(f.key)} style={[styles.filterChip, activeFilter === f.key && styles.filterChipActive]}><Ionicons name={f.icon} size={13} color={activeFilter === f.key ? '#0B3B2E' : '#8AA99B'} /><Text style={[styles.filterText, activeFilter === f.key && styles.filterTextActive]}>{f.label}</Text></TouchableOpacity>))}
         </ScrollView>
       </View>
-      <FlatList data={filteredProducts} keyExtractor={(item:any) => item.sku} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/(tabs)/add-item')}><Text style={styles.addBtnText}>Add Item</Text></TouchableOpacity></View>} />
+      <FlatList data={filteredProducts} keyExtractor={(item:any, index:number) => `${item.sku}-${index}`} renderItem={renderProductItem} contentContainerStyle={styles.listContent} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />} ListEmptyComponent={<View style={styles.emptyContainer}><Ionicons name="cube-outline" size={48} color="#8AA99B" /><Text style={styles.emptyTitle}>No products in {filters.find(f=>f.key===activeFilter)?.label || activeFilter}</Text><Text style={styles.emptySubtitle}>Try a different filter or add a new item.</Text><TouchableOpacity style={styles.addBtn} onPress={() => router.push('/add-item' as any)}><Text style={styles.addBtnText}>Add Item</Text></TouchableOpacity></View>} />
 
       {/* APPROVAL MODAL */}
       <Modal visible={showApprovalModal} transparent animationType="slide" onRequestClose={closeApproval}>
@@ -800,7 +841,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
               {allBranchNamesFor(transferProduct).filter((b:string)=>normBranch(b)!==normBranch(fromBranch)).map((b:string)=>(<TouchableOpacity key={'to-'+b} onPress={()=>setToBranch(b)} style={{backgroundColor: normBranch(toBranch)===normBranch(b) ? '#F59E0B' : '#1E3A30', borderWidth:1, borderColor:'#2A4A3E', paddingHorizontal:10, paddingVertical:6, borderRadius:16}}><Text style={{color: normBranch(toBranch)===normBranch(b) ? '#000' : '#FDF6E9', fontSize:11, fontWeight:'700'}}>{b} ({branchQtyFor(transferProduct,b)})</Text></TouchableOpacity>))}
             </View>
             {isSameBranch ? <Text style={{color:'#FCA5A5', fontSize:12, marginTop:10, fontWeight:'700'}}>From and To are the same. Change the To name.</Text> : null}
-            {previewQty>0 && !isSameBranch ? <View style={{backgroundColor:'#1E3A30', borderWidth:1, borderColor:'#2A4A3E', borderRadius:10, padding:12, marginTop:14}}><Text style={{color:'#FBBF24', fontSize:12, fontWeight:'800'}}>PREVIEW AFTER MOVE</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:6}}>{cleanBranch(fromBranch)}: {previewFromQty} -> {previewFromAfter}</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:2}}>{cleanBranch(toBranch)}: {previewToQty} -> {previewToAfter}</Text></View> : null}
+            {previewQty>0 && !isSameBranch ? <View style={{backgroundColor:'#1E3A30', borderWidth:1, borderColor:'#2A4A3E', borderRadius:10, padding:12, marginTop:14}}><Text style={{color:'#FBBF24', fontSize:12, fontWeight:'800'}}>PREVIEW AFTER MOVE</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:6}}>{cleanBranch(fromBranch)}: {previewFromQty} {'->'} {previewFromAfter}</Text><Text style={{color:'#FDF6E9', fontSize:13, marginTop:2}}>{cleanBranch(toBranch)}: {previewToQty} {'->'} {previewToAfter}</Text></View> : null}
             <Text style={styles.label}>Quantity</Text>
             <TextInput value={transferQty} onChangeText={setTransferQty} keyboardType="numeric" placeholder="Quantity" placeholderTextColor="#8AA99B" style={styles.searchInput} />
             <View style={{flexDirection:'row', gap:10, marginTop:20}}><TouchableOpacity onPress={()=>setShowTransferModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity><TouchableOpacity onPress={confirmTransfer} disabled={transferSaving} style={[styles.primaryBtn,{flex:1, opacity: transferSaving ? 0.6 : 1}]}><Text style={styles.primaryBtnText}>{transferSaving ? 'Moving...' : 'Confirm Transfer'}</Text></TouchableOpacity></View>

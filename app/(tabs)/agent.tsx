@@ -1,16 +1,34 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
-import * as Speech from 'expo-speech';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import { startRecording, stopRecording, transcribeRecording, useVoiceService } from '../../services/voiceService';
+import {
+  startRecording,
+  stopRecording,
+  cancelRecording,
+  transcribeRecording,
+  useVoiceService,
+  speakText,
+  stopSpeaking,
+  formatTextForSpeech,
+  VoiceSessionState,
+  shouldTriggerBargeIn,
+  trimConversationHistory,
+  isSpeechRecognitionAvailable,
+  requestSpeechRecognitionPermissions,
+  configureVoiceChatAudioMode,
+  startNativeSpeechRecognition,
+  stopNativeSpeechRecognition,
+  abortNativeSpeechRecognition,
+  useSpeechRecognitionEvent,
+} from '../../services/voiceService';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { addProduct, generateUniqueBarcode, getAuthSession, getInventory, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { recordExpiry } from '../../services/expiryHistoryService';
 
 type WebSource = { title: string; url: string };
-type Msg = { role: 'user' | 'agent', text: string, image?: string, time?: string, usedWebSearch?: boolean, sources?: WebSource[] };
+type Msg = { role: 'user' | 'agent', text: string, speechText?: string, image?: string, time?: string, usedWebSearch?: boolean, sources?: WebSource[] };
 type ParsedLabel = {
   name: string; size: string; expiryDate: string; productionDate: string;
   batchNo: string; nafdacNo: string; barcode: string; supplier: string;
@@ -58,20 +76,24 @@ async function callBackendAgent(
   history: Msg[],
   type: 'chat' | 'label' = 'chat',
   imageBase64?: string,
-  forceWebSearch = false
-): Promise<{ reply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] }> {
+  forceWebSearch = false,
+  opts?: { voiceMode?: boolean; requestId?: string; signal?: AbortSignal }
+): Promise<{ reply: string; speechReply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] }> {
   const session = await getAuthSession();
   const token = session?.token || null;
   if (!token) throw new Error('Please log in again to use SmartStock Agent.');
-  const mappedHistory = history.slice(-10).map((m) => ({ role: m.role === 'agent' ? 'assistant' : 'user', content: m.text }));
+  const mappedHistory = trimConversationHistory(history, 10, 4500);
   const res = await fetch(`${BACKEND_URL}/api/agent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    signal: opts?.signal,
     body: JSON.stringify({
       type,
       message,
       history: mappedHistory,
       forceWebSearch,
+      voiceMode: !!opts?.voiceMode,
+      requestId: opts?.requestId || undefined,
       ...(imageBase64 ? { imageBase64 } : {}),
     }),
   });
@@ -81,6 +103,7 @@ async function callBackendAgent(
   if (!out) throw new Error('Agent returned an empty reply.');
   return {
     reply: out,
+    speechReply: String(data?.speechReply || ''),
     usedWebSearch: !!data?.usedWebSearch,
     webStatus: String(data?.webStatus || ''),
     sources: Array.isArray(data?.sources) ? data.sources : [],
@@ -123,6 +146,12 @@ export default function AgentScreen() {
   const [chatLoading, setChatLoading] = useState(false);
   const [listening, setListening] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [voiceSessionActive, setVoiceSessionActive] = useState(false);
+  const [voiceState, setVoiceState] = useState<VoiceSessionState>('idle');
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceFallbackBanner, setVoiceFallbackBanner] = useState<string | null>(null);
+  const [liveTranscript, setLiveTranscript] = useState('');
   const [nameError, setNameError] = useState(false);
   const [priceError, setPriceError] = useState(false);
   const [expiryError, setExpiryError] = useState(false);
@@ -151,6 +180,19 @@ export default function AgentScreen() {
   const editBatchRef = useRef(editBatch);
   const editSupplierRef = useRef(editSupplier);
   const showApproveModalRef = useRef(showApproveModal);
+  const msgsRef = useRef<Msg[]>(msgs);
+  const voiceSessionActiveRef = useRef(false);
+  const voiceMutedRef = useRef(false);
+  const voiceStateRef = useRef<VoiceSessionState>('idle');
+  const activeRequestIdRef = useRef(0);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const assistantSpokenTextRef = useRef('');
+  const lastVolumeRef = useRef<number | undefined>(undefined);
+  const interimTranscriptRef = useRef('');
+  const silenceCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restartRecognitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => { msgsRef.current = msgs; }, [msgs]);
   useEffect(() => { lastParsedRef.current = lastParsed; }, [lastParsed]);
   useEffect(() => { editNameRef.current = editName; }, [editName]);
   useEffect(() => { editQtyRef.current = editQty; }, [editQty]);
@@ -160,22 +202,290 @@ export default function AgentScreen() {
   useEffect(() => { editSupplierRef.current = editSupplier; }, [editSupplier]);
   useEffect(() => { showApproveModalRef.current = showApproveModal; }, [showApproveModal]);
 
+  const setVoiceStateSafe = useCallback((next: VoiceSessionState) => {
+    voiceStateRef.current = next;
+    setVoiceState(next);
+  }, []);
+
+  const clearVoiceTimers = useCallback(() => {
+    if (silenceCommitTimerRef.current) {
+      clearTimeout(silenceCommitTimerRef.current);
+      silenceCommitTimerRef.current = null;
+    }
+    if (restartRecognitionTimerRef.current) {
+      clearTimeout(restartRecognitionTimerRef.current);
+      restartRecognitionTimerRef.current = null;
+    }
+  }, []);
+
+  const speak = useCallback((t: string, preformattedSpeech?: string) => {
+    if (muted) return;
+    const toSpeak = preformattedSpeech ? formatTextForSpeech(preformattedSpeech) : formatTextForSpeech(t);
+    if (!toSpeak) return;
+    assistantSpokenTextRef.current = toSpeak;
+    if (voiceSessionActiveRef.current && !voiceMutedRef.current) {
+      setVoiceStateSafe('speaking');
+    }
+    speakText(toSpeak, {
+      language: 'en',
+      rate: 0.95,
+      alreadyFormatted: true,
+      onDone: () => {
+        assistantSpokenTextRef.current = '';
+        if (voiceSessionActiveRef.current) {
+          setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'listening');
+        }
+      },
+      onStopped: () => {
+        assistantSpokenTextRef.current = '';
+      },
+      onError: () => {
+        assistantSpokenTextRef.current = '';
+        if (voiceSessionActiveRef.current) {
+          setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'listening');
+        }
+      },
+    }).catch(() => {
+      assistantSpokenTextRef.current = '';
+    });
+  }, [muted, setVoiceStateSafe]);
+
+  const addMsg = useCallback((role: 'user' | 'agent', text: string, image?: string, shouldSpeak = false, extra?: { usedWebSearch?: boolean; sources?: WebSource[]; speechText?: string }) => {
+    const time = new Date().toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Lagos' });
+    const speechText = role === 'agent' ? (extra?.speechText || formatTextForSpeech(text)) : undefined;
+    const nextMsg: Msg = { role, text, image, time, ...(extra || {}), ...(speechText ? { speechText } : {}) };
+    msgsRef.current = [...msgsRef.current, nextMsg];
+    setMsgs(msgsRef.current);
+    if (shouldSpeak && role === 'agent') speak(text, speechText);
+  }, [speak]);
+
+  const interruptAssistant = useCallback(() => {
+    stopSpeaking();
+    assistantSpokenTextRef.current = '';
+    if (activeAbortControllerRef.current) {
+      try { activeAbortControllerRef.current.abort(); } catch {}
+      activeAbortControllerRef.current = null;
+    }
+    activeRequestIdRef.current++;
+    setChatLoading(false);
+    if (voiceSessionActiveRef.current) {
+      setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'interrupted');
+      if (!voiceMutedRef.current) {
+        setTimeout(() => {
+          if (voiceSessionActiveRef.current && !voiceMutedRef.current && voiceStateRef.current === 'interrupted') {
+            setVoiceStateSafe('listening');
+          }
+        }, 350);
+      }
+    }
+  }, [setVoiceStateSafe]);
+
+  const endVoiceSession = useCallback(async () => {
+    voiceSessionActiveRef.current = false;
+    voiceMutedRef.current = false;
+    setVoiceSessionActive(false);
+    setVoiceMuted(false);
+    setVoiceError(null);
+    setLiveTranscript('');
+    interimTranscriptRef.current = '';
+    clearVoiceTimers();
+    stopSpeaking();
+    assistantSpokenTextRef.current = '';
+    if (activeAbortControllerRef.current) {
+      try { activeAbortControllerRef.current.abort(); } catch {}
+      activeAbortControllerRef.current = null;
+    }
+    activeRequestIdRef.current++;
+    setChatLoading(false);
+    abortNativeSpeechRecognition();
+    await cancelRecording();
+    setListening(false);
+    await configureVoiceChatAudioMode(false);
+    setVoiceStateSafe('idle');
+  }, [clearVoiceTimers, setVoiceStateSafe]);
+
   useEffect(() => {
-   setTimeout(() => (chatScrollRef.current as any)?.scrollToEnd({ animated: true }), 100);
+    setTimeout(() => (chatScrollRef.current as any)?.scrollToEnd({ animated: true }), 100);
   }, [msgs, ocrLoading, chatLoading]);
 
-  const speak = useCallback((t: string) => {
-    if (muted) return;
-    Speech.stop();
-    const short = t.length > 400 ? t.slice(0, 400) : t;
-    Speech.speak(short, { language: 'en', rate: 0.95 });
-  }, [muted]);
+  const scheduleRecognitionRestart = useCallback((delayMs = 250) => {
+    if (restartRecognitionTimerRef.current) clearTimeout(restartRecognitionTimerRef.current);
+    restartRecognitionTimerRef.current = setTimeout(() => {
+      if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
+      try {
+        const started = startNativeSpeechRecognition('en-US');
+        if (!started) {
+          setVoiceError('Speech recognition is unavailable in this build.');
+          setVoiceStateSafe('error');
+        }
+      } catch (err: any) {
+        setVoiceError(err?.message || 'Could not restart speech recognition.');
+        setVoiceStateSafe('error');
+      }
+    }, delayMs);
+  }, [setVoiceStateSafe]);
 
-  const addMsg = (role: 'user' | 'agent', text: string, image?: string, shouldSpeak = false, extra?: { usedWebSearch?: boolean; sources?: WebSource[] }) => {
-    const time = new Date().toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Lagos' });
-    setMsgs(p => [...p, { role, text, image, time, ...(extra || {}) }]);
-    if (shouldSpeak && role === 'agent') speak(text);
-  };
+  const startVoiceSession = useCallback(async () => {
+    setVoiceError(null);
+    const nativeAvailable = isSpeechRecognitionAvailable();
+    if (!nativeAvailable) {
+      setVoiceFallbackBanner('Voice recognition needs a development build — Tap to use Tap-to-talk (recording) instead');
+    }
+    const granted = await requestSpeechRecognitionPermissions();
+    if (!granted) {
+      Alert.alert('Microphone permission required', 'Allow microphone and speech recognition permissions to use voice chat.');
+      return;
+    }
+
+    // If native streaming speech recognition is unavailable (e.g. Expo Go), fall back to push-to-talk recorder
+    if (!nativeAvailable) {
+      voiceSessionActiveRef.current = false;
+      await startListeningLegacy();
+      return;
+    }
+
+    setVoiceFallbackBanner(null);
+    stopSpeaking();
+    assistantSpokenTextRef.current = '';
+    voiceMutedRef.current = false;
+    setVoiceMuted(false);
+    voiceSessionActiveRef.current = true;
+    setVoiceSessionActive(true);
+    setLiveTranscript('');
+    interimTranscriptRef.current = '';
+    await configureVoiceChatAudioMode(true);
+    setVoiceStateSafe('listening');
+    try {
+      const started = startNativeSpeechRecognition('en-US');
+      if (!started) {
+        setVoiceError('Unable to start speech recognition.');
+        setVoiceStateSafe('error');
+      }
+    } catch (e: any) {
+      setVoiceError(e?.message || 'Unable to start speech recognition.');
+      setVoiceStateSafe('error');
+    }
+  }, [setVoiceStateSafe]);
+
+  const toggleVoiceMute = useCallback(() => {
+    if (!voiceSessionActiveRef.current) return;
+    const nextMuted = !voiceMutedRef.current;
+    voiceMutedRef.current = nextMuted;
+    setVoiceMuted(nextMuted);
+    if (nextMuted) {
+      clearVoiceTimers();
+      abortNativeSpeechRecognition();
+      setLiveTranscript('');
+      interimTranscriptRef.current = '';
+      setVoiceStateSafe('muted');
+    } else {
+      setVoiceError(null);
+      setVoiceStateSafe(assistantSpokenTextRef.current ? 'speaking' : 'listening');
+      scheduleRecognitionRestart(150);
+    }
+  }, [clearVoiceTimers, scheduleRecognitionRestart, setVoiceStateSafe]);
+
+  useSpeechRecognitionEvent('volumechange', (ev) => {
+    lastVolumeRef.current = ev?.value;
+  });
+
+  useSpeechRecognitionEvent('result', (ev) => {
+    if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
+    const transcript = String(ev?.results?.[0]?.transcript || '').trim();
+    const isFinal = !!ev?.isFinal;
+    if (!transcript) return;
+
+    // Immediate barge-in check while assistant is speaking or thinking
+    if (voiceStateRef.current === 'speaking' || voiceStateRef.current === 'processing') {
+      const bargeIn = shouldTriggerBargeIn({
+        transcript,
+        assistantSpokenText: assistantSpokenTextRef.current,
+        isAssistantSpeaking: voiceStateRef.current === 'speaking',
+        isAssistantProcessing: voiceStateRef.current === 'processing',
+        volume: lastVolumeRef.current,
+        isFinal,
+      });
+      if (!bargeIn) return;
+      interruptAssistant();
+    }
+
+    setVoiceError(null);
+    interimTranscriptRef.current = transcript;
+    setLiveTranscript(transcript);
+    if (silenceCommitTimerRef.current) clearTimeout(silenceCommitTimerRef.current);
+
+    if (isFinal) {
+      interimTranscriptRef.current = '';
+      setLiveTranscript('');
+      handleSend(transcript, { isVoiceTurn: true });
+    } else {
+      silenceCommitTimerRef.current = setTimeout(() => {
+        const pending = interimTranscriptRef.current.trim();
+        if (!pending || !voiceSessionActiveRef.current || voiceMutedRef.current) return;
+        interimTranscriptRef.current = '';
+        setLiveTranscript('');
+        handleSend(pending, { isVoiceTurn: true });
+      }, 1150);
+    }
+  });
+
+  useSpeechRecognitionEvent('speechend', () => {
+    if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
+    if (silenceCommitTimerRef.current) clearTimeout(silenceCommitTimerRef.current);
+    silenceCommitTimerRef.current = setTimeout(() => {
+      const pending = interimTranscriptRef.current.trim();
+      if (!pending || !voiceSessionActiveRef.current || voiceMutedRef.current) return;
+      interimTranscriptRef.current = '';
+      setLiveTranscript('');
+      handleSend(pending, { isVoiceTurn: true });
+    }, 350);
+  });
+
+  useSpeechRecognitionEvent('error', (ev) => {
+    if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
+    const code = String(ev?.error || '');
+    if (code === 'aborted') return;
+    if (code === 'no-speech' || code === 'speech-timeout') {
+      scheduleRecognitionRestart(200);
+      return;
+    }
+    if (code === 'not-allowed' || code === 'service-not-allowed') {
+      setVoiceError(ev?.message || 'Speech recognition permission or service unavailable.');
+      setVoiceStateSafe('error');
+      return;
+    }
+    if (code === 'network') {
+      setVoiceError('Connection error during speech recognition.');
+      setVoiceStateSafe('error');
+      scheduleRecognitionRestart(1500);
+      return;
+    }
+    scheduleRecognitionRestart(450);
+  });
+
+  useSpeechRecognitionEvent('end', () => {
+    if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
+    scheduleRecognitionRestart(220);
+  });
+
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'background' || nextState === 'inactive') {
+        if (voiceSessionActiveRef.current) {
+          endVoiceSession();
+        } else {
+          stopSpeaking();
+        }
+      }
+    });
+    return () => {
+      sub.remove();
+      clearVoiceTimers();
+      stopSpeaking();
+      abortNativeSpeechRecognition();
+      cancelRecording();
+    };
+  }, [clearVoiceTimers, endVoiceSession]);
 
   const handleTopScanMe = () => { setScanMode('website'); openScanner(); };
   const handleBottomScanMe = () => { setScanMode('register'); openScanner(); };
@@ -192,9 +502,10 @@ export default function AgentScreen() {
     setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
   };
 
-  const startListening = async () => {
+  const startListeningLegacy = async () => {
     if (listening) {
       setListening(false);
+      setVoiceFallbackBanner(null);
       setChatLoading(true);
       try {
         const uri = await stopRecording();
@@ -207,7 +518,7 @@ export default function AgentScreen() {
           new Promise<null>((_, rej) => setTimeout(() => rej(new Error('Transcription timed out after 35s - check internet')), 35000)),
         ]);
         if (heard?.trim()) {
-          await handleSend(heard.trim());
+          await handleSend(heard.trim(), { isVoiceTurn: true });
         } else {
           addMsg('agent', "I heard you, but couldn't make out the words. Please type it.", undefined, true);
         }
@@ -219,12 +530,27 @@ export default function AgentScreen() {
       }
       return;
     }
+    if (!isSpeechRecognitionAvailable()) {
+      setVoiceFallbackBanner('Voice recognition needs a development build — Tap to use Tap-to-talk (recording) instead');
+    }
     try {
       await startRecording();
       setListening(true);
     } catch (e: any) {
       Alert.alert('Mic not available', String(e?.message || 'Please type instead.'));
     }
+  };
+
+  const startListening = async () => {
+    if (voiceSessionActiveRef.current) {
+      await endVoiceSession();
+      return;
+    }
+    if (isSpeechRecognitionAvailable()) {
+      await startVoiceSession();
+      return;
+    }
+    await startListeningLegacy();
   };
 
   const pickImageFromCamera = async (appendMode = false) => {
@@ -356,21 +682,57 @@ Rules:
     }
   };
 
-  async function handleSend(overrideText?: string) {
+  async function handleSend(overrideText?: string, opts?: { isVoiceTurn?: boolean }) {
     const text = (overrideText ?? input).trim();
     if (!text) return;
     if (!overrideText) setInput('');
+
+    // If user sends a new message while assistant is speaking or processing, cancel the old turn immediately
+    if (activeAbortControllerRef.current) {
+      try { activeAbortControllerRef.current.abort(); } catch {}
+      activeAbortControllerRef.current = null;
+    }
+    stopSpeaking();
+    assistantSpokenTextRef.current = '';
+
+    const requestId = ++activeRequestIdRef.current;
+    const controller = new AbortController();
+    activeAbortControllerRef.current = controller;
+    const isVoiceTurn = !!opts?.isVoiceTurn || voiceSessionActiveRef.current;
+
+    const historySnapshot = [...msgsRef.current];
     addMsg('user', text);
     setChatLoading(true);
+    if (voiceSessionActiveRef.current && !voiceMutedRef.current) {
+      setVoiceStateSafe('processing');
+    }
+
     try {
       const session = await getAuthSession();
+      if (requestId !== activeRequestIdRef.current) return;
       const user = session?.user as any;
       const orgId = user?.org_id;
       const symbol = user?.currency_symbol || '₦';
       setCurrencySymbol(symbol);
-      if (!orgId) { addMsg('agent', 'Please log in again to use SmartStock Agent.', undefined, true); return; }
+      if (!orgId) {
+        if (requestId === activeRequestIdRef.current) {
+          addMsg('agent', 'Please log in again to use SmartStock Agent.', undefined, true);
+        }
+        return;
+      }
       const items = await getInventory(orgId);
-      const agentRes = await callBackendAgent(text, msgs, 'chat', undefined, forceWebSearch);
+      if (requestId !== activeRequestIdRef.current) return;
+
+      const agentRes = await callBackendAgent(
+        text,
+        historySnapshot,
+        'chat',
+        undefined,
+        forceWebSearch,
+        { voiceMode: isVoiceTurn, requestId: String(requestId), signal: controller.signal }
+      );
+      if (requestId !== activeRequestIdRef.current) return;
+
       const raw = agentRes.reply;
       const trimmed = raw.trim();
       let actionJson: any = null;
@@ -408,12 +770,23 @@ Rules:
       addMsg('agent', raw.trim() || 'I could not understand that. Please try again.', undefined, true, {
         usedWebSearch: agentRes.usedWebSearch,
         sources: agentRes.sources,
+        speechText: agentRes.speechReply || undefined,
       });
     } catch (e: any) {
+      if (e?.name === 'AbortError' || requestId !== activeRequestIdRef.current) {
+        return;
+      }
       console.log('HANDLESEND ERROR:', e?.message);
+      if (voiceSessionActiveRef.current) {
+        setVoiceError(e?.message || 'Connection error');
+        setVoiceStateSafe('error');
+      }
       addMsg('agent', `I could not process that. Real error: ${e?.message || e}`, undefined, true);
     } finally {
-      setChatLoading(false);
+      if (requestId === activeRequestIdRef.current) {
+        activeAbortControllerRef.current = null;
+        setChatLoading(false);
+      }
     }
   };
 
@@ -534,7 +907,7 @@ Rules:
     if (duplicateInfo && !allowDuplicate) {
       Alert.alert('Already exists', `"${editName.trim()}" is already in stock (${duplicateInfo.total_stock} units at ${currencySymbol}${duplicateInfo.price}).\n\nTap "Create anyway" then Approve again to create a separate entry, or Cancel and add stock in Stock tab.`, [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'View in Stock', onPress: () => { setShowApproveModal(false); router.push('/(tabs)/stock' as any); } },
+        { text: 'View in Stock', onPress: () => { setShowApproveModal(false); router.push('/inventory' as any); } },
         { text: 'Create anyway', onPress: () => setAllowDuplicate(true) },
       ]);
       return;
@@ -582,15 +955,101 @@ Rules:
           <Text style={styles.headerSub} numberOfLines={1}>{scannedLink ? 'Link ready - tap Open Website below' : 'Ask, scan a label, or record a disposal'}</Text>
         </View>
         <View style={{ flexDirection: 'row', gap: 6, flexShrink: 0 }}>
-          <TouchableOpacity onPress={() => setMuted(m => !m)} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={16} color="#FDF6E9" /></TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => (voiceSessionActive ? endVoiceSession() : listening ? startListeningLegacy() : startVoiceSession())}
+            style={[styles.voicePillBtn, (voiceSessionActive || listening) && styles.voicePillBtnActive]}
+          >
+            <Ionicons name={voiceSessionActive ? 'radio' : listening ? 'stop-outline' : 'mic-outline'} size={14} color={(voiceSessionActive || listening) ? '#fff' : '#FDF6E9'} />
+            <Text style={styles.onText}>{voiceSessionActive ? 'End Voice' : listening ? 'Stop' : 'Voice'}</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => setMuted(m => { const next = !m; if (next) stopSpeaking(); return next; })} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={16} color="#FDF6E9" /></TouchableOpacity>
           <TouchableOpacity onPress={handleTopScanMe} style={styles.onBadge}>
             <Ionicons name="globe-outline" size={14} color="#FDF6E9" /><Text style={styles.onText}>SCAN ME</Text>
           </TouchableOpacity>
         </View>
       </View>
+      {voiceSessionActive ? (
+        <View style={styles.voiceBar}>
+          <View style={{ flex: 1 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <View style={[
+                styles.voiceDot,
+                voiceState === 'listening' && { backgroundColor: '#10B981' },
+                voiceState === 'speaking' && { backgroundColor: '#F59E0B' },
+                voiceState === 'processing' && { backgroundColor: '#38BDF8' },
+                voiceState === 'interrupted' && { backgroundColor: '#F97316' },
+                voiceState === 'muted' && { backgroundColor: '#8AA99B' },
+                voiceState === 'error' && { backgroundColor: '#EF4444' },
+              ]} />
+              <Text style={styles.voiceStateText}>
+                {voiceState === 'listening' ? 'Listening...' :
+                 voiceState === 'processing' ? 'Processing...' :
+                 voiceState === 'speaking' ? 'Speaking (speak or tap Stop to interrupt)' :
+                 voiceState === 'interrupted' ? 'Interrupted' :
+                 voiceState === 'muted' ? 'Mic Muted' :
+                 voiceState === 'error' ? (voiceError || 'Connection error') : 'Voice Ready'}
+              </Text>
+            </View>
+            {liveTranscript ? <Text style={styles.liveTranscriptText} numberOfLines={1}>“{liveTranscript}”</Text> : null}
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            <TouchableOpacity onPress={toggleVoiceMute} style={[styles.voiceCtrlBtn, voiceMuted && { backgroundColor: '#F59E0B' }]}>
+              <Ionicons name={voiceMuted ? 'mic-off-outline' : 'mic-outline'} size={14} color={voiceMuted ? '#0B3B2E' : '#FDF6E9'} />
+              <Text style={[styles.voiceCtrlText, voiceMuted && { color: '#0B3B2E' }]}>{voiceMuted ? 'Resume' : 'Mute'}</Text>
+            </TouchableOpacity>
+            {(voiceState === 'speaking' || voiceState === 'processing') ? (
+              <TouchableOpacity onPress={interruptAssistant} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
+                <Ionicons name="hand-left-outline" size={14} color="#0B3B2E" />
+                <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Stop</Text>
+              </TouchableOpacity>
+            ) : null}
+            <TouchableOpacity onPress={endVoiceSession} style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}>
+              <Text style={styles.voiceCtrlText}>End</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : (listening || voiceFallbackBanner) ? (
+        <View style={styles.voiceBar}>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <View style={[styles.voiceDot, { backgroundColor: listening ? '#EF4444' : '#F59E0B' }]} />
+            <Text style={[styles.voiceStateText, { flex: 1 }]} numberOfLines={2}>
+              {listening
+                ? 'Tap-to-talk recording... Tap Stop to transcribe & send'
+                : voiceFallbackBanner}
+            </Text>
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            {listening ? (
+              <>
+                <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
+                  <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Stop</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={async () => {
+                    await cancelRecording();
+                    setListening(false);
+                  }}
+                  style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}
+                >
+                  <Text style={styles.voiceCtrlText}>Cancel</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
+                  <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Record</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => setVoiceFallbackBanner(null)} style={styles.voiceCtrlBtn}>
+                  <Text style={styles.voiceCtrlText}>Close</Text>
+                </TouchableOpacity>
+              </>
+            )}
+          </View>
+        </View>
+      ) : null}
       <ScrollView ref={chatScrollRef} style={styles.chat} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
         {msgs.map((m, i) => (
-          <TouchableOpacity key={i} onPress={() => m.role === 'agent' && speak(m.text)} style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}>
+          <TouchableOpacity key={i} onPress={() => m.role === 'agent' && speak(m.text, m.speechText)} style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}>
             {m.usedWebSearch ? (
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 6 }}>
                 <Ionicons name="globe-outline" size={12} color="#10B981" />
@@ -632,7 +1091,7 @@ Rules:
         <TouchableOpacity onPress={() => pickImageFromGallery(false)} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={() => pickImageFromCamera(false)} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={handleBottomScanMe} style={styles.scanBtn}><Ionicons name="barcode-outline" size={16} color="#0B3B2E" /><Text style={{ color: '#0B3B2E', fontSize: 8, fontWeight: '800' }}>SCAN</Text></TouchableOpacity>
-        <TouchableOpacity onPress={startListening} style={[styles.iconBtn, listening && { backgroundColor: '#EF4444' }]}><Ionicons name={listening ? 'stop-outline' : 'mic-outline'} size={20} color="#FDF6E9" /></TouchableOpacity>
+        <TouchableOpacity onPress={startListening} style={[styles.iconBtn, (listening || (voiceSessionActive && !voiceMuted)) && { backgroundColor: '#EF4444' }]}><Ionicons name={(listening || voiceSessionActive) ? 'stop-outline' : 'mic-outline'} size={20} color="#FDF6E9" /></TouchableOpacity>
         <TextInput value={input} onChangeText={setInput} placeholder="Type a message..." placeholderTextColor="#8AA99B" style={styles.input} onSubmitEditing={() => handleSend()} returnKeyType="send" />
         <TouchableOpacity onPress={() => handleSend()} style={styles.sendBtn}><Ionicons name="send" size={18} color="#fff" /></TouchableOpacity>
       </View>
@@ -788,6 +1247,14 @@ const styles = StyleSheet.create({
   headerSub: { color: '#8AA99B', fontSize: 11, marginTop: 2 },
   headerIconBtn: { backgroundColor: '#1E3A30', width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2A4A3E' },
   onBadge: { backgroundColor: '#1E3A30', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 6, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
+  voicePillBtn: { backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
+  voicePillBtnActive: { backgroundColor: '#EF4444', borderColor: '#EF4444' },
+  voiceBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#134E3D', borderBottomWidth: 1, borderBottomColor: '#2A4A3E' },
+  voiceDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#8AA99B' },
+  voiceStateText: { color: '#FDF6E9', fontSize: 12, fontWeight: '700' },
+  liveTranscriptText: { color: '#CBD5E1', fontSize: 11, fontStyle: 'italic', marginTop: 2 },
+  voiceCtrlBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#0B3B2E', paddingHorizontal: 9, paddingVertical: 5, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' },
+  voiceCtrlText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
   onText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
   chat: { flex: 1 },
   bubble: { padding: 14, borderRadius: 14, marginBottom: 10, maxWidth: '85%' },
