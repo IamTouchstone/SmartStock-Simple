@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { onAuthStateChanged } from 'firebase/auth';
 import app, { auth } from '../firebaseConfig';
 import { startAutoSync, stopAutoSync } from '../services/syncService';
+import OnboardingWalkthrough from '../components/OnboardingWalkthrough';
 
 export default function RootLayout() {
   const router = useRouter();
@@ -76,6 +77,10 @@ export default function RootLayout() {
     }
   }, [isLoggedIn, segments]);
 
+  const currentRoute = segments[0] || 'index';
+  const isAuthRoute = currentRoute === 'phone-login' || currentRoute === 'register';
+  const canShowOnboarding = isLoggedIn === true && !isAuthRoute && currentRoute !== 'index';
+
   return (
     <SafeAreaProvider>
       <StatusBar style="light" />
@@ -85,6 +90,15 @@ export default function RootLayout() {
         <Stack.Screen name="register" />
         <Stack.Screen name="(tabs)" />
       </Stack>
+      <OnboardingWalkthrough
+        isLoggedIn={canShowOnboarding}
+        onComplete={() => {
+          const activeTab = (segments as string[])[1];
+          if (segments[0] !== '(tabs)' || activeTab !== 'dashboard') {
+            router.navigate('/(tabs)/dashboard');
+          }
+        }}
+      />
     </SafeAreaProvider>
   );
 }

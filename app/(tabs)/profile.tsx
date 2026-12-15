@@ -10,33 +10,53 @@ import {
   Image
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { signOut, sendEmailVerification, sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../../firebaseConfig';
-import { getAuthSession, clearAuthSession } from '../../services/inventoryService';
+import { getAuthSession, clearAuthSession, getCompanySettings, CompanySettingsData } from '../../services/inventoryService';
+import { getCompanyProfile } from '../../services/companyService';
+import { replayOnboardingTour } from '../../components/OnboardingWalkthrough';
 
 export default function ProfileScreen() {
   const router = useRouter();
   const [user, setUser] = useState<any>(null);
+  const [companySettings, setCompanySettings] = useState<CompanySettingsData | null>(null);
+  const [companyLogoUri, setCompanyLogoUri] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState(false);
 
-  useEffect(() => {
-    (async () => {
+  const loadProfile = useCallback(async () => {
+    try {
       const session = await getAuthSession();
-      setUser(session.user);
-    })();
+      const sessionUser = session?.user || null;
+      setUser(sessionUser);
+      const orgId = sessionUser?.org_id;
+      if (orgId) {
+        const [settings, profile] = await Promise.all([
+          getCompanySettings(orgId).catch(() => null),
+          getCompanyProfile(orgId).catch(() => null),
+        ]);
+        setCompanySettings(settings);
+        setCompanyLogoUri(profile?.logoUri || null);
+      } else {
+        setCompanySettings(null);
+        setCompanyLogoUri(null);
+      }
+    } catch {}
   }, []);
+
+  useEffect(() => {
+    loadProfile();
+  }, [loadProfile]);
 
   useFocusEffect(
     useCallback(() => {
-      getAuthSession().then((session) => {
-        if (session?.user) setUser(session.user);
-      }).catch(() => {});
-    }, [])
+      loadProfile();
+    }, [loadProfile])
   );
 
   const handleResendVerification = async () => {
-    if (!auth.currentUser) {
+    if (!auth?.currentUser) {
       Alert.alert('Notice', 'No active Firebase user found.');
       return;
     }
@@ -52,7 +72,7 @@ export default function ProfileScreen() {
   };
 
   const handlePasswordReset = async () => {
-    const targetEmail = user?.email || auth.currentUser?.email;
+    const targetEmail = user?.email || auth?.currentUser?.email;
     if (!targetEmail) return;
 
     Alert.alert(
@@ -97,7 +117,11 @@ export default function ProfileScreen() {
     ]);
   };
 
-  const isEmailVerified = auth.currentUser?.emailVerified || user?.emailVerified;
+  const isEmailVerified = Boolean(auth?.currentUser?.emailVerified || user?.emailVerified);
+  const displayShopName = companySettings?.companyName || user?.org_name || 'SmartStock';
+  const currencyCode = user?.currency || companySettings?.currency || '';
+  const currencySymbol = user?.currency_symbol || companySettings?.currency_symbol || '₦';
+  const currencyDisplay = currencyCode ? `${currencyCode} (${currencySymbol})` : currencySymbol;
 
   return (
     <View style={styles.container}>
@@ -111,22 +135,20 @@ export default function ProfileScreen() {
         {/* User Card */}
         <View style={styles.userCard}>
           <Image
-            source={require('../../assets/images/icon-192.png')}
+            source={companyLogoUri ? { uri: companyLogoUri } : require('../../assets/images/icon-192.png')}
             style={styles.avatarLogo}
             resizeMode="contain"
           />
-          <Text style={styles.userName}>{user?.fullName || user?.name || ''}</Text>
-          <Text style={styles.userEmail}>{user?.email || auth.currentUser?.email || ''}</Text>
+          <Text style={styles.userName}>{user?.fullName || user?.name || 'SmartStock'}</Text>
+          <Text style={styles.userEmail}>{user?.email || auth?.currentUser?.email || '—'}</Text>
 
           <View style={styles.badgeRow}>
             <View style={styles.roleBadge}>
               <Text style={styles.roleBadgeText}>{user?.role || 'Owner'}</Text>
             </View>
-            {user?.org_name ? (
-              <View style={styles.orgBadge}>
-                <Text style={styles.orgBadgeText}>{user.org_name}</Text>
-              </View>
-            ) : null}
+            <View style={styles.orgBadge}>
+              <Text style={styles.orgBadgeText}>{displayShopName}</Text>
+            </View>
           </View>
 
           {/* Email Verification Status */}
@@ -165,6 +187,22 @@ export default function ProfileScreen() {
   <Text style={styles.actionLabel}>Company Settings</Text>
   <Text style={styles.actionArrow}>›</Text>
 </TouchableOpacity>
+        {/* Help */}
+        <View style={styles.infoCard}>
+          <Text style={styles.infoTitle}>HELP</Text>
+          <TouchableOpacity
+            style={styles.actionRow}
+            onPress={async () => {
+              try {
+                await AsyncStorage.removeItem('smartstock_agent_tip_seen');
+              } catch {}
+              await replayOnboardingTour();
+            }}
+          >
+            <Text style={styles.actionLabel}>Replay Tour</Text>
+            <Text style={styles.actionArrow}>›</Text>
+          </TouchableOpacity>
+        </View>
         {/* System Info */}
         <View style={styles.infoCard}>
           <Text style={styles.infoTitle}>APPLICATION INFO</Text>
@@ -174,7 +212,7 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Version</Text>
-            <Text style={styles.infoValue}>1.1.5 (Production Release)</Text>
+            <Text style={styles.infoValue}>1.1.0 (Production Release)</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Database</Text>
@@ -186,11 +224,11 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Organization ID</Text>
-            <Text style={styles.infoValue}>{user?.org_id || 'N/A'}</Text>
+            <Text style={styles.infoValue}>{user?.org_id || '—'}</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Base Currency</Text>
-            <Text style={styles.infoValue}>{user?.currency || 'NGN'} ({user?.currency_symbol || '₦'})</Text>
+            <Text style={styles.infoValue}>{currencyDisplay}</Text>
           </View>
         </View>
 
@@ -202,6 +240,7 @@ export default function ProfileScreen() {
         >
           <Text style={styles.logoutBtnText}>Sign Out</Text>
         </TouchableOpacity>
+        <Text style={styles.versionFooter}>SmartStock v1.1.0</Text>
       </ScrollView>
     </View>
   );
@@ -365,11 +404,18 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     borderRadius: 12,
     alignItems: 'center',
-    marginBottom: 40,
+    marginBottom: 16,
   },
   logoutBtnText: {
     color: '#FFFFFF',
     fontSize: 15,
     fontWeight: '700',
+  },
+  versionFooter: {
+    color: '#64748B',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginBottom: 32,
   },
 });

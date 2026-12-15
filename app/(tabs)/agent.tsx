@@ -1,5 +1,6 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState, KeyboardAvoidingView, Platform, Keyboard } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import {
@@ -21,9 +22,11 @@ import {
   stopNativeSpeechRecognition,
   abortNativeSpeechRecognition,
   useSpeechRecognitionEvent,
+  startRecordingSilenceMonitor,
+  isCurrentlySpeaking,
 } from '../../services/voiceService';
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { addProduct, generateUniqueBarcode, getAuthSession, getInventory, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { recordExpiry } from '../../services/expiryHistoryService';
 
@@ -40,6 +43,7 @@ type PendingAction =
   | null;
 
 const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
+const AGENT_TIP_SEEN_KEY = 'smartstock_agent_tip_seen';
 
 function formatDate(raw: any): string {
   if (!raw) return '-';
@@ -77,11 +81,17 @@ async function callBackendAgent(
   type: 'chat' | 'label' = 'chat',
   imageBase64?: string,
   forceWebSearch = false,
-  opts?: { voiceMode?: boolean; requestId?: string; signal?: AbortSignal }
-): Promise<{ reply: string; speechReply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] }> {
+  opts?: {
+    voiceMode?: boolean;
+    requestId?: string;
+    signal?: AbortSignal;
+    activeRequestIdRef?: React.MutableRefObject<number>;
+  }
+): Promise<{ reply: string; speechReply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] } | null> {
   const session = await getAuthSession();
   const token = session?.token || null;
   if (!token) throw new Error('Please log in again to use SmartStock Agent.');
+  const reqId = opts?.requestId || String(opts?.activeRequestIdRef?.current ?? Date.now());
   const mappedHistory = trimConversationHistory(history, 10, 4500);
   const res = await fetch(`${BACKEND_URL}/api/agent`, {
     method: 'POST',
@@ -93,11 +103,19 @@ async function callBackendAgent(
       history: mappedHistory,
       forceWebSearch,
       voiceMode: !!opts?.voiceMode,
-      requestId: opts?.requestId || undefined,
+      requestId: reqId,
       ...(imageBase64 ? { imageBase64 } : {}),
     }),
   });
   const data = await res.json().catch(() => ({}));
+  if (opts?.activeRequestIdRef) {
+    const expectedActiveId = String(opts.activeRequestIdRef.current);
+    const responseRequestId = data?.requestId != null ? String(data.requestId) : reqId;
+    if (responseRequestId !== expectedActiveId || reqId !== expectedActiveId) {
+      console.log('dropped stale reply after interrupt');
+      return null;
+    }
+  }
   if (!res.ok) throw new Error(data?.error || `Agent failed (${res.status})`);
   const out = data?.reply || data?.text || '';
   if (!out) throw new Error('Agent returned an empty reply.');
@@ -151,6 +169,9 @@ export default function AgentScreen() {
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceFallbackBanner, setVoiceFallbackBanner] = useState<string | null>(null);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [showAgentTip, setShowAgentTip] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [nameError, setNameError] = useState(false);
   const [priceError, setPriceError] = useState(false);
@@ -191,6 +212,41 @@ export default function AgentScreen() {
   const interimTranscriptRef = useRef('');
   const silenceCommitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const restartRecognitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const interruptedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const silenceMonitorStopRef = useRef<(() => void) | null>(null);
+  const legacyStopInFlightRef = useRef(false);
+  const legacyStartInFlightRef = useRef(false);
+  const listeningRef = useRef(false);
+  const startVoiceSessionRef = useRef<(() => Promise<void>) | null>(null);
+  const startLegacyListeningRef = useRef<(() => Promise<void>) | null>(null);
+  const showAgentTipRef = useRef(false);
+
+  useEffect(() => { showAgentTipRef.current = showAgentTip; }, [showAgentTip]);
+
+  const dismissAgentTip = useCallback(async () => {
+    showAgentTipRef.current = false;
+    setShowAgentTip(false);
+    try {
+      await AsyncStorage.setItem(AGENT_TIP_SEEN_KEY, '1');
+    } catch {}
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      let cancelled = false;
+      (async () => {
+        try {
+          const session = await getAuthSession();
+          if (!session?.user) return;
+          const seen = await AsyncStorage.getItem(AGENT_TIP_SEEN_KEY);
+          if (!cancelled && seen !== '1') {
+            setShowAgentTip(true);
+          }
+        } catch {}
+      })();
+      return () => { cancelled = true; };
+    }, [])
+  );
 
   useEffect(() => { msgsRef.current = msgs; }, [msgs]);
   useEffect(() => { lastParsedRef.current = lastParsed; }, [lastParsed]);
@@ -216,6 +272,10 @@ export default function AgentScreen() {
       clearTimeout(restartRecognitionTimerRef.current);
       restartRecognitionTimerRef.current = null;
     }
+    if (interruptedTimerRef.current) {
+      clearTimeout(interruptedTimerRef.current);
+      interruptedTimerRef.current = null;
+    }
   }, []);
 
   const speak = useCallback((t: string, preformattedSpeech?: string) => {
@@ -223,26 +283,27 @@ export default function AgentScreen() {
     const toSpeak = preformattedSpeech ? formatTextForSpeech(preformattedSpeech) : formatTextForSpeech(t);
     if (!toSpeak) return;
     assistantSpokenTextRef.current = toSpeak;
-    if (voiceSessionActiveRef.current && !voiceMutedRef.current) {
-      setVoiceStateSafe('speaking');
-    }
+    setVoiceStateSafe('speaking');
     speakText(toSpeak, {
       language: 'en',
       rate: 0.95,
       alreadyFormatted: true,
       onDone: () => {
         assistantSpokenTextRef.current = '';
-        if (voiceSessionActiveRef.current) {
-          setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'listening');
+        if (voiceStateRef.current === 'speaking') {
+          setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
         }
       },
       onStopped: () => {
         assistantSpokenTextRef.current = '';
+        if (voiceStateRef.current === 'speaking') {
+          setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
+        }
       },
       onError: () => {
         assistantSpokenTextRef.current = '';
-        if (voiceSessionActiveRef.current) {
-          setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'listening');
+        if (voiceStateRef.current === 'speaking') {
+          setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
         }
       },
     }).catch(() => {
@@ -259,26 +320,51 @@ export default function AgentScreen() {
     if (shouldSpeak && role === 'agent') speak(text, speechText);
   }, [speak]);
 
-  const interruptAssistant = useCallback(() => {
+  const stopSilenceMonitor = useCallback(() => {
+    if (silenceMonitorStopRef.current) {
+      try { silenceMonitorStopRef.current(); } catch {}
+      silenceMonitorStopRef.current = null;
+    }
+    setAudioLevel(0);
+  }, []);
+
+  const interruptAssistant = useCallback((opts?: { autoListen?: boolean }) => {
+    const shouldAutoListen = opts?.autoListen !== false;
+    // a + c) Stop TTS and clear pending chunk queue immediately (<10ms, non-blocking)
     stopSpeaking();
     assistantSpokenTextRef.current = '';
+    // b) Abort any in-flight /api/agent request and invalidate activeRequestIdRef
     if (activeAbortControllerRef.current) {
       try { activeAbortControllerRef.current.abort(); } catch {}
       activeAbortControllerRef.current = null;
     }
     activeRequestIdRef.current++;
     setChatLoading(false);
-    if (voiceSessionActiveRef.current) {
-      setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'interrupted');
-      if (!voiceMutedRef.current) {
-        setTimeout(() => {
-          if (voiceSessionActiveRef.current && !voiceMutedRef.current && voiceStateRef.current === 'interrupted') {
-            setVoiceStateSafe('listening');
-          }
-        }, 350);
+    clearVoiceTimers();
+    // d) Show Interrupted state briefly (1s), then Listening (or idle if user interrupted to type)
+    setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'interrupted');
+    interruptedTimerRef.current = setTimeout(() => {
+      interruptedTimerRef.current = null;
+      if (voiceStateRef.current === 'interrupted') {
+        if (shouldAutoListen) {
+          setVoiceStateSafe(voiceMutedRef.current ? 'muted' : 'listening');
+        } else {
+          setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
+        }
       }
+    }, 1000);
+
+    // e) Auto-start listening unless interrupted specifically to type/scan
+    if (!shouldAutoListen || voiceMutedRef.current) return;
+    if (voiceSessionActiveRef.current) {
+      return;
     }
-  }, [setVoiceStateSafe]);
+    if (isSpeechRecognitionAvailable()) {
+      startVoiceSessionRef.current?.();
+      return;
+    }
+    startLegacyListeningRef.current?.();
+  }, [clearVoiceTimers, setVoiceStateSafe]);
 
   const endVoiceSession = useCallback(async () => {
     voiceSessionActiveRef.current = false;
@@ -286,9 +372,11 @@ export default function AgentScreen() {
     setVoiceSessionActive(false);
     setVoiceMuted(false);
     setVoiceError(null);
+    setVoiceFallbackBanner(null);
     setLiveTranscript('');
     interimTranscriptRef.current = '';
     clearVoiceTimers();
+    stopSilenceMonitor();
     stopSpeaking();
     assistantSpokenTextRef.current = '';
     if (activeAbortControllerRef.current) {
@@ -299,10 +387,11 @@ export default function AgentScreen() {
     setChatLoading(false);
     abortNativeSpeechRecognition();
     await cancelRecording();
+    listeningRef.current = false;
     setListening(false);
     await configureVoiceChatAudioMode(false);
     setVoiceStateSafe('idle');
-  }, [clearVoiceTimers, setVoiceStateSafe]);
+  }, [clearVoiceTimers, setVoiceStateSafe, stopSilenceMonitor]);
 
   useEffect(() => {
     setTimeout(() => (chatScrollRef.current as any)?.scrollToEnd({ animated: true }), 100);
@@ -469,11 +558,28 @@ export default function AgentScreen() {
   });
 
   useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSub = Keyboard.addListener(showEvent, () => {
+      setKeyboardVisible(true);
+      setTimeout(() => (chatScrollRef.current as any)?.scrollToEnd({ animated: true }), 80);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardVisible(false);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'background' || nextState === 'inactive') {
         if (voiceSessionActiveRef.current) {
           endVoiceSession();
         } else {
+          stopSilenceMonitor();
           stopSpeaking();
         }
       }
@@ -481,14 +587,27 @@ export default function AgentScreen() {
     return () => {
       sub.remove();
       clearVoiceTimers();
+      stopSilenceMonitor();
       stopSpeaking();
       abortNativeSpeechRecognition();
       cancelRecording();
     };
-  }, [clearVoiceTimers, endVoiceSession]);
+  }, [clearVoiceTimers, endVoiceSession, stopSilenceMonitor]);
 
-  const handleTopScanMe = () => { setScanMode('website'); openScanner(); };
-  const handleBottomScanMe = () => { setScanMode('register'); openScanner(); };
+  const handleTopScanMe = () => {
+    if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+      interruptAssistant({ autoListen: false });
+    }
+    setScanMode('website');
+    openScanner();
+  };
+  const handleBottomScanMe = () => {
+    if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+      interruptAssistant({ autoListen: false });
+    }
+    setScanMode('register');
+    openScanner();
+  };
   const openScanner = async () => {
     if (!permission?.granted) { await requestPermission(); }
     scannedRef.current = false;
@@ -502,46 +621,92 @@ export default function AgentScreen() {
     setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
   };
 
-  const startListeningLegacy = async () => {
-    if (listening) {
-      setListening(false);
-      setVoiceFallbackBanner(null);
-      setChatLoading(true);
-      try {
-        const uri = await stopRecording();
-        if (!uri) {
-          addMsg('agent', "I didn't capture any audio. Tap the mic, speak 2-3 seconds, tap again.", undefined, true);
-          return;
-        }
-        const heard = await Promise.race([
-          transcribeRecording(uri),
-          new Promise<null>((_, rej) => setTimeout(() => rej(new Error('Transcription timed out after 35s - check internet')), 35000)),
-        ]);
-        if (heard?.trim()) {
-          await handleSend(heard.trim(), { isVoiceTurn: true });
-        } else {
-          addMsg('agent', "I heard you, but couldn't make out the words. Please type it.", undefined, true);
-        }
-      } catch (e: any) {
-        console.log('VOICE ERROR:', e?.message);
-        addMsg('agent', `Voice failed: ${e?.message || e}. Please type it instead.`, undefined, true);
-      } finally {
-        setChatLoading(false);
+  const finishLegacyRecording = useCallback(async () => {
+    if (legacyStopInFlightRef.current) return;
+    legacyStopInFlightRef.current = true;
+    stopSilenceMonitor();
+    listeningRef.current = false;
+    setListening(false);
+    setVoiceFallbackBanner(null);
+    setChatLoading(true);
+    try {
+      const uri = await stopRecording();
+      if (!uri) {
+        addMsg('agent', "I didn't capture any audio. Tap the mic, speak, and pause to send.", undefined, true);
+        return;
       }
-      return;
+      const heard = await Promise.race([
+        transcribeRecording(uri),
+        new Promise<null>((_, rej) => setTimeout(() => rej(new Error('Transcription timed out after 35s - check internet')), 35000)),
+      ]);
+      if (heard?.trim()) {
+        await handleSend(heard.trim(), { isVoiceTurn: true });
+      } else {
+        addMsg('agent', "I heard you, but couldn't make out the words. Please type it.", undefined, true);
+      }
+    } catch (e: any) {
+      console.log('VOICE ERROR:', e?.message);
+      addMsg('agent', `Voice failed: ${e?.message || e}. Please type it instead.`, undefined, true);
+    } finally {
+      legacyStopInFlightRef.current = false;
+      setChatLoading(false);
     }
-    if (!isSpeechRecognitionAvailable()) {
-      setVoiceFallbackBanner('Voice recognition needs a development build — Tap to use Tap-to-talk (recording) instead');
+  }, [addMsg, stopSilenceMonitor]);
+
+  const beginLegacyListening = useCallback(async () => {
+    if (listeningRef.current || legacyStartInFlightRef.current) return;
+    legacyStartInFlightRef.current = true;
+    if (isCurrentlySpeaking()) {
+      stopSpeaking();
     }
     try {
+      legacyStopInFlightRef.current = false;
       await startRecording();
+      listeningRef.current = true;
       setListening(true);
+      setVoiceFallbackBanner('Listening... (auto-stop when you pause)');
+      if (voiceStateRef.current !== 'interrupted') {
+        setVoiceStateSafe('listening');
+      }
+      stopSilenceMonitor();
+      silenceMonitorStopRef.current = startRecordingSilenceMonitor({
+        isBlocked: () => isCurrentlySpeaking() || voiceSessionActiveRef.current,
+        onLevel: (level) => setAudioLevel(level),
+        onAutoStop: () => {
+          finishLegacyRecording();
+        },
+      });
     } catch (e: any) {
+      listeningRef.current = false;
+      setListening(false);
+      stopSilenceMonitor();
       Alert.alert('Mic not available', String(e?.message || 'Please type instead.'));
+    } finally {
+      legacyStartInFlightRef.current = false;
     }
-  };
+  }, [finishLegacyRecording, setVoiceStateSafe, stopSilenceMonitor]);
+
+  const startListeningLegacy = useCallback(async () => {
+    if (listeningRef.current) {
+      await finishLegacyRecording();
+      return;
+    }
+    await beginLegacyListening();
+  }, [beginLegacyListening, finishLegacyRecording]);
+
+  useEffect(() => {
+    startVoiceSessionRef.current = startVoiceSession;
+    startLegacyListeningRef.current = beginLegacyListening;
+  }, [startVoiceSession, beginLegacyListening]);
 
   const startListening = async () => {
+    if (showAgentTipRef.current) {
+      await dismissAgentTip();
+    }
+    if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+      interruptAssistant({ autoListen: true });
+      return;
+    }
     if (voiceSessionActiveRef.current) {
       await endVoiceSession();
       return;
@@ -595,6 +760,7 @@ Rules:
 - NEVER return all empty because expiry is missing. If you can read the name, return the name.
 - Never guess a date or size. Empty is correct when not visible. If it is blurry, cut off, or glared, leave that field empty - do not invent it.`;
       const agentRes = await callBackendAgent(prompt, msgs, 'label', base64);
+      if (!agentRes) return;
       const raw = agentRes.reply;
       const parsed = extractJson(raw) as ParsedLabel | null;
       if (!parsed) throw new Error('Could not parse label. AI returned: ' + raw.slice(0, 200));
@@ -688,6 +854,7 @@ Rules:
     if (!overrideText) setInput('');
 
     // If user sends a new message while assistant is speaking or processing, cancel the old turn immediately
+    clearVoiceTimers();
     if (activeAbortControllerRef.current) {
       try { activeAbortControllerRef.current.abort(); } catch {}
       activeAbortControllerRef.current = null;
@@ -703,7 +870,7 @@ Rules:
     const historySnapshot = [...msgsRef.current];
     addMsg('user', text);
     setChatLoading(true);
-    if (voiceSessionActiveRef.current && !voiceMutedRef.current) {
+    if (isVoiceTurn || (voiceSessionActiveRef.current && !voiceMutedRef.current)) {
       setVoiceStateSafe('processing');
     }
 
@@ -729,9 +896,14 @@ Rules:
         'chat',
         undefined,
         forceWebSearch,
-        { voiceMode: isVoiceTurn, requestId: String(requestId), signal: controller.signal }
+        {
+          voiceMode: isVoiceTurn,
+          requestId: String(requestId),
+          signal: controller.signal,
+          activeRequestIdRef,
+        }
       );
-      if (requestId !== activeRequestIdRef.current) return;
+      if (!agentRes || requestId !== activeRequestIdRef.current) return;
 
       const raw = agentRes.reply;
       const trimmed = raw.trim();
@@ -786,6 +958,9 @@ Rules:
       if (requestId === activeRequestIdRef.current) {
         activeAbortControllerRef.current = null;
         setChatLoading(false);
+        if (voiceStateRef.current === 'processing') {
+          setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
+        }
       }
     }
   };
@@ -948,19 +1123,42 @@ Rules:
   };
 
   return (
-    <View style={styles.container}>
-      <View style={styles.header}>
+    <KeyboardAvoidingView
+      style={styles.container}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={90}
+    >
+      <View
+        style={styles.header}
+        onTouchStart={() => {
+          if (showAgentTipRef.current) dismissAgentTip();
+        }}
+      >
         <View style={{ flex: 1, flexShrink: 1, marginRight: 8 }}>
           <Text style={styles.headerTitle} numberOfLines={1}>SmartStock Agent</Text>
           <Text style={styles.headerSub} numberOfLines={1}>{scannedLink ? 'Link ready - tap Open Website below' : 'Ask, scan a label, or record a disposal'}</Text>
         </View>
         <View style={{ flexDirection: 'row', gap: 6, flexShrink: 0 }}>
           <TouchableOpacity
-            onPress={() => (voiceSessionActive ? endVoiceSession() : listening ? startListeningLegacy() : startVoiceSession())}
-            style={[styles.voicePillBtn, (voiceSessionActive || listening) && styles.voicePillBtnActive]}
+            onPress={() => (
+              voiceState === 'speaking'
+                ? interruptAssistant({ autoListen: true })
+                : voiceSessionActive
+                ? endVoiceSession()
+                : listening
+                ? startListeningLegacy()
+                : startVoiceSession()
+            )}
+            style={[styles.voicePillBtn, (voiceState === 'speaking' || voiceSessionActive || listening) && styles.voicePillBtnActive]}
           >
-            <Ionicons name={voiceSessionActive ? 'radio' : listening ? 'stop-outline' : 'mic-outline'} size={14} color={(voiceSessionActive || listening) ? '#fff' : '#FDF6E9'} />
-            <Text style={styles.onText}>{voiceSessionActive ? 'End Voice' : listening ? 'Stop' : 'Voice'}</Text>
+            <Ionicons
+              name={voiceState === 'speaking' ? 'stop' : voiceSessionActive ? 'radio' : listening ? 'stop-outline' : 'mic-outline'}
+              size={14}
+              color={(voiceState === 'speaking' || voiceSessionActive || listening) ? '#fff' : '#FDF6E9'}
+            />
+            <Text style={styles.onText}>
+              {voiceState === 'speaking' ? 'Interrupt' : voiceSessionActive ? 'End Voice' : listening ? 'Stop' : 'Voice'}
+            </Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={() => setMuted(m => { const next = !m; if (next) stopSpeaking(); return next; })} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={16} color="#FDF6E9" /></TouchableOpacity>
           <TouchableOpacity onPress={handleTopScanMe} style={styles.onBadge}>
@@ -968,24 +1166,74 @@ Rules:
           </TouchableOpacity>
         </View>
       </View>
-      {voiceSessionActive ? (
+      {voiceState === 'speaking' ? (
+        <View style={styles.voiceBar}>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <View style={[styles.voiceDot, { backgroundColor: '#F59E0B' }]} />
+            <Text style={styles.voiceStateText} numberOfLines={1}>Speaking...</Text>
+          </View>
+          <View style={{ flexDirection: 'row', gap: 6 }}>
+            <TouchableOpacity
+              onPress={() => interruptAssistant({ autoListen: true })}
+              style={styles.interruptBtn}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.interruptBtnText}>⏹ Interrupt</Text>
+            </TouchableOpacity>
+            {voiceSessionActive ? (
+              <TouchableOpacity onPress={endVoiceSession} style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}>
+                <Text style={styles.voiceCtrlText}>End</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      ) : voiceState === 'interrupted' ? (
+        <View style={styles.voiceBar}>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <View style={[styles.voiceDot, { backgroundColor: '#F97316' }]} />
+            <Text style={styles.voiceStateText} numberOfLines={1}>Interrupted — I'm listening...</Text>
+          </View>
+          {listening ? (
+            <TouchableOpacity
+              onPress={async () => {
+                stopSilenceMonitor();
+                await cancelRecording();
+                listeningRef.current = false;
+                setListening(false);
+                setVoiceFallbackBanner(null);
+                setVoiceStateSafe('idle');
+              }}
+              style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}
+            >
+              <Text style={styles.voiceCtrlText}>Cancel</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      ) : voiceState === 'processing' ? (
+        <View style={styles.voiceBar}>
+          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <ActivityIndicator size="small" color="#38BDF8" />
+            <Text style={styles.voiceStateText}>Processing...</Text>
+          </View>
+          <TouchableOpacity
+            onPress={() => interruptAssistant({ autoListen: false })}
+            style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}
+          >
+            <Text style={styles.voiceCtrlText}>Cancel</Text>
+          </TouchableOpacity>
+        </View>
+      ) : voiceSessionActive ? (
         <View style={styles.voiceBar}>
           <View style={{ flex: 1 }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <View style={[
                 styles.voiceDot,
                 voiceState === 'listening' && { backgroundColor: '#10B981' },
-                voiceState === 'speaking' && { backgroundColor: '#F59E0B' },
-                voiceState === 'processing' && { backgroundColor: '#38BDF8' },
-                voiceState === 'interrupted' && { backgroundColor: '#F97316' },
                 voiceState === 'muted' && { backgroundColor: '#8AA99B' },
                 voiceState === 'error' && { backgroundColor: '#EF4444' },
               ]} />
               <Text style={styles.voiceStateText}>
                 {voiceState === 'listening' ? 'Listening...' :
-                 voiceState === 'processing' ? 'Processing...' :
-                 voiceState === 'speaking' ? 'Speaking (speak or tap Stop to interrupt)' :
-                 voiceState === 'interrupted' ? 'Interrupted' :
                  voiceState === 'muted' ? 'Mic Muted' :
                  voiceState === 'error' ? (voiceError || 'Connection error') : 'Voice Ready'}
               </Text>
@@ -997,57 +1245,99 @@ Rules:
               <Ionicons name={voiceMuted ? 'mic-off-outline' : 'mic-outline'} size={14} color={voiceMuted ? '#0B3B2E' : '#FDF6E9'} />
               <Text style={[styles.voiceCtrlText, voiceMuted && { color: '#0B3B2E' }]}>{voiceMuted ? 'Resume' : 'Mute'}</Text>
             </TouchableOpacity>
-            {(voiceState === 'speaking' || voiceState === 'processing') ? (
-              <TouchableOpacity onPress={interruptAssistant} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
-                <Ionicons name="hand-left-outline" size={14} color="#0B3B2E" />
-                <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Stop</Text>
-              </TouchableOpacity>
-            ) : null}
             <TouchableOpacity onPress={endVoiceSession} style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}>
               <Text style={styles.voiceCtrlText}>End</Text>
             </TouchableOpacity>
           </View>
         </View>
       ) : (listening || voiceFallbackBanner) ? (
-        <View style={styles.voiceBar}>
-          <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-            <View style={[styles.voiceDot, { backgroundColor: listening ? '#EF4444' : '#F59E0B' }]} />
-            <Text style={[styles.voiceStateText, { flex: 1 }]} numberOfLines={2}>
-              {listening
-                ? 'Tap-to-talk recording... Tap Stop to transcribe & send'
-                : voiceFallbackBanner}
-            </Text>
+        keyboardVisible ? (
+          <View style={styles.voicePillCollapsedRow}>
+            <TouchableOpacity
+              onPress={listening ? startListeningLegacy : startListening}
+              style={styles.voicePillCollapsed}
+              activeOpacity={0.8}
+            >
+              <View style={[styles.voiceDot, { backgroundColor: listening ? '#10B981' : '#F59E0B' }]} />
+              <Text style={styles.voicePillCollapsedText} numberOfLines={1}>
+                {listening ? 'Listening... (auto-stop)' : 'Tap-to-talk'}
+              </Text>
+              <Text style={styles.voicePillCollapsedAction}>{listening ? 'Stop' : 'Record'}</Text>
+            </TouchableOpacity>
           </View>
-          <View style={{ flexDirection: 'row', gap: 6 }}>
-            {listening ? (
-              <>
-                <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
-                  <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Stop</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={async () => {
-                    await cancelRecording();
-                    setListening(false);
-                  }}
-                  style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}
-                >
-                  <Text style={styles.voiceCtrlText}>Cancel</Text>
-                </TouchableOpacity>
-              </>
-            ) : (
-              <>
-                <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
-                  <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Record</Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => setVoiceFallbackBanner(null)} style={styles.voiceCtrlBtn}>
-                  <Text style={styles.voiceCtrlText}>Close</Text>
-                </TouchableOpacity>
-              </>
-            )}
+        ) : (
+          <View style={styles.voiceBar}>
+            <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <View
+                style={[
+                  styles.voiceDot,
+                  {
+                    backgroundColor: listening ? (audioLevel > 0.2 ? '#10B981' : '#EF4444') : '#F59E0B',
+                    transform: [{ scale: listening ? 1 + audioLevel * 0.45 : 1 }],
+                  },
+                ]}
+              />
+              {listening ? (
+                <View style={styles.waveformWrap}>
+                  {[0.45, 0.8, 1.0, 0.7, 0.5].map((mult, idx) => (
+                    <View
+                      key={idx}
+                      style={[
+                        styles.waveformBar,
+                        { height: Math.max(4, Math.round(4 + audioLevel * 14 * mult)) },
+                      ]}
+                    />
+                  ))}
+                </View>
+              ) : null}
+              <Text style={[styles.voiceStateText, { flex: 1 }]} numberOfLines={2}>
+                {listening
+                  ? 'Listening... (auto-stop when you pause)'
+                  : voiceFallbackBanner}
+              </Text>
+            </View>
+            <View style={{ flexDirection: 'row', gap: 6 }}>
+              {listening ? (
+                <>
+                  <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
+                    <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Stop</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={async () => {
+                      stopSilenceMonitor();
+                      await cancelRecording();
+                      listeningRef.current = false;
+                      setListening(false);
+                      setVoiceFallbackBanner(null);
+                    }}
+                    style={[styles.voiceCtrlBtn, { backgroundColor: '#7F1D1D', borderColor: '#EF4444' }]}
+                  >
+                    <Text style={styles.voiceCtrlText}>Cancel</Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  <TouchableOpacity onPress={startListeningLegacy} style={[styles.voiceCtrlBtn, { backgroundColor: '#F59E0B' }]}>
+                    <Text style={[styles.voiceCtrlText, { color: '#0B3B2E' }]}>Record</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => setVoiceFallbackBanner(null)} style={styles.voiceCtrlBtn}>
+                    <Text style={styles.voiceCtrlText}>Close</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
           </View>
-        </View>
+        )
       ) : null}
-      <ScrollView ref={chatScrollRef} style={styles.chat} contentContainerStyle={{ padding: 16, paddingBottom: 100 }}>
+      <ScrollView
+        ref={chatScrollRef}
+        style={styles.chat}
+        contentContainerStyle={{ padding: 16, paddingBottom: 120 }}
+        keyboardShouldPersistTaps="handled"
+        onTouchStart={() => {
+          if (showAgentTipRef.current) dismissAgentTip();
+        }}
+      >
         {msgs.map((m, i) => (
           <TouchableOpacity key={i} onPress={() => m.role === 'agent' && speak(m.text, m.speechText)} style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}>
             {m.usedWebSearch ? (
@@ -1075,7 +1365,28 @@ Rules:
         ))}
         {(ocrLoading || chatLoading) && <View style={[styles.bubble, styles.agentBubble]}><ActivityIndicator color="#FDF6E9" /><Text style={styles.bubbleText}>{ocrLoading ? 'Reading label...' : 'Thinking...'}</Text></View>}
       </ScrollView>
-      <View style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 12, paddingVertical: 6, backgroundColor: '#0F241D' }}>
+      {showAgentTip ? (
+        <View style={[styles.agentTipWrap, keyboardVisible && { bottom: 108 }]} pointerEvents="box-none">
+          <View style={styles.agentTipPill}>
+            <Text style={styles.agentTipText} numberOfLines={2}>
+              Tap 🎤 to talk. Tap Interrupt to stop me anytime while I'm speaking.
+            </Text>
+            <TouchableOpacity onPress={dismissAgentTip} style={styles.agentTipGotItBtn} activeOpacity={0.8}>
+              <Text style={styles.agentTipGotItText}>Got it</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={dismissAgentTip} style={styles.agentTipCloseBtn} accessibilityLabel="Dismiss tip">
+              <Text style={styles.agentTipCloseText}>✕</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.agentTipArrow} />
+        </View>
+      ) : null}
+      <View
+        style={{ flexDirection: 'row', gap: 6, paddingHorizontal: 12, paddingVertical: 6, backgroundColor: '#0F241D' }}
+        onTouchStart={() => {
+          if (showAgentTipRef.current) dismissAgentTip();
+        }}
+      >
         <TouchableOpacity onPress={() => setForceWebSearch(v => !v)} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: forceWebSearch ? '#10B981' : '#1E3A30', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 14 }}>
           <Ionicons name="globe-outline" size={13} color={forceWebSearch ? '#0B3B2E' : '#FDF6E9'} />
           <Text style={{ color: forceWebSearch ? '#0B3B2E' : '#FDF6E9', fontSize: 11, fontWeight: '700' }}>{forceWebSearch ? 'Web Search: ON' : 'Web Search: Auto'}</Text>
@@ -1087,12 +1398,34 @@ Rules:
           <Text style={{ color: '#FDF6E9', fontSize: 11, fontWeight: '600' }}>Expiring Soon</Text>
         </TouchableOpacity>
       </View>
-      <View style={styles.inputBar}>
+      <View style={[styles.inputBar, keyboardVisible && { paddingBottom: 10 }]}>
         <TouchableOpacity onPress={() => pickImageFromGallery(false)} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={() => pickImageFromCamera(false)} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={handleBottomScanMe} style={styles.scanBtn}><Ionicons name="barcode-outline" size={16} color="#0B3B2E" /><Text style={{ color: '#0B3B2E', fontSize: 8, fontWeight: '800' }}>SCAN</Text></TouchableOpacity>
         <TouchableOpacity onPress={startListening} style={[styles.iconBtn, (listening || (voiceSessionActive && !voiceMuted)) && { backgroundColor: '#EF4444' }]}><Ionicons name={(listening || voiceSessionActive) ? 'stop-outline' : 'mic-outline'} size={20} color="#FDF6E9" /></TouchableOpacity>
-        <TextInput value={input} onChangeText={setInput} placeholder="Type a message..." placeholderTextColor="#8AA99B" style={styles.input} onSubmitEditing={() => handleSend()} returnKeyType="send" />
+        <TextInput
+          value={input}
+          onFocus={() => {
+            if (showAgentTipRef.current) dismissAgentTip();
+            if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+              interruptAssistant({ autoListen: false });
+            }
+          }}
+          onChangeText={(val) => {
+            if (showAgentTipRef.current) dismissAgentTip();
+            if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+              interruptAssistant({ autoListen: false });
+            }
+            setInput(val);
+          }}
+          placeholder="Type a message..."
+          placeholderTextColor="#8AA99B"
+          style={styles.input}
+          multiline
+          submitBehavior="submit"
+          onSubmitEditing={() => handleSend()}
+          returnKeyType="send"
+        />
         <TouchableOpacity onPress={() => handleSend()} style={styles.sendBtn}><Ionicons name="send" size={18} color="#fff" /></TouchableOpacity>
       </View>
 
@@ -1236,7 +1569,7 @@ Rules:
           <TouchableOpacity onPress={() => setShowBarcode(false)} style={{ position: 'absolute', bottom: 40, alignSelf: 'center', backgroundColor: '#fff', paddingHorizontal: 24, paddingVertical: 14, borderRadius: 24 }}><Text style={{ fontWeight: '800' }}>Close</Text></TouchableOpacity>
         </View>
       </Modal>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -1250,11 +1583,19 @@ const styles = StyleSheet.create({
   voicePillBtn: { backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
   voicePillBtnActive: { backgroundColor: '#EF4444', borderColor: '#EF4444' },
   voiceBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#134E3D', borderBottomWidth: 1, borderBottomColor: '#2A4A3E' },
+  voicePillCollapsedRow: { paddingHorizontal: 14, paddingVertical: 4, backgroundColor: '#0F241D', alignItems: 'flex-start' },
+  voicePillCollapsed: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#134E3D', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 14, borderWidth: 1, borderColor: '#2A4A3E' },
+  voicePillCollapsedText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
+  voicePillCollapsedAction: { color: '#F59E0B', fontSize: 11, fontWeight: '800', marginLeft: 4 },
+  waveformWrap: { flexDirection: 'row', alignItems: 'center', gap: 2, height: 18 },
+  waveformBar: { width: 3, borderRadius: 2, backgroundColor: '#10B981' },
   voiceDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#8AA99B' },
   voiceStateText: { color: '#FDF6E9', fontSize: 12, fontWeight: '700' },
   liveTranscriptText: { color: '#CBD5E1', fontSize: 11, fontStyle: 'italic', marginTop: 2 },
   voiceCtrlBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#0B3B2E', paddingHorizontal: 9, paddingVertical: 5, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' },
   voiceCtrlText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
+  interruptBtn: { backgroundColor: '#DC2626', paddingHorizontal: 14, paddingVertical: 7, borderRadius: 14, borderWidth: 1, borderColor: '#FCA5A5' },
+  interruptBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
   onText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
   chat: { flex: 1 },
   bubble: { padding: 14, borderRadius: 14, marginBottom: 10, maxWidth: '85%' },
@@ -1264,8 +1605,16 @@ const styles = StyleSheet.create({
   inputBar: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 12, backgroundColor: '#0B3B2E', paddingBottom: 28 },
   iconBtn: { backgroundColor: '#1E3A30', width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   scanBtn: { backgroundColor: '#FDF6E9', width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
-  input: { flex: 1, flexShrink: 1, minWidth: 0, backgroundColor: '#1E3A30', color: '#fff', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 20 },
+  input: { flex: 1, flexShrink: 1, minWidth: 0, maxHeight: 100, backgroundColor: '#1E3A30', color: '#fff', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 20 },
   sendBtn: { backgroundColor: '#1E3A30', width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
+  agentTipWrap: { position: 'absolute', bottom: 126, left: 12, right: 12, zIndex: 20, alignItems: 'flex-start' },
+  agentTipPill: { maxWidth: '90%', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#10B981', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 8, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 6, elevation: 6 },
+  agentTipText: { flex: 1, color: '#FFFFFF', fontSize: 12, fontWeight: '600', lineHeight: 16 },
+  agentTipGotItBtn: { backgroundColor: '#10B981', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10 },
+  agentTipGotItText: { color: '#0B3B2E', fontSize: 12, fontWeight: '800' },
+  agentTipCloseBtn: { paddingHorizontal: 4, paddingVertical: 4 },
+  agentTipCloseText: { color: '#CBD5E1', fontSize: 13, fontWeight: '700' },
+  agentTipArrow: { width: 0, height: 0, marginLeft: 148, borderLeftWidth: 7, borderRightWidth: 7, borderTopWidth: 7, borderLeftColor: 'transparent', borderRightColor: 'transparent', borderTopColor: '#0B3B2E' },
   modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.8)', justifyContent: 'flex-end' },
   modal: { backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '92%' },
   label: { color: '#8AA99B', fontSize: 11, fontWeight: '700', marginTop: 14, marginBottom: 6, letterSpacing: 0.5 },

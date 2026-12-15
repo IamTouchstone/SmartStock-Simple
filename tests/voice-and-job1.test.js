@@ -610,3 +610,94 @@ test('Follow-up Fix 1: Expo Go missing ExpoSpeechRecognition never crashes voice
   assert.doesNotThrow(() => expoGoVoice.abortNativeSpeechRecognition());
   assert.equal(await expoGoVoice.requestSpeechRecognitionPermissions(), true);
 });
+
+test('Fix 2: createSilenceAutoStopTracker detects 2.5s pause after speech and falls back to 8s timeout when metering is unavailable', () => {
+  const voiceSvc = createVoiceSvc();
+
+  // 1. Speech detected for >1s, then 2.5s of silence -> auto-stops
+  const tracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
+  assert.equal(tracker.step(-55, 200).shouldStop, false); // ambient silence before speech
+  assert.equal(tracker.step(-20, 400).speechDetected, true); // speech starts
+  assert.equal(tracker.step(-18, 1600).shouldStop, false); // active speech at 1.6s
+  assert.equal(tracker.step(-55, 3000).shouldStop, false); // 1.4s pause - not yet 2.5s
+  const stopRes = tracker.step(-55, 4150); // 2.55s pause after 1.2s+ speech
+  assert.equal(stopRes.shouldStop, true);
+  assert.equal(stopRes.reason, 'silence');
+
+  // 2. Continuous speech past 8s does NOT prematurely trigger fallback timeout
+  const longTracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
+  assert.equal(longTracker.step(-22, 500).speechDetected, true);
+  assert.equal(longTracker.step(-20, 8500).shouldStop, false);
+
+  // 3. No metering available -> 8s fallback timeout triggers
+  const noMeterTracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
+  assert.equal(noMeterTracker.step(undefined, 7500).shouldStop, false);
+  const fallbackRes = noMeterTracker.step(undefined, 8000);
+  assert.equal(fallbackRes.shouldStop, true);
+  assert.equal(fallbackRes.reason, 'fallback_timeout');
+
+  // 4. Verify agent.tsx wiring for auto-stop and keyboard avoidance
+  const agentSrc = fs.readFileSync(path.join(__dirname, '../app/(tabs)/agent.tsx'), 'utf8');
+  assert.equal(agentSrc.includes('KeyboardAvoidingView'), true);
+  assert.equal(agentSrc.includes('keyboardVerticalOffset={90}'), true);
+  assert.equal(agentSrc.includes('paddingBottom: 120'), true);
+  assert.equal(agentSrc.includes('maxHeight: 100'), true);
+  assert.equal(agentSrc.includes('multiline'), true);
+  assert.equal(agentSrc.includes('Listening... (auto-stop when you pause)'), true);
+  assert.equal(agentSrc.includes('startRecordingSilenceMonitor'), true);
+});
+
+test('Fix 3: stopSpeaking clears pending speech queue immediately and agent.tsx implements unified Tap/Type/Mic interrupt + stale reply drop', async () => {
+  const spokenChunks = [];
+  let stopCalled = 0;
+  let stoppedHookCalled = 0;
+
+  const voiceSvc = loadTsModule('services/voiceService.ts', {
+    'react': { useEffect: () => {}, useRef: (v) => ({ current: v }) },
+    'expo-audio': {
+      AudioModule: { setAudioModeAsync: async () => {}, requestRecordingPermissionsAsync: async () => ({ status: 'granted' }) },
+      createAudioPlayer: () => ({ play: () => {} }),
+      useAudioRecorder: () => null,
+      RecordingPresets: { HIGH_QUALITY: {} },
+    },
+    'expo-file-system/legacy': { getInfoAsync: async () => ({ exists: true, size: 100 }), readAsStringAsync: async () => '' },
+    'expo-speech': {
+      speak: (chunk, opts) => {
+        spokenChunks.push({ chunk, opts });
+      },
+      stop: async () => { stopCalled++; },
+    },
+    'expo-speech-recognition': {
+      ExpoSpeechRecognitionModule: { start: () => {}, stop: () => {}, abort: () => {}, isRecognitionAvailable: () => false },
+    },
+    './inventoryService': { BACKEND_URL: 'https://example.test', getAuthSession: async () => ({ token: 't', user: { org_id: 'ORG-1' } }) },
+  });
+
+  // Start multi-chunk speech
+  const longSpeech = Array.from({ length: 8 }, (_, i) => `Chunk sentence ${i + 1} explains SmartStock inventory clearly.`).join(' ');
+  const speakPromise = voiceSvc.speakText(longSpeech, {
+    alreadyFormatted: true,
+    onStopped: () => { stoppedHookCalled++; },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(spokenChunks.length, 1);
+  assert.equal(voiceSvc.isCurrentlySpeaking(), true);
+
+  // Interrupt immediately: Speech.stop() called, queue cleared, next chunk NEVER fires even if old onDone arrives
+  await voiceSvc.stopSpeaking();
+  await speakPromise;
+  assert.ok(stopCalled >= 1);
+  assert.equal(voiceSvc.isCurrentlySpeaking(), false);
+  assert.equal(stoppedHookCalled, 1);
+  spokenChunks[0].opts.onDone?.();
+  assert.equal(spokenChunks.length, 1);
+
+  // Verify Agent screen wiring for unified Interrupt, type-to-interrupt, mic-to-interrupt, and stale reply drop
+  const agentSrc = fs.readFileSync(path.join(__dirname, '../app/(tabs)/agent.tsx'), 'utf8');
+  assert.equal(agentSrc.includes('⏹ Interrupt'), true);
+  assert.equal(agentSrc.includes("Interrupted — I'm listening..."), true);
+  assert.equal(agentSrc.includes('dropped stale reply after interrupt'), true);
+  assert.equal(agentSrc.includes('interruptAssistant({ autoListen: false })'), true);
+  assert.equal(agentSrc.includes('interruptAssistant({ autoListen: true })'), true);
+  assert.equal(agentSrc.includes('listeningRef.current || legacyStartInFlightRef.current'), true);
+});

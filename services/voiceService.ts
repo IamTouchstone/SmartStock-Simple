@@ -58,10 +58,15 @@ export function useSpeechRecognitionEvent(
   }, [eventName]);
 }
 
+const VOICE_RECORDING_OPTIONS = {
+  ...RecordingPresets.HIGH_QUALITY,
+  isMeteringEnabled: true,
+};
+
 let recorder: ReturnType<typeof useAudioRecorder> | null = null;
 
 export function useVoiceService() {
-  const hookRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const hookRecorder = useAudioRecorder(VOICE_RECORDING_OPTIONS);
   useEffect(() => {
     recorder = hookRecorder;
     (async () => {
@@ -81,6 +86,116 @@ export function useVoiceService() {
     };
   }, [hookRecorder]);
   return {};
+}
+
+export interface SilenceTrackerConfig {
+  silenceThresholdDb?: number;
+  minSpeechMs?: number;
+  silenceDurationMs?: number;
+  noSpeechFallbackMs?: number;
+}
+
+export interface SilenceStepResult {
+  shouldStop: boolean;
+  reason: 'silence' | 'fallback_timeout' | null;
+  speechDetected: boolean;
+  normalizedLevel: number;
+}
+
+export function createSilenceAutoStopTracker(
+  config: SilenceTrackerConfig = {},
+  startedAt = Date.now()
+) {
+  const silenceThresholdDb = config.silenceThresholdDb ?? -38;
+  const minSpeechMs = config.minSpeechMs ?? 1000;
+  const silenceDurationMs = config.silenceDurationMs ?? 2500;
+  const noSpeechFallbackMs = config.noSpeechFallbackMs ?? 8000;
+
+  let speechStartAt: number | null = null;
+  let lastSpeechAt: number | null = null;
+
+  return {
+    step(metering: number | undefined | null, now = Date.now()): SilenceStepResult {
+      let normalizedLevel = 0;
+      if (typeof metering === 'number' && Number.isFinite(metering)) {
+        normalizedLevel = Math.max(0, Math.min(1, (metering + 60) / 60));
+        if (metering > silenceThresholdDb) {
+          if (speechStartAt === null) {
+            speechStartAt = now;
+          }
+          lastSpeechAt = now;
+        }
+        if (
+          speechStartAt !== null &&
+          lastSpeechAt !== null &&
+          now - speechStartAt >= minSpeechMs &&
+          now - lastSpeechAt >= silenceDurationMs
+        ) {
+          return {
+            shouldStop: true,
+            reason: 'silence',
+            speechDetected: true,
+            normalizedLevel,
+          };
+        }
+      }
+
+      if (speechStartAt === null && now - startedAt >= noSpeechFallbackMs) {
+        return {
+          shouldStop: true,
+          reason: 'fallback_timeout',
+          speechDetected: false,
+          normalizedLevel,
+        };
+      }
+
+      return {
+        shouldStop: false,
+        reason: null,
+        speechDetected: speechStartAt !== null,
+        normalizedLevel,
+      };
+    },
+  };
+}
+
+export function startRecordingSilenceMonitor(opts: {
+  onLevel?: (level: number, speechDetected: boolean) => void;
+  onAutoStop: (reason: 'silence' | 'fallback_timeout') => void;
+  isBlocked?: () => boolean;
+  config?: SilenceTrackerConfig;
+  pollIntervalMs?: number;
+}): () => void {
+  const tracker = createSilenceAutoStopTracker(opts.config, Date.now());
+  const intervalMs = opts.pollIntervalMs ?? 160;
+  let stopped = false;
+
+  const timer = setInterval(() => {
+    if (stopped) return;
+    if (opts.isBlocked?.() || isCurrentlySpeaking()) {
+      return;
+    }
+    let metering: number | undefined;
+    try {
+      const status = recorder?.getStatus?.();
+      metering = status?.isRecording === false ? undefined : status?.metering;
+    } catch {
+      metering = undefined;
+    }
+
+    const res = tracker.step(metering, Date.now());
+    opts.onLevel?.(res.normalizedLevel, res.speechDetected);
+    if (res.shouldStop && res.reason) {
+      stopped = true;
+      clearInterval(timer);
+      opts.onAutoStop(res.reason);
+    }
+  }, intervalMs);
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }
 
 export async function startVoiceRecording(): Promise<boolean> {
@@ -354,6 +469,8 @@ export function splitSpeechChunks(text: string, maxChunkLen = 360): string[] {
 
 let activeSpeechId = 0;
 let activeSpeakingFlag = false;
+let activeSpeechQueue: string[] = [];
+let activeSpeechResolve: (() => void) | null = null;
 
 export interface SpeakOptions {
   language?: string;
@@ -366,9 +483,21 @@ export interface SpeakOptions {
   onError?: (err: any) => void;
 }
 
-export async function stopSpeaking(): Promise<void> {
+export function clearSpeechQueue(): void {
   activeSpeechId++;
   activeSpeakingFlag = false;
+  activeSpeechQueue.length = 0;
+  if (activeSpeechResolve) {
+    const resolvePending = activeSpeechResolve;
+    activeSpeechResolve = null;
+    try {
+      resolvePending();
+    } catch {}
+  }
+}
+
+export async function stopSpeaking(): Promise<void> {
+  clearSpeechQueue();
   try {
     await Speech.stop();
   } catch {}
@@ -380,7 +509,8 @@ export function isCurrentlySpeaking(): boolean {
 
 export async function speakText(text: string, options: SpeakOptions = {}): Promise<void> {
   const speechReady = options.alreadyFormatted ? String(text || '').trim() : formatTextForSpeech(text);
-  const myId = ++activeSpeechId;
+  clearSpeechQueue();
+  const myId = activeSpeechId;
 
   try {
     await Speech.stop();
@@ -399,6 +529,7 @@ export async function speakText(text: string, options: SpeakOptions = {}): Promi
     return;
   }
 
+  activeSpeechQueue = [...chunks];
   activeSpeakingFlag = true;
   options.onStart?.();
 
@@ -407,21 +538,30 @@ export async function speakText(text: string, options: SpeakOptions = {}): Promi
   const pitch = options.pitch ?? 1.0;
 
   return new Promise<void>((resolve) => {
-    let idx = 0;
+    let settled = false;
+    const settle = (cb?: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (activeSpeechResolve === stopSettle) {
+        activeSpeechResolve = null;
+      }
+      activeSpeakingFlag = false;
+      cb?.();
+      resolve();
+    };
+    const stopSettle = () => settle(options.onStopped);
+    activeSpeechResolve = stopSettle;
+
     const speakNext = () => {
-      if (myId !== activeSpeechId) {
-        activeSpeakingFlag = false;
-        options.onStopped?.();
-        resolve();
+      if (myId !== activeSpeechId || activeSpeechQueue.length === 0) {
+        if (myId !== activeSpeechId) {
+          settle(options.onStopped);
+        } else {
+          settle(options.onDone);
+        }
         return;
       }
-      if (idx >= chunks.length) {
-        activeSpeakingFlag = false;
-        options.onDone?.();
-        resolve();
-        return;
-      }
-      const chunk = chunks[idx++];
+      const chunk = activeSpeechQueue.shift()!;
       try {
         Speech.speak(chunk, {
           language,
@@ -429,28 +569,24 @@ export async function speakText(text: string, options: SpeakOptions = {}): Promi
           pitch,
           onDone: () => {
             if (myId !== activeSpeechId) {
-              activeSpeakingFlag = false;
-              options.onStopped?.();
-              resolve();
+              settle(options.onStopped);
               return;
             }
             speakNext();
           },
           onStopped: () => {
-            activeSpeakingFlag = false;
-            options.onStopped?.();
-            resolve();
+            settle(options.onStopped);
           },
           onError: (err) => {
-            activeSpeakingFlag = false;
-            options.onError?.(err);
-            resolve();
+            if (myId !== activeSpeechId) {
+              settle(options.onStopped);
+              return;
+            }
+            settle(() => options.onError?.(err));
           },
         });
       } catch (err) {
-        activeSpeakingFlag = false;
-        options.onError?.(err);
-        resolve();
+        settle(() => options.onError?.(err));
       }
     };
     speakNext();
