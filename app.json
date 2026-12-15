@@ -2,7 +2,7 @@
   "expo": {
     "name": "SmartStock",
     "slug": "smartstock",
-    "version": "1.1.0",
+    "version": "1.1.6",
     "orientation": "portrait",
     "icon": "./assets/images/icon-512.png",
     "scheme": "smartstock",
@@ -22,7 +22,7 @@
         "backgroundColor": "#0B3B2E"
       },
       "package": "com.smartstock.app",
-      "versionCode": 14,
+      "versionCode": 15,
       "permissions": [
         "android.permission.RECORD_AUDIO",
         "android.permission.MODIFY_AUDIO_SETTINGS",
@@ -86,7 +86,7 @@
       "eas": {
         "projectId": "9eec5173-cd3d-40f7-8d72-c5b7d988b649"
       },
-      "apiUrl": "https://smartstock-main.vercel.app"
+      "apiUrl": "https://smartstock-simple-backend.vercel.app"
     }
   }
 }

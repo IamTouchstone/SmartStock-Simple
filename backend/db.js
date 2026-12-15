@@ -7,7 +7,7 @@ const DATA_DIR = process.env.VERCEL === '1'
   : path.join(__dirname, '../data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-const DEFAULT_ORG_ID = "ORG-DEMO-001";
+const DEFAULT_ORG_ID = "";
 
 // Ensure database file and directories exist
 function initDB() {
@@ -108,123 +108,26 @@ function writeDB(data) {
 }
 
 function getInitialOrganizations() {
-  return [
-    {
-      id: DEFAULT_ORG_ID,
-      org_name: "SmartStock Global Retail",
-      admin_email: "admin@smartstock.io",
-      password: "password123",
-      industry: "Electronics & Smart Home",
-      created_at: new Date().toISOString()
-    }
-  ];
+  return [];
 }
 
 function getInitialUsers() {
-  const nowStr = new Date().toISOString();
-  return [
-    {
-      id: "USR-ADMIN-001",
-      org_id: DEFAULT_ORG_ID,
-      name: "Global Owner",
-      email: "admin@smartstock.io",
-      password: "password123",
-      role: "Owner",
-      created_by: "SYSTEM",
-      created_at: nowStr
-    },
-    {
-      id: "USR-CADMIN-001",
-      org_id: DEFAULT_ORG_ID,
-      name: "Global Admin",
-      email: "coadmin@smartstock.io",
-      password: "password123",
-      role: "Admin",
-      created_by: "USR-ADMIN-001",
-      created_at: nowStr
-    },
-    {
-      id: "USR-MGR-001",
-      org_id: DEFAULT_ORG_ID,
-      name: "Global Manager",
-      email: "manager@smartstock.io",
-      password: "password123",
-      role: "Manager",
-      created_by: "USR-CADMIN-001",
-      created_at: nowStr
-    },
-    {
-      id: "USR-SUP-001",
-      org_id: DEFAULT_ORG_ID,
-      name: "Global Supervisor",
-      email: "supervisor@smartstock.io",
-      password: "password123",
-      role: "Supervisor",
-      created_by: "USR-CADMIN-001",
-      created_at: nowStr
-    },
-    {
-      id: "USR-STF-001",
-      org_id: DEFAULT_ORG_ID,
-      name: "Global Staff",
-      email: "staff@smartstock.io",
-      password: "password123",
-      role: "Staff",
-      created_by: "USR-MGR-001",
-      created_at: nowStr
-    }
-  ];
+  return [];
 }
 
 function getInitialPurchaseList() {
-  return [
-    {
-      org_id: DEFAULT_ORG_ID,
-      id: "SHOP-001",
-      item_name: "Biodegradable Delivery Boxes",
-      category: "Packaging & Delivery",
-      quantity: 150,
-      status: "Pending",
-      created_at: new Date().toISOString()
-    },
-    {
-      org_id: DEFAULT_ORG_ID,
-      id: "SHOP-002",
-      item_name: "Sticky Label Paper Reams",
-      category: "Office Stationery",
-      quantity: 25,
-      status: "Purchased",
-    }
-  ];
+  return [];
 }
 
 function getInitialCategories() {
-  return [
-    { org_id: DEFAULT_ORG_ID, name: "Electronics & Smart Home" },
-    { org_id: DEFAULT_ORG_ID, name: "Groceries & Consumables" },
-    { org_id: DEFAULT_ORG_ID, name: "Packaging & Delivery" },
-    { org_id: DEFAULT_ORG_ID, name: "Office Stationery" },
-    { org_id: DEFAULT_ORG_ID, name: "General Retail" }
-  ];
+  return [];
 }
 
 // Seed initial data scoped by Org ID
 function getSeedData() {
-  const organizations = getInitialOrganizations();
-  const users = getInitialUsers();
-  const org_id = DEFAULT_ORG_ID;
-
-  const settings = {
-    [org_id]: {
-      branch_visibility: "all",
-      alert_sensitivity: "medium",
-      velocity_threshold_coefficient: 1.5
-    }
-  };
-
   return {
-    organizations,
-    users,
+    organizations: [],
+    users: [],
     products: [],
     inventory: [],
     sales: [],
@@ -232,11 +135,11 @@ function getSeedData() {
     customer_requests: [],
     purchase_list: [],
     alert_logs: [],
-    settings,
+    settings: {},
     suppliers: [],
     purchaseOrders: [],
     invoices: [],
-    categories: getInitialCategories()
+    categories: []
   };
 }
 

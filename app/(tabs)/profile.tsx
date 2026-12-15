@@ -12,6 +12,7 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { signOut, sendEmailVerification, sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../../firebaseConfig';
 import { getAuthSession, clearAuthSession, getCompanySettings, CompanySettingsData } from '../../services/inventoryService';
@@ -20,6 +21,7 @@ import { replayOnboardingTour } from '../../components/OnboardingWalkthrough';
 
 export default function ProfileScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [user, setUser] = useState<any>(null);
   const [companySettings, setCompanySettings] = useState<CompanySettingsData | null>(null);
   const [companyLogoUri, setCompanyLogoUri] = useState<string | null>(null);
@@ -119,7 +121,7 @@ export default function ProfileScreen() {
 
   const isEmailVerified = Boolean(auth?.currentUser?.emailVerified || user?.emailVerified);
   const displayShopName = companySettings?.companyName || user?.org_name || 'SmartStock';
-  const currencyCode = user?.currency || companySettings?.currency || '';
+  const currencyCode = user?.currency || companySettings?.currency || 'NGN';
   const currencySymbol = user?.currency_symbol || companySettings?.currency_symbol || '₦';
   const currencyDisplay = currencyCode ? `${currencyCode} (${currencySymbol})` : currencySymbol;
 
@@ -127,11 +129,17 @@ export default function ProfileScreen() {
     <View style={styles.container}>
       <StatusBar style="light" />
       
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 12) + 8 }]}>
         <Text style={styles.title}>Account Profile</Text>
       </View>
 
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={[
+          styles.content,
+          { paddingTop: 20, paddingBottom: Math.max(insets.bottom, 16) + 32 },
+        ]}
+      >
         {/* User Card */}
         <View style={styles.userCard}>
           <Image
@@ -182,11 +190,12 @@ export default function ProfileScreen() {
             <Text style={styles.actionLabel}>Change / Reset Password</Text>
             <Text style={styles.actionArrow}>›</Text>
           </TouchableOpacity>
+          <View style={styles.rowDivider} />
+          <TouchableOpacity style={styles.actionRow} onPress={() => router.push('/company-settings' as any)}>
+            <Text style={styles.actionLabel}>Company Settings</Text>
+            <Text style={styles.actionArrow}>›</Text>
+          </TouchableOpacity>
         </View>
-<TouchableOpacity style={styles.actionRow} onPress={() => router.push('/company-settings' as any)}>
-  <Text style={styles.actionLabel}>Company Settings</Text>
-  <Text style={styles.actionArrow}>›</Text>
-</TouchableOpacity>
         {/* Help */}
         <View style={styles.infoCard}>
           <Text style={styles.infoTitle}>HELP</Text>
@@ -212,7 +221,7 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Version</Text>
-            <Text style={styles.infoValue}>1.1.0 (Production Release)</Text>
+            <Text style={styles.infoValue}>1.1.6 (Production Release)</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Database</Text>
@@ -240,7 +249,7 @@ export default function ProfileScreen() {
         >
           <Text style={styles.logoutBtnText}>Sign Out</Text>
         </TouchableOpacity>
-        <Text style={styles.versionFooter}>SmartStock v1.1.0</Text>
+        <Text style={styles.versionFooter}>SmartStock v1.1.6</Text>
       </ScrollView>
     </View>
   );
@@ -253,8 +262,8 @@ const styles = StyleSheet.create({
   },
   header: {
     paddingHorizontal: 20,
-    paddingTop: 54,
-    paddingBottom: 16,
+    paddingTop: 16,
+    paddingBottom: 14,
     backgroundColor: '#0F172A',
     borderBottomWidth: 1,
     borderBottomColor: '#1E293B',
@@ -371,7 +380,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 8,
+    paddingVertical: 10,
+  },
+  rowDivider: {
+    height: 1,
+    backgroundColor: '#1E293B',
+    marginVertical: 4,
   },
   actionLabel: {
     color: '#64ffda',

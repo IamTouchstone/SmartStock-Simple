@@ -78,8 +78,8 @@ export default function MarketChecklistScreen() {
       const token = (session as any)?.token || '';
       const orgId = (session as any)?.user?.org_id || '';
       const itemKey = `${orgId}-${Date.now()}-${newName.trim().toLowerCase().replace(/\s+/g, '-')}`;
-      // Try backend add route, fallback to local if route does not exist yet
-      const res = await fetch(`${BACKEND_URL}/api/market/checklist/add`, {
+      // Upsert new checklist item using /api/market/checklist/toggle
+      const res = await fetch(`${BACKEND_URL}/api/market/checklist/toggle`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ org_id: orgId, itemKey, productName: newName.trim(), marketDate, checked: false, clientId: itemKey }),

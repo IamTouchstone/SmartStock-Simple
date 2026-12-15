@@ -84,7 +84,7 @@ export default function RegisterScreen() {
       Alert.alert(
         'Success',
         'Account created! A real verification link has been sent to your email.\n\nNote: Phone verification is unavailable — verify by email link.',
-        [{ text: 'Continue to Dashboard', onPress: () => router.replace('/(tabs)/dashboard') }]
+        [{ text: 'Continue to Dashboard', onPress: () => router.replace('/dashboard') }]
       );
     } catch (e: any) {
       let msg = e.message;

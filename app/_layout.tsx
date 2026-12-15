@@ -72,7 +72,7 @@ export default function RootLayout() {
     } else if (isLoggedIn) {
       startAutoSync();
       if (isAuthRoute || currentRoute === 'index') {
-        router.replace('/(tabs)/dashboard');
+        router.replace('/dashboard');
       }
     }
   }, [isLoggedIn, segments]);
@@ -95,7 +95,7 @@ export default function RootLayout() {
         onComplete={() => {
           const activeTab = (segments as string[])[1];
           if (segments[0] !== '(tabs)' || activeTab !== 'dashboard') {
-            router.navigate('/(tabs)/dashboard');
+            router.navigate('/dashboard');
           }
         }}
       />

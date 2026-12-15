@@ -116,11 +116,11 @@ export default function AddRequestScreen() {
       if (res.success) {
         if (res.offline) {
           Alert.alert('Saved Offline', `${cleanProduct} requested by ${cleanCustomer}\nWill sync when back online.`, [
-            { text: 'View Requests', onPress: () => router.replace('/(tabs)/requests') },
+            { text: 'View Requests', onPress: () => router.replace('/requests') },
           ]);
         } else {
           Alert.alert('Saved', `${cleanProduct} requested by ${cleanCustomer}`, [
-            { text: 'View Requests', onPress: () => router.replace('/(tabs)/requests') },
+            { text: 'View Requests', onPress: () => router.replace('/requests') },
           ]);
         }
       } else {

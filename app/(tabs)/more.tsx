@@ -9,33 +9,33 @@ const SECTIONS: { heading: string; items: Item[] }[] = [
   {
     heading: 'Add New',
     items: [
-      { title: 'Add Item', sub: 'Add a product to Stock', icon: 'cube-outline', route: '/(tabs)/add-item' },
-      { title: 'Customer Request', sub: 'Record a customer order and market date', icon: 'people-outline', route: '/(tabs)/add-request' },
+      { title: 'Add Item', sub: 'Add a product to Stock', icon: 'cube-outline', route: '/add-item' },
+      { title: 'Customer Request', sub: 'Record a customer order and market date', icon: 'people-outline', route: '/add-request' },
     ],
   },
   {
     heading: 'Sales',
     items: [
-      { title: 'Market Buy', sub: 'Buy stock from the market', icon: 'storefront-outline', route: '/(tabs)/market' },
-      { title: 'Requests', sub: 'Customer requests and orders', icon: 'people-outline', route: '/(tabs)/requests' },
+      { title: 'Market Buy', sub: 'Buy stock from the market', icon: 'storefront-outline', route: '/market' },
+      { title: 'Requests', sub: 'Customer requests and orders', icon: 'people-outline', route: '/requests' },
     ],
   },
   {
     heading: 'Help',
     items: [
-      { title: 'Agent', sub: 'Ask, scan a label, or record a disposal', icon: 'chatbubble-ellipses-outline', route: '/(tabs)/agent' },
+      { title: 'Agent', sub: 'Ask, scan a label, or record a disposal', icon: 'chatbubble-ellipses-outline', route: '/agent' },
     ],
   },
   {
     heading: 'Records',
     items: [
-      { title: 'Expiry History', sub: 'What expired, was exchanged or thrown away', icon: 'time-outline', route: '/(tabs)/expiry-history' },
+      { title: 'Expiry History', sub: 'What expired, was exchanged or thrown away', icon: 'time-outline', route: '/expiry-history' },
     ],
   },
   {
     heading: 'Account',
     items: [
-      { title: 'Profile', sub: 'Your shop, settings and account', icon: 'person-outline', route: '/(tabs)/profile' },
+      { title: 'Profile', sub: 'Your shop, settings and account', icon: 'person-outline', route: '/profile' },
     ],
   },
 ];

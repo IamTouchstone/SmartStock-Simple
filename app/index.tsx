@@ -24,7 +24,7 @@ export default function IndexScreen() {
           auth,
           (user) => {
             if (user) {
-              safeNavigate('/(tabs)/dashboard');
+              safeNavigate('/dashboard');
             } else {
               safeNavigate('/phone-login');
             }

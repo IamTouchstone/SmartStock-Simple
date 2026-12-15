@@ -296,6 +296,7 @@ async function buildUserFromProfile(): Promise<any | null> {
     uid: auth.currentUser.uid,
     email: auth.currentUser.email,
     name: savedName || auth.currentUser.displayName || (auth.currentUser.email ? auth.currentUser.email.split('@')[0] : 'Operator'),
+    fullName: savedName || auth.currentUser.displayName || (auth.currentUser.email ? auth.currentUser.email.split('@')[0] : 'Operator'),
     role: savedRole,
     org_id: savedOrgId.toUpperCase(),
     org_name: savedOrgName,

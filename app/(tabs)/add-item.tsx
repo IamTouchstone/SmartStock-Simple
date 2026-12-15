@@ -314,11 +314,11 @@ export default function AddItemScreen() {
         setApprovalName('');
         if (hasMarketPlan) {
           Alert.alert('Success', `Product + Market Plan saved to Customer Requests\n${name}${itemSize ? ` (${itemSize})` : ''}\nSKU: ${result.sku || finalSku}\nCheck Market tab.`, [
-            { text: 'View Market', onPress: () => router.replace('/(tabs)/market') },
-            { text: 'View Inventory', onPress: () => router.replace('/(tabs)/inventory') },
+            { text: 'View Market', onPress: () => router.replace('/market') },
+            { text: 'View Inventory', onPress: () => router.replace('/inventory') },
           ]);
         } else {
-          Alert.alert('Success', `Saved!\n${name}${itemSize ? ` (${itemSize})` : ''}\nSKU: ${result.sku || finalSku}`, [{ text: 'View Inventory', onPress: () => router.replace('/(tabs)/inventory') }]);
+          Alert.alert('Success', `Saved!\n${name}${itemSize ? ` (${itemSize})` : ''}\nSKU: ${result.sku || finalSku}`, [{ text: 'View Inventory', onPress: () => router.replace('/inventory') }]);
         }
       } else { Alert.alert('Error', result.error || 'Failed'); }
     } catch (e: any) {

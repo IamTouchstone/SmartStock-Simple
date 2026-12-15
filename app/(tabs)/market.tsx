@@ -141,7 +141,7 @@ export default function MarketScreen() {
     .reduce((sum, it) => sum + (Math.max(1, Number(it.qty) || 1) * (Number(it.cost) || 0)), 0);
 
   const handleView = (item: MarketItem) => {
-    router.push({ pathname: '/(tabs)/requests', params: { id: item.productId } } as any);
+    router.push({ pathname: '/requests', params: { id: item.productId } } as any);
   };
 
   const openEdit = (item: MarketItem) => {
