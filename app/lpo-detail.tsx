@@ -10,6 +10,7 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import { getLpoById, changeLpoStatus, buildShareLink, buildShareText, Lpo } from '../services/lpoService';
+import ShareDocumentModal from '../components/ShareDocumentModal';
 
 export default function LpoDetailScreen() {
   const router = useRouter();
@@ -30,6 +31,7 @@ export default function LpoDetailScreen() {
   const [deliveryNote, setDeliveryNote] = useState('');
   const [deliveryProofUri, setDeliveryProofUri] = useState<string | null>(null);
   const [invoiceUri, setInvoiceUri] = useState<string | null>(null);
+  const [showShareDoc, setShowShareDoc] = useState(false);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -295,6 +297,7 @@ export default function LpoDetailScreen() {
           ) : null}
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
             <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share Link</Text></TouchableOpacity>
+            <TouchableOpacity onPress={() => setShowShareDoc(true)} style={[styles.secondaryBtn, { flex: 1, borderColor: '#F59E0B' }]}><Text style={[styles.secondaryText, { color: '#F59E0B' }]}>Share File</Text></TouchableOpacity>
             <TouchableOpacity onPress={handleGeneratePdf} disabled={pdfBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
               {pdfBusy ? <ActivityIndicator color="#FDF6E9" size="small" /> : <Text style={styles.secondaryText}>Download PDF</Text>}
             </TouchableOpacity>
@@ -361,6 +364,27 @@ export default function LpoDetailScreen() {
           </View>
         </View>
       </Modal>
+      <ShareDocumentModal
+        visible={showShareDoc}
+        onClose={() => setShowShareDoc(false)}
+        docType="LPO"
+        orderId={lpo.lpoNumber}
+        amount={lpo.grandTotal}
+        currencySymbol={lpo.currencySymbol}
+        defaultRecipientName={lpo.supplierName}
+        defaultRecipientPhone={lpo.supplierPhone}
+        defaultRecipientEmail={lpo.supplierEmail}
+        defaultNote={`LPO ${lpo.lpoNumber} - ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}`}
+        generatedPdfLabel={`Use LPO PDF (${lpo.lpoNumber})`}
+        onGeneratePdfUri={async () => {
+          const itemsHtml = lpo.items
+            .map((it, i) => `<tr><td style="padding:8px;border-bottom:1px solid #eee;">${i + 1}</td><td style="padding:8px;border-bottom:1px solid #eee;">${it.name}${it.size ? ` (${it.size})` : ''}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:center;">${it.quantity}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.unitPrice.toLocaleString('en-GB')}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.total.toLocaleString('en-GB')}</td></tr>`)
+            .join('');
+          const html = `<html><head><meta charset="utf-8" /></head><body style="font-family:Arial;padding:24px;color:#111;"><h2>LOCAL PURCHASE ORDER ${lpo.lpoNumber}</h2><div>Buyer: ${lpo.buyerName} | Supplier: ${lpo.supplierName}</div><table style="width:100%;border-collapse:collapse;margin-top:16px;"><tbody>${itemsHtml}</tbody></table><div style="text-align:right;margin-top:12px;"><strong>Grand Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}</strong></div></body></html>`;
+          const { uri } = await Print.printToFileAsync({ html });
+          return { uri, fileName: `${lpo.lpoNumber}.pdf` };
+        }}
+      />
     </View>
   );
 }

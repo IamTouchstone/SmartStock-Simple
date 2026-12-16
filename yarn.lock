@@ -2799,6 +2799,11 @@ expo-crypto@~58.0.7:
   resolved "https://registry.npmjs.org/expo-crypto/-/expo-crypto-58.0.8.tgz"
   integrity sha512-yMSiMlallOweQ28oQ3BqJf6I/4ZoBggFNRg+PfjG1NbQWBWzGKmkPPUrd3yT0oPW4P+AYppg+Mw6xoAYddLUKA==
 
+expo-document-picker@^58.0.5:
+  version "58.0.5"
+  resolved "https://registry.npmjs.org/expo-document-picker/-/expo-document-picker-58.0.5.tgz"
+  integrity sha512-DHv8GhjDwu2BbDWhV2j52iaqwWsA9P7n5nAwreiKRGQSxv0wpF/C0Cqpqj1B72io8E2KXddwxxKPWVPlV/kgtA==
+
 expo-file-system@~58.0.13, expo-file-system@~58.0.17:
   version "58.0.17"
   resolved "https://registry.npmjs.org/expo-file-system/-/expo-file-system-58.0.17.tgz"

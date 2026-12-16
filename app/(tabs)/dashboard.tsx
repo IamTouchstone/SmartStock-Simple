@@ -285,6 +285,32 @@ export default function DashboardScreen() {
           contentContainerStyle={styles.scrollContent}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor="#FDF6E9" />}
         >
+          <View style={styles.historyBar}>
+            <TouchableOpacity
+              onPress={() => router.push('/notifications' as any)}
+              style={styles.historyBtn}
+              activeOpacity={0.75}
+            >
+              <Ionicons name="notifications-circle-outline" size={16} color="#0B3B2E" />
+              <Text style={styles.historyBtnText}>Notification History</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => router.push('/shared-files' as any)}
+              style={styles.notifSettingsBtn}
+              activeOpacity={0.75}
+            >
+              <Ionicons name="folder-open-outline" size={16} color="#F59E0B" />
+              <Text style={[styles.notifSettingsBtnText, { color: '#F59E0B' }]}>Files</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => router.push('/notification-settings' as any)}
+              style={styles.notifSettingsBtn}
+              activeOpacity={0.75}
+            >
+              <Ionicons name="options-outline" size={16} color="#FDF6E9" />
+              <Text style={styles.notifSettingsBtnText}>Settings</Text>
+            </TouchableOpacity>
+          </View>
           {alerts.length > 0 ? (
             <>
               <View style={[styles.sectionRow, { justifyContent: 'space-between' }]}>
@@ -556,4 +582,9 @@ const styles = StyleSheet.create({
   modalMsg: { color: '#8AA99B', fontSize: 13, marginBottom: 16, lineHeight: 19 },
   snoozeBtn: { backgroundColor: '#1E3A30', paddingVertical: 13, borderRadius: 10, marginBottom: 8, alignItems: 'center' },
   snoozeText: { color: '#FFF', fontSize: 14, fontWeight: '600' },
+  historyBar: { flexDirection: 'row', gap: 8, marginBottom: 14 },
+  historyBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#FDF6E9', paddingVertical: 10, paddingHorizontal: 12, borderRadius: 10 },
+  historyBtnText: { color: '#0B3B2E', fontSize: 13, fontWeight: '800' },
+  notifSettingsBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 5, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E', paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10 },
+  notifSettingsBtnText: { color: '#FDF6E9', fontSize: 12, fontWeight: '700' },
 });

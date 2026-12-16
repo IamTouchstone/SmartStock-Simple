@@ -29,6 +29,8 @@ const SECTIONS: { heading: string; items: Item[] }[] = [
   {
     heading: 'Records',
     items: [
+      { title: 'Shared Files', sub: 'Invoices, receipts & documents sent or received', icon: 'folder-open-outline', route: '/shared-files' },
+      { title: 'Notifications', sub: 'Automated alert history & preferences', icon: 'notifications-outline', route: '/notifications' },
       { title: 'Expiry History', sub: 'What expired, was exchanged or thrown away', icon: 'time-outline', route: '/expiry-history' },
     ],
   },

@@ -8,7 +8,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '../firebaseConfig';
-import { saveAuthSession } from '../services/inventoryService';
+import { saveAuthSession, registerPushToken } from '../services/inventoryService';
 
 const VALID_ROLES = ['Owner', 'Admin', 'Manager', 'Supervisor', 'Staff'] as const;
 
@@ -96,6 +96,7 @@ export default function LoginScreen() {
 
       const idToken = await cred.user.getIdToken();
       await saveAuthSession(idToken, userData);
+      registerPushToken(org_id).catch(() => {});
       // _layout.tsx onAuthStateChanged will redirect to dashboard
     } catch (e: any) {
       let msg = e.message || 'Login failed.';

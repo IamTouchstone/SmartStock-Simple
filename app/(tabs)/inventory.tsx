@@ -5,11 +5,10 @@ import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { storage } from '../../firebaseConfig';
-import { getAuthSession, getInventory, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku } from '../../services/inventoryService';
+import { getAuthSession, getInventory, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { getSupplierForSku, recordExpiry, getExpiryHistory } from '../../services/expiryHistoryService';
 import { getProductHistory } from '../../services/historyService';
+import ShareDocumentModal from '../../components/ShareDocumentModal';
 
 type FilterType = 'all' | 'market' | 'requests' | 'customer' | 'fastest' | 'stagnated' | 'expiring90' | 'expiring' | 'expiring7' | 'expiring30' | 'countdown' | 'expired' | 'lowstock' | 'units' | 'shelf' | 'activity' | 'expiry';
 type ApprovalKind = 'edit' | 'delete' | 'transfer' | 'disposal' | 'image' | null;
@@ -106,6 +105,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [perProductHistoryProduct, setPerProductHistoryProduct] = useState<ProductItem | null>(null);
   const [perProductHistory, setPerProductHistory] = useState<any[]>([]);
   const [perProductHistoryLoading, setPerProductHistoryLoading] = useState(false);
+  const [shareProduct, setShareProduct] = useState<ProductItem | null>(null);
 
   const formatMoney = useCallback((value: number) => {
     return `${currencySymbol}${Number(value || 0).toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -330,11 +330,11 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     }
     setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: imageUri } as any : p));
     try {
-      const response = await fetch(imageUri);
-      const blob = await response.blob();
-      const fileRef = ref(storage, `products/${userOrgId}/${item.sku}_${Date.now()}.jpg`);
-      await uploadBytes(fileRef, blob);
-      const downloadUrl = await getDownloadURL(fileRef);
+      const uploaded = await uploadProductImagesToStorage(userOrgId, item.sku, [imageUri]);
+      const downloadUrl = uploaded[0] || '';
+      if (!downloadUrl || !downloadUrl.startsWith('http')) {
+        throw new Error('Photo upload failed.');
+      }
       setProducts(prev => prev.map(p => p.sku === item.sku ? { ...p, image_url: downloadUrl } as any : p));
       await updateProduct(item.sku, userOrgId, { image_url: downloadUrl }, approvedByName);
       Alert.alert('Photo updated', `Item photo has been updated. Approved by: ${approvedByName}`);
@@ -632,6 +632,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
             <TouchableOpacity style={[styles.actionBtn, {backgroundColor:'#1E3A30', borderColor:'#2A4A3E'}]} onPress={() => openEdit(item)}><Ionicons name="create-outline" size={13} color="#FDF6E9" /><Text style={[styles.actionText, {color:'#FDF6E9'}]}>Edit</Text></TouchableOpacity>
             <TouchableOpacity style={[styles.actionBtn, {backgroundColor:'#1E3A30', borderColor:'#EF4444'}]} onPress={() => handleDelete(item)}><Ionicons name="trash-outline" size={13} color="#F87171" /><Text style={[styles.actionText, {color:'#F87171'}]}>Delete</Text></TouchableOpacity>
             <TouchableOpacity style={styles.transferButton} onPress={() => openTransfer(item)}><Ionicons name="swap-horizontal-outline" size={13} color="#FDF6E9" /><Text style={styles.transferButtonText}>Move</Text></TouchableOpacity>
+            <TouchableOpacity style={[styles.actionBtn, {backgroundColor:'#0B3B2E', borderColor:'#F59E0B'}]} onPress={() => setShareProduct(item)}><Ionicons name="share-outline" size={13} color="#F59E0B" /><Text style={[styles.actionText, {color:'#F59E0B'}]}>Share</Text></TouchableOpacity>
           </View>
         </View>
         {(daysLeft !== null && daysLeft <= 90) || (item.total_stock || 0) > 0 ? (
@@ -848,6 +849,15 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           </ScrollView>
         </View>
       </Modal>
+      <ShareDocumentModal
+        visible={!!shareProduct}
+        onClose={() => setShareProduct(null)}
+        docType="Document"
+        sku={shareProduct?.sku}
+        amount={shareProduct?.price}
+        currencySymbol={currencySymbol}
+        defaultNote={shareProduct ? `Document for ${shareProduct.name} (${shareProduct.sku})` : ''}
+      />
     </View>
   );
 }

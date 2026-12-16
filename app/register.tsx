@@ -5,7 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { createUserWithEmailAndPassword, sendEmailVerification } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
 import { auth, db } from '../firebaseConfig';
-import { saveAuthSession } from '../services/inventoryService';
+import { saveAuthSession, registerPushToken } from '../services/inventoryService';
 
 export default function RegisterScreen() {
   const router = useRouter();
@@ -80,6 +80,7 @@ export default function RegisterScreen() {
       // Save local session so index.js / _layout.js see you as logged in
       const idToken = await cred.user.getIdToken();
       await saveAuthSession(idToken, userData);
+      registerPushToken(org_id).catch(() => {});
 
       Alert.alert(
         'Success',

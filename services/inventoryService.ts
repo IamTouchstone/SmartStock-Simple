@@ -1,6 +1,5 @@
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { db, auth, storage } from '../firebaseConfig';
+import { db, auth } from '../firebaseConfig';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
@@ -662,10 +661,12 @@ export async function uploadProductImagesToStorage(orgId: string, sku: string, u
     try {
       const response = await fetch(uri);
       const blob = await response.blob();
-      const fileRef = storageRef(storage, `products/${orgId}/${sku}_${Date.now()}_${i}.jpg`);
-      await withTimeout(uploadBytes(fileRef, blob), 'Uploading product image');
-      const url = await getDownloadURL(fileRef);
-      uploaded.push(url);
+      const secureUrl = await uploadBlobToCloudinary(
+        blob,
+        `smartstock_products/${orgId}`,
+        `${sku}_${Date.now()}_${i}`
+      );
+      uploaded.push(secureUrl);
     } catch {
       uploaded.push(uri);
     }
@@ -1327,8 +1328,9 @@ export async function searchShareRecipients(orgId: string, queryText: string): P
   }
 }
 
-const CLOUDINARY_CLOUD_NAME = 'rv1pz3by';
-const CLOUDINARY_PRESET = 'smartstock_share';
+// TODO: Configure EXPO_PUBLIC_CLOUDINARY_CLOUD_NAME and EXPO_PUBLIC_CLOUDINARY_PRESET in .env if overriding defaults
+const CLOUDINARY_CLOUD_NAME = process.env.EXPO_PUBLIC_CLOUDINARY_CLOUD_NAME || 'rv1pz3by';
+const CLOUDINARY_PRESET = process.env.EXPO_PUBLIC_CLOUDINARY_PRESET || 'smartstock_share';
 
 async function blobToDataUri(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -1337,6 +1339,26 @@ async function blobToDataUri(blob: Blob): Promise<string> {
     reader.onerror = () => reject(new Error('Could not read file.'));
     reader.readAsDataURL(blob);
   });
+}
+
+async function uploadBlobToCloudinary(blob: Blob, folder: string, publicId: string): Promise<string> {
+  const dataUri = await blobToDataUri(blob);
+  const up = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/auto/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file: dataUri,
+      upload_preset: CLOUDINARY_PRESET,
+      folder,
+      public_id: publicId,
+      resource_type: 'auto',
+    }),
+  });
+  const upData = await up.json().catch(() => ({}));
+  if (!up.ok || !upData?.secure_url) {
+    throw new Error(upData?.error?.message || 'Upload failed. Check preset smartstock_share is Unsigned.');
+  }
+  return String(upData.secure_url);
 }
 
 export async function sendFileShare(input: SendFileShareInput): Promise<{
@@ -1376,23 +1398,11 @@ export async function sendFileShare(input: SendFileShareInput): Promise<{
     // Uses JSON + base64 data URI, so Hermes FormData crash cannot happen.
     let fileUrl = '';
     try {
-      const dataUri = await blobToDataUri(blobToUpload);
-      const up = await fetch('https://api.cloudinary.com/v1_1/' + CLOUDINARY_CLOUD_NAME + '/auto/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          file: dataUri,
-          upload_preset: CLOUDINARY_PRESET,
-          folder: 'smartstock_shares/' + input.org_id,
-          public_id: clientId + '_' + cleanName.replace(/[^a-zA-Z0-9._-]/g, '_'),
-          resource_type: 'auto',
-        }),
-      });
-      const upData = await up.json().catch(() => ({}));
-      if (!up.ok || !upData?.secure_url) {
-        return { success: false, error: 'Cloudinary upload failed: ' + (upData?.error?.message || 'Upload failed. Check preset smartstock_share is Unsigned.') };
-      }
-      fileUrl = String(upData.secure_url);
+      fileUrl = await uploadBlobToCloudinary(
+        blobToUpload,
+        'smartstock_shares/' + input.org_id,
+        clientId + '_' + cleanName.replace(/[^a-zA-Z0-9._-]/g, '_')
+      );
     } catch (upErr: any) {
       return { success: false, error: 'Cloudinary upload failed: ' + (upErr?.message || 'Upload failed') };
     }

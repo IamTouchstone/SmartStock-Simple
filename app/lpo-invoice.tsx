@@ -9,6 +9,7 @@ import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import { getLpoById, changeLpoStatus, Lpo } from '../services/lpoService';
+import ShareDocumentModal from '../components/ShareDocumentModal';
 
 export default function LpoInvoiceScreen() {
   const router = useRouter();
@@ -28,6 +29,7 @@ export default function LpoInvoiceScreen() {
   const [invoiceNote, setInvoiceNote] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('');
   const [paymentReference, setPaymentReference] = useState('');
+  const [showShareDoc, setShowShareDoc] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -218,9 +220,30 @@ export default function LpoInvoiceScreen() {
             {saving ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryText}>Save Invoice to LPO (Delivered → Invoiced)</Text>}
           </TouchableOpacity>
         ) : null}
+        <TouchableOpacity onPress={() => setShowShareDoc(true)} style={[styles.primaryBtn, { backgroundColor: '#F59E0B', marginTop: 10 }]}>
+          <Text style={[styles.primaryText, { color: '#0B3B2E' }]}>Send {isReceipt ? 'Receipt' : 'Invoice'} via SmartStock / WhatsApp / SMS / Email</Text>
+        </TouchableOpacity>
         <TouchableOpacity onPress={handleShareText} style={[styles.primaryBtn, { backgroundColor: '#1E3A30', marginTop: 10, borderWidth: 1, borderColor: '#2A4A3E' }]}><Text style={styles.primaryText}>Share as Text (WhatsApp)</Text></TouchableOpacity>
         <Text style={styles.hint}>Supplier generates Invoice after Delivered. Buyer generates Receipt after Paid. Both are PDFs you can send on WhatsApp.</Text>
       </ScrollView>
+      <ShareDocumentModal
+        visible={showShareDoc}
+        onClose={() => setShowShareDoc(false)}
+        docType={isReceipt ? 'Receipt' : 'Invoice'}
+        invoiceId={invoiceNumber}
+        orderId={lpo.lpoNumber}
+        amount={lpo.grandTotal}
+        currencySymbol={lpo.currencySymbol}
+        defaultRecipientName={isReceipt ? supplierName : lpo.buyerName}
+        defaultRecipientPhone={isReceipt ? supplierPhone : lpo.buyerPhone}
+        defaultRecipientEmail={isReceipt ? supplierEmail : lpo.buyerEmail}
+        defaultNote={invoiceNote || `${isReceipt ? 'Receipt' : 'Invoice'} ${invoiceNumber} for ${lpo.lpoNumber}`}
+        generatedPdfLabel={`Use ${isReceipt ? 'Receipt' : 'Invoice'} PDF (${invoiceNumber})`}
+        onGeneratePdfUri={async () => {
+          const { uri } = await Print.printToFileAsync({ html: buildInvoiceHtml() });
+          return { uri, fileName: `${invoiceNumber || lpo.lpoNumber}.pdf` };
+        }}
+      />
     </View>
   );
 }

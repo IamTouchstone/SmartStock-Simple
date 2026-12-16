@@ -1,11 +1,13 @@
 import { Stack, useRouter, useSegments } from 'expo-router';
 import { useEffect, useState, useRef } from 'react';
 import * as SplashScreen from 'expo-splash-screen';
+import * as Notifications from 'expo-notifications';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { onAuthStateChanged } from 'firebase/auth';
 import app, { auth } from '../firebaseConfig';
 import { startAutoSync, stopAutoSync } from '../services/syncService';
+import { registerPushToken, parseNotificationRoute } from '../services/inventoryService';
 import OnboardingWalkthrough from '../components/OnboardingWalkthrough';
 
 export default function RootLayout() {
@@ -61,25 +63,52 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (isLoggedIn === null) return;
-    const currentRoute = segments[0] || 'index';
+    const currentRoute = String(segments[0] || 'index');
+    const isPublicRoute = currentRoute === 'share' || currentRoute.startsWith('share/') || currentRoute === 'lpo-public';
     const isAuthRoute = currentRoute === 'phone-login' || currentRoute === 'register';
 
     console.log(`[RootLayout] Routing check: route=${currentRoute}, loggedIn=${isLoggedIn}`);
 
-    if (!isLoggedIn && !isAuthRoute) {
+    if (!isLoggedIn && !isAuthRoute && !isPublicRoute) {
       stopAutoSync();
       router.replace('/phone-login');
     } else if (isLoggedIn) {
       startAutoSync();
+      registerPushToken().catch(() => {});
       if (isAuthRoute || currentRoute === 'index') {
         router.replace('/dashboard');
       }
     }
   }, [isLoggedIn, segments]);
 
-  const currentRoute = segments[0] || 'index';
+  useEffect(() => {
+    const navigateFromNotification = (response: Notifications.NotificationResponse | null | undefined) => {
+      const data = response?.notification?.request?.content?.data;
+      if (!data) return;
+      const target = parseNotificationRoute(data);
+      if (target.params) {
+        router.push({ pathname: target.pathname as any, params: target.params });
+      } else {
+        router.push(target.pathname as any);
+      }
+    };
+
+    Notifications.getLastNotificationResponseAsync()
+      .then((res) => { if (res) navigateFromNotification(res); })
+      .catch(() => {});
+
+    const sub = Notifications.addNotificationResponseReceivedListener((res) => {
+      navigateFromNotification(res);
+    });
+    return () => {
+      sub.remove();
+    };
+  }, [router]);
+
+  const currentRoute = String(segments[0] || 'index');
   const isAuthRoute = currentRoute === 'phone-login' || currentRoute === 'register';
-  const canShowOnboarding = isLoggedIn === true && !isAuthRoute && currentRoute !== 'index';
+  const isPublicRoute = currentRoute === 'share' || currentRoute.startsWith('share/') || currentRoute === 'lpo-public';
+  const canShowOnboarding = isLoggedIn === true && !isAuthRoute && !isPublicRoute && currentRoute !== 'index';
 
   return (
     <SafeAreaProvider>
@@ -89,6 +118,10 @@ export default function RootLayout() {
         <Stack.Screen name="phone-login" />
         <Stack.Screen name="register" />
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="notifications" />
+        <Stack.Screen name="notification-settings" />
+        <Stack.Screen name="shared-files" />
+        <Stack.Screen name="share/[token]" />
       </Stack>
       <OnboardingWalkthrough
         isLoggedIn={canShowOnboarding}

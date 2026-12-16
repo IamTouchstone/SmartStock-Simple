@@ -1,6 +1,6 @@
 // services/visionExpiryService.ts - Expo Go compatible, NO native build
 // Uses Vercel AI Vision (Groq -> Gemini). NEVER fakes a date - returns null if not clearly readable.
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import { parseExpiryFromText } from './expiryParser';
 import { getAuthSession } from './inventoryService';
