@@ -1,5 +1,5 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState, KeyboardAvoidingView, Platform, Keyboard } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, Pressable, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState, KeyboardAvoidingView, Platform, Keyboard } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import { CameraView, useCameraPermissions } from 'expo-camera';
@@ -12,6 +12,8 @@ import {
   speakText,
   stopSpeaking,
   formatTextForSpeech,
+  getCurrentSpokenChunk,
+  SilenceStepResult,
   VoiceSessionState,
   shouldTriggerBargeIn,
   trimConversationHistory,
@@ -170,6 +172,9 @@ export default function AgentScreen() {
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [voiceFallbackBanner, setVoiceFallbackBanner] = useState<string | null>(null);
   const [audioLevel, setAudioLevel] = useState(0);
+  const [vadPaused, setVadPaused] = useState(false);
+  const [vadSpeechDetected, setVadSpeechDetected] = useState(false);
+  const [holdToTalkActive, setHoldToTalkActive] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
   const [showAgentTip, setShowAgentTip] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState('');
@@ -217,6 +222,12 @@ export default function AgentScreen() {
   const legacyStopInFlightRef = useRef(false);
   const legacyStartInFlightRef = useRef(false);
   const listeningRef = useRef(false);
+  const holdToTalkActiveRef = useRef(false);
+  const speakingStartedAtRef = useRef<number>(0);
+  const currentTtsChunkRef = useRef<string>('');
+  const bargeInSpeechStartRef = useRef<number | null>(null);
+  const nativeSpeechStartedAtRef = useRef<number | null>(null);
+  const nativePauseHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startVoiceSessionRef = useRef<(() => Promise<void>) | null>(null);
   const startLegacyListeningRef = useRef<(() => Promise<void>) | null>(null);
   const showAgentTipRef = useRef(false);
@@ -276,6 +287,10 @@ export default function AgentScreen() {
       clearTimeout(interruptedTimerRef.current);
       interruptedTimerRef.current = null;
     }
+    if (nativePauseHintTimerRef.current) {
+      clearTimeout(nativePauseHintTimerRef.current);
+      nativePauseHintTimerRef.current = null;
+    }
   }, []);
 
   const speak = useCallback((t: string, preformattedSpeech?: string) => {
@@ -283,31 +298,52 @@ export default function AgentScreen() {
     const toSpeak = preformattedSpeech ? formatTextForSpeech(preformattedSpeech) : formatTextForSpeech(t);
     if (!toSpeak) return;
     assistantSpokenTextRef.current = toSpeak;
+    speakingStartedAtRef.current = Date.now();
+    currentTtsChunkRef.current = '';
+    bargeInSpeechStartRef.current = null;
+    setVadPaused(false);
     setVoiceStateSafe('speaking');
     speakText(toSpeak, {
       language: 'en',
       rate: 0.95,
       alreadyFormatted: true,
+      onStart: () => {
+        speakingStartedAtRef.current = Date.now();
+      },
+      onChunkStart: (chunk) => {
+        currentTtsChunkRef.current = chunk;
+      },
       onDone: () => {
         assistantSpokenTextRef.current = '';
+        speakingStartedAtRef.current = 0;
+        currentTtsChunkRef.current = '';
+        bargeInSpeechStartRef.current = null;
         if (voiceStateRef.current === 'speaking') {
           setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
         }
       },
       onStopped: () => {
         assistantSpokenTextRef.current = '';
+        speakingStartedAtRef.current = 0;
+        currentTtsChunkRef.current = '';
+        bargeInSpeechStartRef.current = null;
         if (voiceStateRef.current === 'speaking') {
           setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
         }
       },
       onError: () => {
         assistantSpokenTextRef.current = '';
+        speakingStartedAtRef.current = 0;
+        currentTtsChunkRef.current = '';
+        bargeInSpeechStartRef.current = null;
         if (voiceStateRef.current === 'speaking') {
           setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
         }
       },
     }).catch(() => {
       assistantSpokenTextRef.current = '';
+      speakingStartedAtRef.current = 0;
+      currentTtsChunkRef.current = '';
     });
   }, [muted, setVoiceStateSafe]);
 
@@ -333,6 +369,12 @@ export default function AgentScreen() {
     // a + c) Stop TTS and clear pending chunk queue immediately (<10ms, non-blocking)
     stopSpeaking();
     assistantSpokenTextRef.current = '';
+    speakingStartedAtRef.current = 0;
+    currentTtsChunkRef.current = '';
+    bargeInSpeechStartRef.current = null;
+    nativeSpeechStartedAtRef.current = null;
+    setVadPaused(false);
+    setVadSpeechDetected(false);
     // b) Abort any in-flight /api/agent request and invalidate activeRequestIdRef
     if (activeAbortControllerRef.current) {
       try { activeAbortControllerRef.current.abort(); } catch {}
@@ -475,59 +517,107 @@ export default function AgentScreen() {
   }, [clearVoiceTimers, scheduleRecognitionRestart, setVoiceStateSafe]);
 
   useSpeechRecognitionEvent('volumechange', (ev) => {
-    lastVolumeRef.current = ev?.value;
+    const vol = typeof ev?.value === 'number' ? ev.value : undefined;
+    lastVolumeRef.current = vol;
+    if (voiceStateRef.current === 'speaking') {
+      if (vol !== undefined && vol >= 1.2) {
+        if (bargeInSpeechStartRef.current === null) {
+          bargeInSpeechStartRef.current = Date.now();
+        }
+      } else if (vol !== undefined && vol < 0.4) {
+        bargeInSpeechStartRef.current = null;
+      }
+    }
   });
 
   useSpeechRecognitionEvent('result', (ev) => {
     if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
-    const transcript = String(ev?.results?.[0]?.transcript || '').trim();
+    const primary = ev?.results?.[0];
+    const transcript = String(primary?.transcript || '').trim();
+    const resultConfidence = typeof primary?.confidence === 'number' ? primary.confidence : undefined;
     const isFinal = !!ev?.isFinal;
     if (!transcript) return;
 
-    // Immediate barge-in check while assistant is speaking or thinking
+    // Immediate barge-in check while assistant is speaking or thinking (road-noise gated)
     if (voiceStateRef.current === 'speaking' || voiceStateRef.current === 'processing') {
+      const vol = lastVolumeRef.current ?? 0;
+      const speechDurationMs = bargeInSpeechStartRef.current ? Date.now() - bargeInSpeechStartRef.current : 0;
+      const vadConfirmed =
+        (resultConfidence === undefined || resultConfidence >= 0.6) &&
+        (vol >= 1.0 || (isFinal && (resultConfidence ?? 0.7) >= 0.6));
       const bargeIn = shouldTriggerBargeIn({
         transcript,
         assistantSpokenText: assistantSpokenTextRef.current,
+        currentTtsChunk: currentTtsChunkRef.current || getCurrentSpokenChunk(),
         isAssistantSpeaking: voiceStateRef.current === 'speaking',
         isAssistantProcessing: voiceStateRef.current === 'processing',
         volume: lastVolumeRef.current,
         isFinal,
+        vadConfirmed,
+        speechDurationMs,
+        confidence: resultConfidence ?? (vadConfirmed ? 0.7 : 0),
+        speakingStartedAt: speakingStartedAtRef.current || undefined,
       });
       if (!bargeIn) return;
       interruptAssistant();
     }
 
     setVoiceError(null);
+    if (nativeSpeechStartedAtRef.current === null) {
+      nativeSpeechStartedAtRef.current = Date.now();
+    }
+    setVadPaused(false);
+    setVadSpeechDetected(true);
     interimTranscriptRef.current = transcript;
     setLiveTranscript(transcript);
     if (silenceCommitTimerRef.current) clearTimeout(silenceCommitTimerRef.current);
+    if (nativePauseHintTimerRef.current) clearTimeout(nativePauseHintTimerRef.current);
 
     if (isFinal) {
+      nativeSpeechStartedAtRef.current = null;
+      setVadPaused(false);
       interimTranscriptRef.current = '';
       setLiveTranscript('');
       handleSend(transcript, { isVoiceTurn: true });
     } else {
+      nativePauseHintTimerRef.current = setTimeout(() => {
+        const elapsedSpeech = nativeSpeechStartedAtRef.current ? Date.now() - nativeSpeechStartedAtRef.current : 0;
+        if (elapsedSpeech >= 1000 && voiceSessionActiveRef.current && !voiceMutedRef.current) {
+          setVadPaused(true);
+        }
+      }, 350);
       silenceCommitTimerRef.current = setTimeout(() => {
         const pending = interimTranscriptRef.current.trim();
         if (!pending || !voiceSessionActiveRef.current || voiceMutedRef.current) return;
+        const elapsedSpeech = nativeSpeechStartedAtRef.current ? Date.now() - nativeSpeechStartedAtRef.current : 0;
+        if (elapsedSpeech < 1000 && pending.split(/\s+/).length < 2) {
+          return;
+        }
+        nativeSpeechStartedAtRef.current = null;
+        setVadPaused(false);
         interimTranscriptRef.current = '';
         setLiveTranscript('');
         handleSend(pending, { isVoiceTurn: true });
-      }, 1150);
+      }, 800);
     }
   });
 
   useSpeechRecognitionEvent('speechend', () => {
     if (!voiceSessionActiveRef.current || voiceMutedRef.current) return;
     if (silenceCommitTimerRef.current) clearTimeout(silenceCommitTimerRef.current);
+    const elapsedSpeech = nativeSpeechStartedAtRef.current ? Date.now() - nativeSpeechStartedAtRef.current : 0;
+    if (elapsedSpeech >= 1000) {
+      setVadPaused(true);
+    }
     silenceCommitTimerRef.current = setTimeout(() => {
       const pending = interimTranscriptRef.current.trim();
       if (!pending || !voiceSessionActiveRef.current || voiceMutedRef.current) return;
+      nativeSpeechStartedAtRef.current = null;
+      setVadPaused(false);
       interimTranscriptRef.current = '';
       setLiveTranscript('');
       handleSend(pending, { isVoiceTurn: true });
-    }, 350);
+    }, 800);
   });
 
   useSpeechRecognitionEvent('error', (ev) => {
@@ -621,13 +711,30 @@ export default function AgentScreen() {
     setPendingApprovalName(''); setPendingReceiverName(''); setPendingReceiverBranch('Main Warehouse');
   };
 
-  const finishLegacyRecording = useCallback(async () => {
+  const finishLegacyRecording = useCallback(async (opts?: { forceTranscribe?: boolean; reason?: 'silence' | 'fallback_timeout'; vadConfirmedSpeech?: boolean }) => {
     if (legacyStopInFlightRef.current) return;
     legacyStopInFlightRef.current = true;
     stopSilenceMonitor();
     listeningRef.current = false;
+    holdToTalkActiveRef.current = false;
+    setHoldToTalkActive(false);
     setListening(false);
+    setVadPaused(false);
+    setVadSpeechDetected(false);
+
+    // Do NOT send pure road noise / wind / horn timeout recordings to Whisper unless user triggered manually
+    if (opts?.reason === 'fallback_timeout' && !opts?.vadConfirmedSpeech && !opts?.forceTranscribe) {
+      await cancelRecording();
+      setVoiceFallbackBanner('No clear speech detected over noise — tap mic or Hold to Talk');
+      if (voiceStateRef.current === 'listening') {
+        setVoiceStateSafe('idle');
+      }
+      legacyStopInFlightRef.current = false;
+      return;
+    }
+
     setVoiceFallbackBanner(null);
+    setVoiceStateSafe('processing');
     setChatLoading(true);
     try {
       const uri = await stopRecording();
@@ -650,10 +757,13 @@ export default function AgentScreen() {
     } finally {
       legacyStopInFlightRef.current = false;
       setChatLoading(false);
+      if (voiceStateRef.current === 'processing') {
+        setVoiceStateSafe(voiceSessionActiveRef.current ? (voiceMutedRef.current ? 'muted' : 'listening') : 'idle');
+      }
     }
-  }, [addMsg, stopSilenceMonitor]);
+  }, [addMsg, setVoiceStateSafe, stopSilenceMonitor]);
 
-  const beginLegacyListening = useCallback(async () => {
+  const beginLegacyListening = useCallback(async (opts?: { bypassVad?: boolean }) => {
     if (listeningRef.current || legacyStartInFlightRef.current) return;
     legacyStartInFlightRef.current = true;
     if (isCurrentlySpeaking()) {
@@ -661,24 +771,42 @@ export default function AgentScreen() {
     }
     try {
       legacyStopInFlightRef.current = false;
+      setVadPaused(false);
+      setVadSpeechDetected(false);
       await startRecording();
       listeningRef.current = true;
       setListening(true);
-      setVoiceFallbackBanner('Listening... (auto-stop when you pause)');
+      setVoiceFallbackBanner(
+        opts?.bypassVad
+          ? 'Listening (Hold to Talk — release to send)'
+          : 'Listening... (auto-stop when you pause)'
+      );
       if (voiceStateRef.current !== 'interrupted') {
         setVoiceStateSafe('listening');
       }
       stopSilenceMonitor();
-      silenceMonitorStopRef.current = startRecordingSilenceMonitor({
-        isBlocked: () => isCurrentlySpeaking() || voiceSessionActiveRef.current,
-        onLevel: (level) => setAudioLevel(level),
-        onAutoStop: () => {
-          finishLegacyRecording();
-        },
-      });
+      if (!opts?.bypassVad) {
+        silenceMonitorStopRef.current = startRecordingSilenceMonitor({
+          isBlocked: () => holdToTalkActiveRef.current || isCurrentlySpeaking() || voiceSessionActiveRef.current,
+          onLevel: (level, speechDetected, vadStatus?: SilenceStepResult) => {
+            setAudioLevel(level);
+            setVadSpeechDetected(speechDetected);
+            setVadPaused(Boolean(vadStatus?.isPaused));
+          },
+          onAutoStop: (reason, vadStatus) => {
+            finishLegacyRecording({
+              reason,
+              vadConfirmedSpeech: Boolean(vadStatus?.vadConfirmedSpeech),
+            });
+          },
+        });
+      }
     } catch (e: any) {
       listeningRef.current = false;
+      holdToTalkActiveRef.current = false;
+      setHoldToTalkActive(false);
       setListening(false);
+      setVadPaused(false);
       stopSilenceMonitor();
       Alert.alert('Mic not available', String(e?.message || 'Please type instead.'));
     } finally {
@@ -688,11 +816,35 @@ export default function AgentScreen() {
 
   const startListeningLegacy = useCallback(async () => {
     if (listeningRef.current) {
-      await finishLegacyRecording();
+      await finishLegacyRecording({ forceTranscribe: true });
       return;
     }
     await beginLegacyListening();
   }, [beginLegacyListening, finishLegacyRecording]);
+
+  const handleHoldToTalkIn = useCallback(async () => {
+    if (showAgentTipRef.current) {
+      await dismissAgentTip();
+    }
+    if (voiceStateRef.current === 'speaking' || isCurrentlySpeaking()) {
+      interruptAssistant({ autoListen: false });
+    }
+    if (voiceSessionActiveRef.current) {
+      await endVoiceSession();
+    }
+    holdToTalkActiveRef.current = true;
+    setHoldToTalkActive(true);
+    await beginLegacyListening({ bypassVad: true });
+  }, [beginLegacyListening, dismissAgentTip, endVoiceSession, interruptAssistant]);
+
+  const handleHoldToTalkOut = useCallback(async () => {
+    if (!holdToTalkActiveRef.current) return;
+    holdToTalkActiveRef.current = false;
+    setHoldToTalkActive(false);
+    if (listeningRef.current) {
+      await finishLegacyRecording({ forceTranscribe: true });
+    }
+  }, [finishLegacyRecording]);
 
   useEffect(() => {
     startVoiceSessionRef.current = startVoiceSession;
@@ -1228,12 +1380,12 @@ Rules:
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <View style={[
                 styles.voiceDot,
-                voiceState === 'listening' && { backgroundColor: '#10B981' },
+                voiceState === 'listening' && { backgroundColor: vadPaused ? '#F59E0B' : '#10B981' },
                 voiceState === 'muted' && { backgroundColor: '#8AA99B' },
                 voiceState === 'error' && { backgroundColor: '#EF4444' },
               ]} />
               <Text style={styles.voiceStateText}>
-                {voiceState === 'listening' ? 'Listening...' :
+                {voiceState === 'listening' ? (vadPaused ? 'You paused...' : 'Listening...') :
                  voiceState === 'muted' ? 'Mic Muted' :
                  voiceState === 'error' ? (voiceError || 'Connection error') : 'Voice Ready'}
               </Text>
@@ -1258,9 +1410,9 @@ Rules:
               style={styles.voicePillCollapsed}
               activeOpacity={0.8}
             >
-              <View style={[styles.voiceDot, { backgroundColor: listening ? '#10B981' : '#F59E0B' }]} />
+              <View style={[styles.voiceDot, { backgroundColor: listening ? (vadPaused ? '#F59E0B' : '#10B981') : '#F59E0B' }]} />
               <Text style={styles.voicePillCollapsedText} numberOfLines={1}>
-                {listening ? 'Listening... (auto-stop)' : 'Tap-to-talk'}
+                {holdToTalkActive ? 'Hold to Talk' : vadPaused ? 'You paused...' : listening ? 'Listening... (auto-stop)' : 'Tap-to-talk'}
               </Text>
               <Text style={styles.voicePillCollapsedAction}>{listening ? 'Stop' : 'Record'}</Text>
             </TouchableOpacity>
@@ -1272,7 +1424,13 @@ Rules:
                 style={[
                   styles.voiceDot,
                   {
-                    backgroundColor: listening ? (audioLevel > 0.2 ? '#10B981' : '#EF4444') : '#F59E0B',
+                    backgroundColor: holdToTalkActive
+                      ? '#F59E0B'
+                      : vadPaused
+                      ? '#F59E0B'
+                      : listening
+                      ? (vadSpeechDetected || audioLevel > 0.2 ? '#10B981' : '#EF4444')
+                      : '#F59E0B',
                     transform: [{ scale: listening ? 1 + audioLevel * 0.45 : 1 }],
                   },
                 ]}
@@ -1291,7 +1449,11 @@ Rules:
                 </View>
               ) : null}
               <Text style={[styles.voiceStateText, { flex: 1 }]} numberOfLines={2}>
-                {listening
+                {holdToTalkActive
+                  ? 'Listening (Hold to Talk — release to send)'
+                  : vadPaused
+                  ? 'You paused...'
+                  : listening
                   ? 'Listening... (auto-stop when you pause)'
                   : voiceFallbackBanner}
               </Text>
@@ -1398,6 +1560,27 @@ Rules:
           <Text style={{ color: '#FDF6E9', fontSize: 11, fontWeight: '600' }}>Expiring Soon</Text>
         </TouchableOpacity>
       </View>
+      {!keyboardVisible ? (
+        <View style={styles.holdToTalkRow}>
+          <Pressable
+            onPressIn={handleHoldToTalkIn}
+            onPressOut={handleHoldToTalkOut}
+            style={({ pressed }) => [
+              styles.holdToTalkBtn,
+              (pressed || holdToTalkActive) && styles.holdToTalkBtnActive,
+            ]}
+          >
+            <Ionicons
+              name={holdToTalkActive ? 'radio-button-on' : 'mic'}
+              size={16}
+              color={holdToTalkActive ? '#0B3B2E' : '#FDF6E9'}
+            />
+            <Text style={[styles.holdToTalkText, holdToTalkActive && { color: '#0B3B2E' }]}>
+              {holdToTalkActive ? 'Release to Send...' : 'Hold to Talk (for noisy road)'}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
       <View style={[styles.inputBar, keyboardVisible && { paddingBottom: 10 }]}>
         <TouchableOpacity onPress={() => pickImageFromGallery(false)} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={() => pickImageFromCamera(false)} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
@@ -1603,11 +1786,15 @@ const styles = StyleSheet.create({
   userBubble: { backgroundColor: '#0B3B2E', alignSelf: 'flex-end', borderWidth: 1, borderColor: '#2A4A3E' },
   bubbleText: { color: '#FDF6E9', fontSize: 14, lineHeight: 20 },
   inputBar: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 12, backgroundColor: '#0B3B2E', paddingBottom: 28 },
+  holdToTalkRow: { paddingHorizontal: 12, paddingTop: 2, paddingBottom: 6, backgroundColor: '#0F241D' },
+  holdToTalkBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#134E3D', borderWidth: 1, borderColor: '#10B981', borderRadius: 20, paddingVertical: 9, paddingHorizontal: 16, minHeight: 40 },
+  holdToTalkBtnActive: { backgroundColor: '#F59E0B', borderColor: '#FDE68A' },
+  holdToTalkText: { color: '#FDF6E9', fontSize: 13, fontWeight: '800' },
   iconBtn: { backgroundColor: '#1E3A30', width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   scanBtn: { backgroundColor: '#FDF6E9', width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center', flexShrink: 0 },
   input: { flex: 1, flexShrink: 1, minWidth: 0, maxHeight: 100, backgroundColor: '#1E3A30', color: '#fff', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 20 },
   sendBtn: { backgroundColor: '#1E3A30', width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
-  agentTipWrap: { position: 'absolute', bottom: 126, left: 12, right: 12, zIndex: 20, alignItems: 'flex-start' },
+  agentTipWrap: { position: 'absolute', bottom: 168, left: 12, right: 12, zIndex: 20, alignItems: 'flex-start' },
   agentTipPill: { maxWidth: '90%', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#10B981', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 8, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.3, shadowRadius: 6, elevation: 6 },
   agentTipText: { flex: 1, color: '#FFFFFF', fontSize: 12, fontWeight: '600', lineHeight: 16 },
   agentTipGotItBtn: { backgroundColor: '#10B981', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 10 },

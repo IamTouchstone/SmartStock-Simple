@@ -611,26 +611,28 @@ test('Follow-up Fix 1: Expo Go missing ExpoSpeechRecognition never crashes voice
   assert.equal(await expoGoVoice.requestSpeechRecognitionPermissions(), true);
 });
 
-test('Fix 2: createSilenceAutoStopTracker detects 2.5s pause after speech and falls back to 8s timeout when metering is unavailable', () => {
+test('Fix 2: createSilenceAutoStopTracker respects configured silence pause after speech and falls back when metering is unavailable', () => {
   const voiceSvc = createVoiceSvc();
 
-  // 1. Speech detected for >1s, then 2.5s of silence -> auto-stops
-  const tracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
+  // 1. Speech detected for >1s, then pause -> waits for configured silenceDurationMs before auto-stop
+  const tracker = voiceSvc.createSilenceAutoStopTracker({ silenceDurationMs: 2500, noSpeechFallbackMs: 8000 }, 0);
   assert.equal(tracker.step(-55, 200).shouldStop, false); // ambient silence before speech
-  assert.equal(tracker.step(-20, 400).speechDetected, true); // speech starts
-  assert.equal(tracker.step(-18, 1600).shouldStop, false); // active speech at 1.6s
+  assert.equal(tracker.step(-20, 400).isSpeechFrame, true); // speech candidate starts
+  assert.equal(tracker.step(-18, 900).vadConfirmedSpeech, true); // sustained >400ms confirms speech
+  assert.equal(tracker.step(-19, 1600).shouldStop, false); // active speech at 1.6s
   assert.equal(tracker.step(-55, 3000).shouldStop, false); // 1.4s pause - not yet 2.5s
   const stopRes = tracker.step(-55, 4150); // 2.55s pause after 1.2s+ speech
   assert.equal(stopRes.shouldStop, true);
   assert.equal(stopRes.reason, 'silence');
 
   // 2. Continuous speech past 8s does NOT prematurely trigger fallback timeout
-  const longTracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
-  assert.equal(longTracker.step(-22, 500).speechDetected, true);
+  const longTracker = voiceSvc.createSilenceAutoStopTracker({ noSpeechFallbackMs: 8000 }, 0);
+  assert.equal(longTracker.step(-22, 500).isSpeechFrame, true);
+  assert.equal(longTracker.step(-20, 1000).vadConfirmedSpeech, true);
   assert.equal(longTracker.step(-20, 8500).shouldStop, false);
 
   // 3. No metering available -> 8s fallback timeout triggers
-  const noMeterTracker = voiceSvc.createSilenceAutoStopTracker({}, 0);
+  const noMeterTracker = voiceSvc.createSilenceAutoStopTracker({ noSpeechFallbackMs: 8000 }, 0);
   assert.equal(noMeterTracker.step(undefined, 7500).shouldStop, false);
   const fallbackRes = noMeterTracker.step(undefined, 8000);
   assert.equal(fallbackRes.shouldStop, true);
@@ -700,4 +702,146 @@ test('Fix 3: stopSpeaking clears pending speech queue immediately and agent.tsx 
   assert.equal(agentSrc.includes('interruptAssistant({ autoListen: false })'), true);
   assert.equal(agentSrc.includes('interruptAssistant({ autoListen: true })'), true);
   assert.equal(agentSrc.includes('listeningRef.current || legacyStartInFlightRef.current'), true);
+});
+
+function synthWaveFrame(freqsAndAmps, sampleRate = 16000, durationMs = 100, offsetPhase = 0) {
+  const n = Math.round((sampleRate * durationMs) / 1000);
+  const buf = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sampleRate;
+    let v = 0;
+    for (const [freq, amp] of freqsAndAmps) {
+      v += amp * Math.sin(2 * Math.PI * freq * t + offsetPhase);
+    }
+    buf[i] = v;
+  }
+  return buf;
+}
+
+test('v1.1.7 Busy-Road Voice: PCM DSP VAD rejects road rumble/horns, detects human voice >400ms, turns end at 800ms pause, barge-in is gated, and Hold-to-Talk is wired', () => {
+  const voiceSvc = createVoiceSvc();
+  assert.equal(voiceSvc.VOICE_RECORDING_OPTIONS.sampleRate, 16000);
+  assert.equal(voiceSvc.VOICE_RECORDING_OPTIONS.numberOfChannels, 1);
+  assert.equal(voiceSvc.VOICE_RECORDING_OPTIONS.android.audioSource, 'voice_communication');
+
+  // 1. Sub-300Hz wind / traffic rumble is REJECTED by analyzePcmFrame
+  const roadRumbleFrame = synthWaveFrame([[110, 0.25], [180, 0.18]], 16000, 100);
+  const rumbleRes = voiceSvc.analyzePcmFrame(roadRumbleFrame, 16000, -48);
+  assert.equal(rumbleRes.isSpeechCandidate, false);
+  assert.equal(rumbleRes.classification, 'wind_or_rumble');
+
+  // 2. Single-tone car horn (narrowband 750Hz) is REJECTED as tonal_horn
+  const hornFrame = synthWaveFrame([[750, 0.4]], 16000, 100);
+  const hornRes = voiceSvc.analyzePcmFrame(hornFrame, 16000, -48);
+  assert.equal(hornRes.isSpeechCandidate, false);
+  assert.equal(hornRes.classification, 'tonal_horn');
+
+  // 3. Multi-formant human voice over low traffic rumble is ACCEPTED
+  const humanVoiceFrame = synthWaveFrame(
+    [[140, 0.04], [500, 0.22], [1400, 0.18], [2400, 0.12]],
+    16000,
+    100
+  );
+  const speechRes = voiceSvc.analyzePcmFrame(humanVoiceFrame, 16000, -45);
+  assert.equal(speechRes.isSpeechCandidate, true);
+  assert.equal(speechRes.classification, 'speech');
+  assert.ok(speechRes.confidence >= 0.5);
+
+  // 4. Turn detection: wind + horn never trigger confirmed speech or silence auto-stop;
+  // real human voice >= 1.0s pauses at 350ms ("You paused...") and stops at 800ms
+  const vad = voiceSvc.createRoadNoiseAdaptiveVAD({}, 0);
+  for (let t = 100; t <= 900; t += 100) {
+    const r = vad.stepPcm(t === 500 ? hornFrame : roadRumbleFrame, 16000, t);
+    assert.equal(r.vadConfirmedSpeech, false);
+    assert.equal(r.shouldStop, false);
+  }
+  // Short 300ms speech burst (<400ms onset) is NOT confirmed speech
+  assert.equal(vad.stepPcm(humanVoiceFrame, 16000, 1000).vadConfirmedSpeech, false);
+  assert.equal(vad.stepPcm(humanVoiceFrame, 16000, 1200).vadConfirmedSpeech, false);
+  // Sustained human voice across >= 400ms onset + >= 1.0s duration
+  assert.equal(vad.stepPcm(humanVoiceFrame, 16000, 1450).vadConfirmedSpeech, true);
+  assert.equal(vad.stepPcm(humanVoiceFrame, 16000, 2100).shouldStop, false);
+  // 300ms pause -> does NOT auto-stop
+  const pause300 = vad.stepPcm(roadRumbleFrame, 16000, 2400);
+  assert.equal(pause300.shouldStop, false);
+  // 450ms pause -> enters "You paused..." hint without stopping
+  const pause450 = vad.stepPcm(roadRumbleFrame, 16000, 2550);
+  assert.equal(pause450.isPaused, true);
+  assert.equal(pause450.shouldStop, false);
+  // 800ms pause after >= 1.0s real voice -> auto-stops turn
+  const pause800 = vad.stepPcm(roadRumbleFrame, 16000, 2900);
+  assert.equal(pause800.shouldStop, true);
+  assert.equal(pause800.reason, 'silence');
+
+  // 5. Barge-in strict gating: grace period (1.0s), VAD gate even on "wait", confidence >= 0.6, duration >= 800ms, echo < 80%
+  const ttsChunk = 'Your low stock list has Milo, Cway Water, and Peak Milk.';
+  assert.equal(voiceSvc.shouldTriggerBargeIn({
+    transcript: 'Wait stop',
+    assistantSpokenText: ttsChunk,
+    currentTtsChunk: ttsChunk,
+    isAssistantSpeaking: true,
+    isAssistantProcessing: false,
+    vadConfirmed: true,
+    confidence: 0.9,
+    speakingStartedAt: 1000,
+    now: 1500, // inside 1.0s grace period -> reject
+  }), false);
+
+  assert.equal(voiceSvc.shouldTriggerBargeIn({
+    transcript: 'Wait',
+    assistantSpokenText: ttsChunk,
+    currentTtsChunk: ttsChunk,
+    isAssistantSpeaking: true,
+    isAssistantProcessing: false,
+    vadConfirmed: false, // road noise false positive -> REJECT even on "wait"
+    confidence: 0.9,
+    speakingStartedAt: 1000,
+    now: 3000,
+  }), false);
+
+  assert.equal(voiceSvc.shouldTriggerBargeIn({
+    transcript: 'Check my bread stock now',
+    assistantSpokenText: ttsChunk,
+    currentTtsChunk: ttsChunk,
+    isAssistantSpeaking: true,
+    isAssistantProcessing: false,
+    vadConfirmed: true,
+    speechDurationMs: 500, // < 800ms -> reject
+    confidence: 0.85,
+    speakingStartedAt: 1000,
+    now: 3000,
+  }), false);
+
+  assert.equal(voiceSvc.shouldTriggerBargeIn({
+    transcript: 'Milo Cway Water Peak Milk', // >= 80% overlap echo -> reject
+    assistantSpokenText: ttsChunk,
+    currentTtsChunk: ttsChunk,
+    isAssistantSpeaking: true,
+    isAssistantProcessing: false,
+    vadConfirmed: true,
+    speechDurationMs: 900,
+    confidence: 0.9,
+    speakingStartedAt: 1000,
+    now: 3000,
+  }), false);
+
+  assert.equal(voiceSvc.shouldTriggerBargeIn({
+    transcript: 'Explain the second item in detail',
+    assistantSpokenText: ttsChunk,
+    currentTtsChunk: ttsChunk,
+    isAssistantSpeaking: true,
+    isAssistantProcessing: false,
+    vadConfirmed: true,
+    speechDurationMs: 900,
+    confidence: 0.8,
+    speakingStartedAt: 1000,
+    now: 3000,
+  }), true);
+
+  // 6. agent.tsx UI wiring for Hold to Talk + You paused...
+  const agentSrc = fs.readFileSync(path.join(__dirname, '../app/(tabs)/agent.tsx'), 'utf8');
+  assert.equal(agentSrc.includes('Hold to Talk (for noisy road)'), true);
+  assert.equal(agentSrc.includes('handleHoldToTalkIn'), true);
+  assert.equal(agentSrc.includes('handleHoldToTalkOut'), true);
+  assert.equal(agentSrc.includes('You paused...'), true);
 });

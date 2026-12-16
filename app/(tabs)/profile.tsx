@@ -221,7 +221,7 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Version</Text>
-            <Text style={styles.infoValue}>1.1.6 (Production Release)</Text>
+            <Text style={styles.infoValue}>1.1.7 (Production Release)</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Database</Text>
@@ -249,7 +249,7 @@ export default function ProfileScreen() {
         >
           <Text style={styles.logoutBtnText}>Sign Out</Text>
         </TouchableOpacity>
-        <Text style={styles.versionFooter}>SmartStock v1.1.6</Text>
+        <Text style={styles.versionFooter}>SmartStock v1.1.7</Text>
       </ScrollView>
     </View>
   );
