@@ -39,6 +39,7 @@
       "favicon": "./assets/images/icon-192.png"
     },
     "plugins": [
+      "./plugins/withAbiSplits.js",
       "expo-router",
       [
         "expo-image-picker",
@@ -64,15 +65,21 @@
         "expo-build-properties",
         {
           "android": {
-            "enableProguardInReleaseBuilds": false,
-            "enableShrinkResourcesInReleaseBuilds": false
+            "enableProguardInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "enableMinifyInReleaseBuilds": true,
+            "enableHermes": true
+          },
+          "ios": {
+            "useFrameworks": "static"
           }
         }
       ],
       "expo-splash-screen",
       "expo-speech-recognition",
       "expo-sqlite",
-      "expo-sharing"
+      "expo-sharing",
+      "expo-audio"
     ],
     "experiments": {
       "typedRoutes": true
