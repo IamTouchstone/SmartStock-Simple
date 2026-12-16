@@ -4,6 +4,9 @@ import { db, auth, storage } from '../firebaseConfig';
 import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
+import * as Notifications from 'expo-notifications';
+import Constants from 'expo-constants';
+import * as ImageManipulator from 'expo-image-manipulator';
 import {
   addToOutbox,
   saveProductsLocal,
@@ -915,4 +918,613 @@ export async function saveCompanySettings(
     }
   }
   return { success: true };
+}
+
+export interface BackendNotificationItem {
+  id: string;
+  org_id: string;
+  branch: string;
+  sku: string;
+  product_name: string;
+  type: 'LOW_STOCK' | 'EXPIRED' | 'EXPIRING_90D' | 'EXPIRING_30D' | 'EXPIRING_7D' | 'EXPIRING_1D' | string;
+  stage: string;
+  dedupeKey: string;
+  qty: number;
+  threshold: number;
+  expiry_date?: string | null;
+  batch_no?: string;
+  status: 'PENDING' | 'SENT' | 'FAILED' | 'RESOLVED' | string;
+  read?: boolean;
+  read_at?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface NotificationPreferences {
+  uid: string;
+  org_id: string;
+  email: boolean;
+  sms: boolean;
+  whatsapp: boolean;
+  push: boolean;
+  sms_opt_in: boolean;
+  whatsapp_opt_in: boolean;
+  low_stock: boolean;
+  expired: boolean;
+  expiring: boolean;
+  updated_at?: string | null;
+}
+
+export interface NotificationPreferencesMeta {
+  email: string;
+  emailVerified: boolean;
+  phone: string;
+  phoneValidE164: boolean;
+  providers: {
+    email: { configured: boolean; missing: string[] };
+    sms: { configured: boolean; missing: string[] };
+    whatsapp: { configured: boolean; missing: string[] };
+    push: { configured: boolean; missing: string[] };
+    allMissing: string[];
+  };
+}
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowBanner: true,
+    shouldShowList: true,
+    shouldPlaySound: true,
+    shouldSetBadge: true,
+  }),
+});
+
+export async function registerPushToken(orgId?: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    if (Platform.OS === 'web') {
+      return { success: false, error: 'PUSH_NOT_SUPPORTED_ON_WEB' };
+    }
+    const { user } = await getAuthSession();
+    const resolvedOrgId = String(orgId || user?.org_id || '').trim().toUpperCase();
+    if (!resolvedOrgId) return { success: false, error: 'NO_ORG' };
+
+    if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync('smartstock-alerts', {
+        name: 'SmartStock Alerts',
+        importance: Notifications.AndroidImportance.HIGH,
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: '#F59E0B',
+      }).catch(() => {});
+    }
+
+    const perm = await Notifications.getPermissionsAsync();
+    let finalStatus = perm.status;
+    if (finalStatus !== 'granted') {
+      const req = await Notifications.requestPermissionsAsync();
+      finalStatus = req.status;
+    }
+    if (finalStatus !== 'granted') {
+      return { success: false, error: 'PUSH_PERMISSION_DENIED' };
+    }
+
+    const projectId =
+      Constants?.expoConfig?.extra?.eas?.projectId ||
+      (Constants as any)?.easConfig?.projectId ||
+      undefined;
+
+    const tokenRes = await Notifications.getExpoPushTokenAsync(
+      projectId ? { projectId } : undefined
+    );
+    const pushToken = String(tokenRes?.data || '').trim();
+    if (!pushToken) {
+      return { success: false, error: 'EMPTY_PUSH_TOKEN' };
+    }
+
+    await postToBackend('/api/notifications/register-token', {
+      org_id: resolvedOrgId,
+      token: pushToken,
+      platform: Platform.OS,
+    });
+    return { success: true };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'PUSH_REGISTRATION_FAILED' };
+  }
+}
+
+export async function getNotifications(
+  orgId: string,
+  filters?: { type?: string; status?: string; limit?: number }
+): Promise<{ success: boolean; notifications: BackendNotificationItem[]; error?: string }> {
+  try {
+    const data = await postToBackend('/api/notifications/list', {
+      org_id: orgId,
+      ...(filters || {}),
+    });
+    return {
+      success: true,
+      notifications: Array.isArray(data?.notifications) ? data.notifications : [],
+    };
+  } catch (e: any) {
+    return { success: false, notifications: [], error: e?.message || 'Failed to load notifications.' };
+  }
+}
+
+export async function markNotificationRead(
+  orgId: string,
+  opts: { notificationId?: string; markAll?: boolean }
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const data = await postToBackend('/api/notifications/mark-read', {
+      org_id: orgId,
+      ...opts,
+    });
+    return { success: !!(data?.ok || data?.success), error: data?.error };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Failed to mark notification read.' };
+  }
+}
+
+export async function getNotificationPreferences(orgId: string): Promise<{
+  success: boolean;
+  preferences?: NotificationPreferences;
+  meta?: NotificationPreferencesMeta;
+  error?: string;
+}> {
+  try {
+    const data = await postToBackend('/api/notifications/preferences/get', { org_id: orgId });
+    return {
+      success: true,
+      preferences: data?.preferences,
+      meta: data?.meta,
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Failed to load notification preferences.' };
+  }
+}
+
+export async function saveNotificationPreferences(
+  orgId: string,
+  updates: Partial<NotificationPreferences> & { phone?: string }
+): Promise<{
+  success: boolean;
+  preferences?: NotificationPreferences;
+  phone?: string;
+  error?: string;
+}> {
+  try {
+    const data = await postToBackend('/api/notifications/preferences/save', {
+      org_id: orgId,
+      ...updates,
+    });
+    return {
+      success: true,
+      preferences: data?.preferences,
+      phone: data?.phone,
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Failed to save notification preferences.' };
+  }
+}
+
+export async function sendTestNotification(
+  orgId: string,
+  channel?: 'email' | 'sms' | 'whatsapp' | 'push'
+): Promise<{
+  success: boolean;
+  configured?: boolean;
+  missing?: string[];
+  results?: any[];
+  error?: string;
+}> {
+  const doFetch = async (token: string | null) => {
+    const res = await withTimeout(fetch(`${BACKEND_URL}/api/notifications/test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ org_id: orgId, ...(channel ? { channel } : {}) }),
+    }), 'POST /api/notifications/test');
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  };
+
+  try {
+    const { token } = await getAuthSession();
+    const { res, data } = await doFetch(token);
+    return {
+      success: res.ok && !!(data?.ok || data?.success),
+      configured: data?.configured,
+      missing: Array.isArray(data?.missing) ? data.missing : [],
+      results: Array.isArray(data?.results) ? data.results : [],
+      error: data?.error,
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Test notification request failed.' };
+  }
+}
+
+export function parseNotificationRoute(data: any): { pathname: string; params?: Record<string, string> } {
+  if (!data || typeof data !== 'object') return { pathname: '/dashboard' };
+  const type = String(data.type || '').trim().toUpperCase();
+  const filter = String(data.filter || '').trim();
+  const screen = String(data.screen || '').trim();
+  if (type === 'FILE_SHARED' || screen.startsWith('/shared-files')) {
+    return { pathname: '/shared-files' };
+  }
+  if (filter) {
+    return { pathname: '/inventory', params: { filter } };
+  }
+  if (screen.startsWith('/inventory')) {
+    const qIdx = screen.indexOf('filter=');
+    if (qIdx >= 0) {
+      const parsedFilter = screen.slice(qIdx + 7).split('&')[0];
+      if (parsedFilter) return { pathname: '/inventory', params: { filter: parsedFilter } };
+    }
+    return { pathname: '/inventory' };
+  }
+  return { pathname: '/dashboard' };
+}
+
+export interface FileShareRecipient {
+  uid: string;
+  name: string;
+  email: string;
+  phone: string;
+  org_id: string;
+  org_name: string;
+  role: string;
+}
+
+export interface FileShareItem {
+  id: string;
+  org_id: string;
+  sender_uid: string;
+  sender_name: string;
+  sender_org_name: string;
+  recipient_uid?: string | null;
+  recipient_name: string;
+  recipient_phone?: string | null;
+  recipient_email?: string | null;
+  recipient_org_id?: string | null;
+  file_name: string;
+  file_type: string;
+  file_size: number;
+  doc_type: string;
+  shareToken?: string;
+  invoice_id?: string | null;
+  order_id?: string | null;
+  sku?: string | null;
+  amount?: number | null;
+  currency_symbol?: string;
+  note?: string;
+  status: 'New' | 'Viewed' | 'Downloaded' | 'Revoked' | string;
+  view_count: number;
+  download_count: number;
+  expires_at: string;
+  revoked: boolean;
+  created_at: string;
+}
+
+export interface SendFileShareInput {
+  org_id: string;
+  recipient_uid?: string;
+  recipient_name?: string;
+  recipient_phone?: string;
+  recipient_email?: string;
+  channel?: 'sms' | 'whatsapp' | 'email' | 'push';
+  file_uri?: string;
+  file_base64?: string;
+  file_name: string;
+  file_type: string;
+  file_size?: number;
+  doc_type?: string;
+  invoice_id?: string;
+  order_id?: string;
+  sku?: string;
+  amount?: number;
+  currency_symbol?: string;
+  note?: string;
+  clientId?: string;
+}
+
+const MAX_SHARE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+
+export function cleanShareFileName(rawName?: string | null): string {
+  const onlyName = String(rawName || 'document.pdf').split(/[\\/]/).pop() || 'document.pdf';
+  const withoutExpoSuffix = onlyName.replace(/_host\.exp\.exponent(?=\.[^.]+$)/i, '');
+  const sanitized = withoutExpoSuffix.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+  return sanitized || 'document.pdf';
+}
+
+export function formatShareFileSize(bytes?: number | null): string {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function resolveShareMime(mimeType?: string | null, fileName?: string | null): string {
+  const lowerMime = String(mimeType || '').trim().toLowerCase();
+  const lowerName = String(fileName || '').trim().toLowerCase();
+  if (lowerMime === 'application/pdf' || lowerName.endsWith('.pdf')) return 'application/pdf';
+  if (lowerMime === 'image/png' || lowerName.endsWith('.png')) return 'image/png';
+  if (
+    lowerMime === 'image/jpeg' ||
+    lowerMime === 'image/jpg' ||
+    lowerName.endsWith('.jpg') ||
+    lowerName.endsWith('.jpeg')
+  ) {
+    return 'image/jpeg';
+  }
+  if (lowerMime.startsWith('image/')) return 'image/jpeg';
+  throw new Error('Only PDF, JPG, and PNG files are allowed.');
+}
+
+async function fetchShareBlob(
+  uri: string,
+  fileName: string,
+  mimeType: string
+): Promise<{ blob: Blob; file_name: string; file_type: string; file_size: number; uploadUri: string }> {
+  const cleanName = cleanShareFileName(fileName);
+  let finalMime = resolveShareMime(mimeType, cleanName);
+  let uploadUri = uri;
+
+  const response = await fetch(uploadUri);
+  if (!response.ok) {
+    throw new Error(`Could not read file (${response.status})`);
+  }
+  let blob = await response.blob();
+  if (!mimeType && blob.type) {
+    finalMime = resolveShareMime(blob.type, cleanName);
+  }
+
+  // Compress oversized images (> 2MB) using ImageManipulator + fetch(uri) -> blob
+  const isPdf = finalMime === 'application/pdf';
+  if (!isPdf && blob.size > MAX_IMAGE_BYTES && Platform.OS !== 'web') {
+    for (const q of [0.7, 0.5, 0.3]) {
+      const manip = await ImageManipulator.manipulateAsync(
+        uploadUri,
+        [{ resize: { width: 1600 } }],
+        { compress: q, format: ImageManipulator.SaveFormat.JPEG }
+      );
+      const manipRes = await fetch(manip.uri);
+      const manipBlob = await manipRes.blob();
+      blob = manipBlob;
+      uploadUri = manip.uri;
+      finalMime = 'image/jpeg';
+      if (blob.size <= MAX_IMAGE_BYTES) break;
+    }
+  }
+
+  if (blob.size <= 0) {
+    throw new Error('Selected file is empty.');
+  }
+  if (blob.size > MAX_SHARE_BYTES) {
+    throw new Error('File exceeds the 10MB maximum limit.');
+  }
+
+  return {
+    blob,
+    file_name: cleanName,
+    file_type: finalMime,
+    file_size: blob.size,
+    uploadUri,
+  };
+}
+
+export async function searchShareRecipients(orgId: string, queryText: string): Promise<FileShareRecipient[]> {
+  try {
+    if (!queryText.trim() || queryText.trim().length < 2) return [];
+    const data = await postToBackend('/api/share/recipients/search', {
+      org_id: orgId,
+      query: queryText.trim(),
+    });
+    return Array.isArray(data?.users) ? data.users : [];
+  } catch {
+    return [];
+  }
+}
+
+const CLOUDINARY_CLOUD_NAME = 'rv1pz3by';
+const CLOUDINARY_PRESET = 'smartstock_share';
+
+async function blobToDataUri(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function sendFileShare(input: SendFileShareInput): Promise<{
+  success: boolean;
+  share?: FileShareItem;
+  shareUrl?: string;
+  deduped?: boolean;
+  error?: string;
+  missing?: string[];
+}> {
+  try {
+    const clientId = input.clientId || genClientId();
+    const cleanName = cleanShareFileName(input.file_name);
+    let finalMime = resolveShareMime(input.file_type, cleanName);
+    let finalSize = Number(input.file_size) || 0;
+
+    if (!input.file_uri && !input.file_base64) {
+      return { success: false, error: 'No file selected. Pick a PDF, JPG or PNG first.' };
+    }
+
+    let blobToUpload: Blob;
+    if (input.file_uri) {
+      const fetched = await fetchShareBlob(input.file_uri, cleanName, finalMime);
+      blobToUpload = fetched.blob;
+      finalMime = fetched.file_type;
+      finalSize = fetched.file_size;
+    } else {
+      const r = await fetch('data:' + finalMime + ';base64,' + String(input.file_base64));
+      if (!r.ok) return { success: false, error: 'Could not read generated file.' };
+      blobToUpload = await r.blob();
+      finalSize = blobToUpload.size;
+      if (finalSize <= 0) return { success: false, error: 'Selected file is empty.' };
+      if (finalSize > MAX_SHARE_BYTES) return { success: false, error: 'File exceeds the 10MB maximum limit.' };
+    }
+
+    // 1. Upload to Cloudinary - NO Firebase Storage, NO billing, NO FormData.
+    // Uses JSON + base64 data URI, so Hermes FormData crash cannot happen.
+    let fileUrl = '';
+    try {
+      const dataUri = await blobToDataUri(blobToUpload);
+      const up = await fetch('https://api.cloudinary.com/v1_1/' + CLOUDINARY_CLOUD_NAME + '/auto/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file: dataUri,
+          upload_preset: CLOUDINARY_PRESET,
+          folder: 'smartstock_shares/' + input.org_id,
+          public_id: clientId + '_' + cleanName.replace(/[^a-zA-Z0-9._-]/g, '_'),
+          resource_type: 'auto',
+        }),
+      });
+      const upData = await up.json().catch(() => ({}));
+      if (!up.ok || !upData?.secure_url) {
+        return { success: false, error: 'Cloudinary upload failed: ' + (upData?.error?.message || 'Upload failed. Check preset smartstock_share is Unsigned.') };
+      }
+      fileUrl = String(upData.secure_url);
+    } catch (upErr: any) {
+      return { success: false, error: 'Cloudinary upload failed: ' + (upErr?.message || 'Upload failed') };
+    }
+
+    // 2. Send JSON ONLY to backend. storage_path = Cloudinary URL.
+    const { token } = await getAuthSession();
+    const executeRequest = async (authToken: string | null) => {
+      const res = await withTimeout(fetch(BACKEND_URL + '/api/share/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}) },
+        body: JSON.stringify({
+          org_id: input.org_id,
+          recipient_uid: input.recipient_uid,
+          recipient_name: input.recipient_name,
+          recipient_phone: input.recipient_phone,
+          recipient_email: input.recipient_email,
+          channel: input.channel,
+          storage_path: fileUrl,
+          file_url: fileUrl,
+          file_name: cleanName,
+          file_type: finalMime,
+          file_size: finalSize,
+          doc_type: input.doc_type,
+          invoice_id: input.invoice_id,
+          order_id: input.order_id,
+          sku: input.sku,
+          amount: input.amount,
+          currency_symbol: input.currency_symbol,
+          note: input.note,
+          clientId: clientId,
+        }),
+      }), 'POST /api/share/send');
+      const data = await res.json().catch(() => ({}));
+      return { res, data };
+    };
+
+    let resData = await executeRequest(token);
+    if (resData.res.status === 401) {
+      const fresh = await getFreshToken(true);
+      if (fresh && fresh !== token) { resData = await executeRequest(fresh); }
+    }
+    const res = resData.res;
+    const data = resData.data;
+    if (!res.ok) {
+      const missingList = Array.isArray(data?.missing) && data.missing.length > 0 ? ' (Missing: ' + data.missing.join(', ') + ')' : '';
+      return { success: false, error: '' + (data?.error || 'Share failed (' + res.status + ')') + missingList, missing: data?.missing };
+    }
+    return { success: true, share: data?.share, shareUrl: data?.shareUrl, deduped: !!data?.deduped };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'File share failed.' };
+  }
+}
+export async function getSharedFiles(orgId: string): Promise<{
+  success: boolean;
+  received: FileShareItem[];
+  sent: FileShareItem[];
+  error?: string;
+}> {
+  try {
+    const data = await postToBackend('/api/share/inbox', { org_id: orgId });
+    return {
+      success: true,
+      received: Array.isArray(data?.received) ? data.received : [],
+      sent: Array.isArray(data?.sent) ? data.sent : [],
+    };
+  } catch (e: any) {
+    return { success: false, received: [], sent: [], error: e?.message || 'Failed to load shared files.' };
+  }
+}
+
+export async function revokeFileShare(orgId: string, shareId: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    const data = await postToBackend('/api/share/revoke', { org_id: orgId, shareId });
+    return { success: !!(data?.ok || data?.success), error: data?.error };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Could not revoke share.' };
+  }
+}
+
+export async function markFileShareViewed(
+  orgId: string,
+  shareId: string,
+  action: 'VIEWED' | 'DOWNLOADED' = 'VIEWED',
+  includeSignedUrl = false
+): Promise<{ success: boolean; status?: string; signedUrl?: string; error?: string }> {
+  try {
+    const data = await postToBackend('/api/share/mark-viewed', {
+      org_id: orgId,
+      shareId,
+      action,
+      includeSignedUrl,
+    });
+    return {
+      success: !!(data?.ok || data?.success),
+      status: data?.status,
+      signedUrl: data?.signedUrl,
+      error: data?.error,
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Could not update share status.' };
+  }
+}
+
+export async function getPublicShare(token: string): Promise<{
+  success: boolean;
+  statusCode: number;
+  share?: FileShareItem;
+  downloadUrl?: string;
+  appDownloadUrl?: string;
+  error?: string;
+}> {
+  try {
+    const res = await withTimeout(fetch(`${BACKEND_URL}/api/share/${encodeURIComponent(token)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    }), 'GET /api/share/:token');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        success: false,
+        statusCode: res.status,
+        error: data?.message || data?.error || `Failed (${res.status})`,
+      };
+    }
+    return {
+      success: true,
+      statusCode: res.status,
+      share: data?.share,
+      downloadUrl: data?.downloadUrl,
+      appDownloadUrl: data?.appDownloadUrl,
+    };
+  } catch (e: any) {
+    return { success: false, statusCode: 0, error: e?.message || 'Network error loading shared file.' };
+  }
 }
