@@ -39,7 +39,6 @@
       "favicon": "./assets/images/icon-192.png"
     },
     "plugins": [
-      "./plugins/withAbiSplits.js",
       "expo-router",
       [
         "expo-image-picker",
