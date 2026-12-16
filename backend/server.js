@@ -1,10 +1,18 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const admin = require('firebase-admin');
+const { createNotificationService, isValidExpoPushToken, normalizeE164Phone } = require('./notifications');
+const { createFileShareService, parseMultipartFormData } = require('./fileShares');
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({
+  limit: '20mb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
 app.use('/api/lpo', require('./lpo'));
 // --- Firebase Admin (never crash on startup) ---
 let db = null;
@@ -31,6 +39,24 @@ try {
   console.error('[SmartStock] Firebase init failed, continuing without DB:', e.message);
   db = null;
 }
+
+const notificationService = createNotificationService({
+  getDb: () => db,
+  getAdmin: () => admin,
+  fetchImpl: (...args) => (app._notificationFetch || fetch)(...args),
+  delayFn: (ms) => {
+    const actualMs = typeof app._notificationDelayScale === 'number' ? Math.round(ms * app._notificationDelayScale) : ms;
+    return new Promise((resolve) => setTimeout(resolve, actualMs));
+  },
+});
+
+const fileShareService = createFileShareService({
+  getDb: () => db,
+  getAdmin: () => admin,
+  getBucket: () => null,
+  notificationService,
+  safeClientDocId,
+});
 
 // --- Helpers ---
 async function verifyUser(req) {
@@ -689,6 +715,10 @@ app.post('/api/inventory/update', async (req, res) => {
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'EDITED', productName: updates.name || before.name || '', sku, quantity: body.quantity !== undefined ? Number(body.quantity) || 0 : 0, branch, supplier: updates.supplier || before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: changes.length ? `Edited ${before.name || sku}. Changes: ${changes.join('; ')}. Approved by: ${approvedByName}.` : `Edited ${before.name || sku}. Approved by: ${approvedByName}.` }));
       return { deduped: false };
     });
+    if (!result.deduped) {
+      await notificationService.resolveLowStockIfReplenished(org_id, sku, updates.safety_stock).catch(() => {});
+      await notificationService.resolveExpiryIfZeroStock(org_id, sku).catch(() => {});
+    }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, sku });
   } catch (e) { console.error('[Inventory update]', e); return handleRouteError(res, e, 'INVENTORY_UPDATE_FAILED'); }
 });
@@ -719,6 +749,7 @@ app.post('/api/inventory/delete', async (req, res) => {
     const histRef = db.collection('product_history').doc();
     batch.set(histRef, buildHistoryEntry(user, { org_id, action: 'DELETED', productName: before.name || sku, sku, quantity: totalQty, supplier: before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: `Deleted ${before.name || sku} (SKU ${sku}). Stock removed: ${totalQty} unit(s). Price was ${before.price || 0}. Approved by: ${approvedByName}.` }));
     await batch.commit();
+    await notificationService.resolveNotificationsForSku(org_id, sku).catch(() => {});
     return res.json({ ok: true, success: true, sku });
   } catch (e) { console.error('[Inventory delete]', e); return handleRouteError(res, e, 'INVENTORY_DELETE_FAILED'); }
 });
@@ -826,6 +857,9 @@ app.post('/api/inventory/intake', async (req, res) => {
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'RECEIVED', productName: prodName, sku, quantity: qty, branch: targetBranch, supplier, receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: `Received ${qty} unit(s) of ${prodName} at ${targetBranch}. Supplier: ${supplier || 'Not specified'}. Received by: ${receiverName} (${receiverBranch}). Approved by: ${approvedByName}.` }));
       return { deduped: false };
     });
+    if (!result.deduped) {
+      await notificationService.resolveLowStockIfReplenished(org_id, sku).catch(() => {});
+    }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, message: `Added ${qty} units of ${sku} to ${targetBranch}.` });
   } catch (e) { console.error('[Intake]', e); return handleRouteError(res, e, 'INTAKE_FAILED'); }
 });
@@ -1072,6 +1106,11 @@ app.post('/api/history/disposal', async (req, res) => {
       }
       return { deduped: false, id: histRef.id };
     });
+    if (!result.deduped) {
+      await notificationService.resolveNotificationsForSku(org_id, sku, {
+        types: ['EXPIRED', 'EXPIRING_90D', 'EXPIRING_30D', 'EXPIRING_7D', 'EXPIRING_1D'],
+      }).catch(() => {});
+    }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, id: result.id });
   } catch (e) { console.error('[Disposal]', e); return handleRouteError(res, e, 'DISPOSAL_FAILED'); }
 });
@@ -1258,6 +1297,8 @@ app.post('/api/supply/receive', async (req, res) => {
         const supplySnap = await ref.get();
         const supplyData = supplySnap.exists ? supplySnap.data() : {};
         await db.collection('products').add({ sku, name: it.name || 'Product', category: 'General', price: Number(it.price) || 0, cost: Number(it.cost) || 0, safety_stock: 10, barcode: it.barcode || generateBarcodeNumber(), expiry_date: it.expiry_date || null, item_size: it.size || null, org_id: user.org_id, created_at: now, updated_at: now, supplier: supplyData.supplier_name || '', receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName });
+      } else {
+        await notificationService.resolveLowStockIfReplenished(user.org_id, sku).catch(() => {});
       }
     }
     const finalSnap = await ref.get();
@@ -1377,6 +1418,451 @@ app.post('/api/voice/transcribe', async (req, res) => {
   }
 });
 
+// --- Automated Notifications ---
+app.post('/api/notifications/register-token', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const token = String(body.token || '').trim();
+    const platform = String(body.platform || 'unknown').trim().slice(0, 32);
+    if (!isValidExpoPushToken(token)) {
+      return res.status(400).json({ ok: false, success: false, error: 'INVALID_EXPO_PUSH_TOKEN' });
+    }
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex').slice(0, 20);
+    const docId = `${user.uid}_${tokenHash}`;
+    const now = new Date().toISOString();
+    await db.collection('push_tokens').doc(docId).set({
+      uid: user.uid,
+      org_id,
+      token,
+      platform,
+      updated_at: now,
+    }, { merge: true });
+    return res.json({ ok: true, success: true, id: docId });
+  } catch (e) {
+    return handleRouteError(res, e, 'REGISTER_TOKEN_FAILED');
+  }
+});
+
+app.post('/api/notifications/list', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const filterType = body.type ? String(body.type).trim().toUpperCase() : null;
+    const filterStatus = body.status ? String(body.status).trim().toUpperCase() : null;
+    const limitNum = Math.min(Math.max(Number(body.limit) || 100, 1), 200);
+
+    const snap = await db.collection('notifications').where('org_id', '==', org_id).get();
+    const roleLower = String(user.role || '').toLowerCase();
+    const assignedBranch = String(user?.profile?.assigned_branch || user?.profile?.branch || '').trim().toLowerCase();
+
+    const items = snap.docs
+      .map((d) => ({ id: d.id, ...d.data() }))
+      .filter((n) => {
+        if (roleLower === 'staff' && assignedBranch && n.branch) {
+          if (String(n.branch).trim().toLowerCase() !== assignedBranch) return false;
+        }
+        if (filterType && filterType !== 'ALL') {
+          if (filterType === 'EXPIRING') {
+            if (!String(n.type || '').startsWith('EXPIRING_')) return false;
+          } else if (n.type !== filterType) {
+            return false;
+          }
+        }
+        if (filterStatus && filterStatus !== 'ALL' && n.status !== filterStatus) return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
+      .slice(0, limitNum);
+
+    return res.json({ ok: true, success: true, notifications: items });
+  } catch (e) {
+    return handleRouteError(res, e, 'NOTIFICATIONS_LIST_FAILED');
+  }
+});
+
+app.post('/api/notifications/mark-read', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const now = new Date().toISOString();
+
+    if (body.markAll) {
+      const snap = await db.collection('notifications').where('org_id', '==', org_id).get();
+      const batch = db.batch();
+      let updated = 0;
+      snap.forEach((d) => {
+        if (!d.data()?.read) {
+          batch.update(d.ref, { read: true, read_at: now, read_by: user.uid });
+          updated++;
+        }
+      });
+      if (updated > 0) await batch.commit();
+      return res.json({ ok: true, success: true, updated });
+    }
+
+    const notificationId = String(body.notificationId || body.id || '').trim();
+    if (!notificationId) return res.status(400).json({ ok: false, success: false, error: 'MISSING_NOTIFICATION_ID' });
+    const ref = db.collection('notifications').doc(notificationId);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ ok: false, success: false, error: 'NOTIFICATION_NOT_FOUND' });
+    if (String(snap.data()?.org_id || '').toUpperCase() !== org_id.toUpperCase()) {
+      return res.status(403).json({ ok: false, success: false, error: 'WRONG_ORG' });
+    }
+    await ref.update({ read: true, read_at: now, read_by: user.uid });
+    return res.json({ ok: true, success: true, id: notificationId });
+  } catch (e) {
+    return handleRouteError(res, e, 'MARK_READ_FAILED');
+  }
+});
+
+app.post('/api/notifications/preferences/get', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const org_id = assertOrgMatch(user, req.body?.org_id);
+    const preferences = await notificationService.getUserPreferences(user.uid, org_id);
+    let emailVerified = false;
+    try {
+      const authRecord = await admin.auth().getUser(user.uid);
+      emailVerified = authRecord?.emailVerified === true;
+    } catch {}
+    const rawPhone = user?.profile?.phone || user?.profile?.phone_number || user?.profile?.phoneNumber || user?.profile?.whatsapp || '';
+    const normalizedPhone = normalizeE164Phone(rawPhone);
+    return res.json({
+      ok: true,
+      success: true,
+      preferences,
+      meta: {
+        email: user.email || user?.profile?.email || '',
+        emailVerified,
+        phone: normalizedPhone || rawPhone || '',
+        phoneValidE164: !!normalizedPhone,
+        providers: notificationService.getProviderConfigStatus(),
+      },
+    });
+  } catch (e) {
+    return handleRouteError(res, e, 'GET_PREFERENCES_FAILED');
+  }
+});
+
+app.post('/api/notifications/preferences/save', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const org_id = assertOrgMatch(user, body.org_id);
+    const current = await notificationService.getUserPreferences(user.uid, org_id);
+
+    let normalizedPhone = null;
+    if (body.phone !== undefined && String(body.phone).trim() !== '') {
+      normalizedPhone = normalizeE164Phone(body.phone);
+      if (!normalizedPhone) {
+        return res.status(400).json({ ok: false, success: false, error: 'INVALID_PHONE_E164' });
+      }
+      await db.collection('users').doc(user.uid).set({
+        phone: normalizedPhone,
+        phone_number: normalizedPhone,
+        phoneNumber: normalizedPhone,
+        whatsapp: normalizedPhone,
+        updated_at: new Date().toISOString(),
+      }, { merge: true });
+    } else {
+      normalizedPhone = normalizeE164Phone(user?.profile?.phone || user?.profile?.phone_number || user?.profile?.phoneNumber || user?.profile?.whatsapp || '');
+    }
+
+    const smsOptIn = body.sms_opt_in !== undefined ? !!body.sms_opt_in : !!current.sms_opt_in;
+    const whatsappOptIn = body.whatsapp_opt_in !== undefined ? !!body.whatsapp_opt_in : !!current.whatsapp_opt_in;
+    const wantSms = body.sms !== undefined ? !!body.sms : !!current.sms;
+    const wantWhatsapp = body.whatsapp !== undefined ? !!body.whatsapp : !!current.whatsapp;
+    const providers = notificationService.getProviderConfigStatus();
+
+    if (wantSms && !providers.sms.configured) {
+      return res.status(400).json({ ok: false, success: false, error: 'SMS_PROVIDER_MISSING' });
+    }
+    if (wantWhatsapp && !providers.whatsapp.configured) {
+      return res.status(400).json({ ok: false, success: false, error: 'WHATSAPP_PROVIDER_MISSING' });
+    }
+    if ((wantSms && !smsOptIn) || (wantWhatsapp && !whatsappOptIn)) {
+      return res.status(400).json({ ok: false, success: false, error: 'PHONE_OPT_IN_REQUIRED' });
+    }
+    if ((wantSms || wantWhatsapp) && !normalizedPhone) {
+      return res.status(400).json({ ok: false, success: false, error: 'VALID_PHONE_REQUIRED' });
+    }
+
+    const now = new Date().toISOString();
+    const updated = {
+      uid: user.uid,
+      org_id,
+      email: body.email !== undefined ? !!body.email : current.email !== false,
+      sms: wantSms && smsOptIn,
+      whatsapp: wantWhatsapp && whatsappOptIn,
+      push: body.push !== undefined ? !!body.push : current.push !== false,
+      sms_opt_in: smsOptIn,
+      whatsapp_opt_in: whatsappOptIn,
+      low_stock: body.low_stock !== undefined ? !!body.low_stock : current.low_stock !== false,
+      expired: body.expired !== undefined ? !!body.expired : current.expired !== false,
+      expiring: body.expiring !== undefined ? !!body.expiring : current.expiring !== false,
+      updated_at: now,
+    };
+    await db.collection('notification_preferences').doc(user.uid).set(updated, { merge: true });
+    return res.json({ ok: true, success: true, preferences: updated, phone: normalizedPhone || '' });
+  } catch (e) {
+    return handleRouteError(res, e, 'SAVE_PREFERENCES_FAILED');
+  }
+});
+
+app.post('/api/notifications/test', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    assertOrgMatch(user, body.org_id);
+    const result = await notificationService.sendTestToUser(user, body.channel || null);
+    if (!result.configured) {
+      return res.status(503).json({
+        ok: false,
+        success: false,
+        configured: false,
+        missing: result.missing,
+        results: result.results || [],
+        error: 'PROVIDERS_NOT_CONFIGURED',
+      });
+    }
+    if (!result.ok) {
+      return res.status(502).json({
+        ok: false,
+        success: false,
+        configured: true,
+        missing: result.missing,
+        results: result.results || [],
+        error: 'TEST_DELIVERY_FAILED',
+      });
+    }
+    return res.json({
+      ok: true,
+      success: true,
+      configured: true,
+      missing: result.missing,
+      results: result.results,
+    });
+  } catch (e) {
+    return handleRouteError(res, e, 'TEST_NOTIFICATION_FAILED');
+  }
+});
+
+async function handleCronCheck(req, res) {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    if (!process.env.CRON_SECRET) {
+      return res.status(500).json({ ok: false, error: 'CRON_SECRET_NOT_CONFIGURED' });
+    }
+    if (!notificationService.verifyCronSecret(req)) {
+      return res.status(401).json({ ok: false, error: 'UNAUTHORIZED_CRON' });
+    }
+    const orgId = req.body?.org_id || req.query?.org_id || null;
+    const summary = await notificationService.runNotificationCheck({ org_id: orgId });
+    return res.json({ ok: true, success: true, ...summary });
+  } catch (e) {
+    console.error('[Cron notifications]', e);
+    return handleRouteError(res, e, 'CRON_CHECK_FAILED');
+  }
+}
+
+app.get('/api/cron/check-notifications', handleCronCheck);
+app.post('/api/cron/check-notifications', handleCronCheck);
+app.post('/api/notifications/run-check', handleCronCheck);
+
+app.get('/api/webhooks/whatsapp', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN || '';
+  if (!expectedToken) {
+    return res.status(500).json({ ok: false, error: 'WEBHOOK_VERIFY_TOKEN_NOT_CONFIGURED' });
+  }
+  if (mode === 'subscribe' && token === expectedToken) {
+    return res.status(200).send(String(challenge || ''));
+  }
+  return res.status(403).json({ ok: false, error: 'INVALID_VERIFY_TOKEN' });
+});
+
+app.post('/api/webhooks/whatsapp', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const sigCheck = notificationService.verifyWhatsAppWebhookSignature(req);
+    if (!sigCheck.ok) {
+      const code = sigCheck.code === 'WEBHOOK_NOT_CONFIGURED' ? 500 : 401;
+      return res.status(code).json({ ok: false, error: sigCheck.code });
+    }
+    const result = await notificationService.processWhatsAppWebhookPayload(req.body || {});
+    return res.json({ ok: true, ...result });
+  } catch (e) {
+    console.error('[WhatsApp webhook]', e);
+    return res.status(500).json({ ok: false, error: e?.message || 'WEBHOOK_FAILED' });
+  }
+});
+
+// --- User-to-User File Sharing ---
+app.post('/api/share/recipients/search', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    assertOrgMatch(user, body.org_id);
+    const q = String(body.query || '').trim().toLowerCase();
+    if (!q || q.length < 2) {
+      return res.json({ ok: true, users: [] });
+    }
+    const qPhone = normalizeE164Phone(q);
+    const snap = await db.collection('users').get();
+    const matches = [];
+    snap.forEach((d) => {
+      const u = d.data() || {};
+      const uid = u.uid || d.id;
+      const email = String(u.email || '').toLowerCase();
+      const orgId = String(u.org_id || '').toLowerCase();
+      const orgName = String(u.org_name || '').toLowerCase();
+      const name = String(u.fullName || u.name || '').toLowerCase();
+      const rawPhone = String(u.phone || u.phone_number || u.whatsapp || '');
+      const uPhone = normalizeE164Phone(rawPhone) || '';
+      const hit =
+        email.includes(q) ||
+        orgId.includes(q) ||
+        orgName.includes(q) ||
+        name.includes(q) ||
+        rawPhone.toLowerCase().includes(q) ||
+        (qPhone && uPhone === qPhone);
+      if (hit) {
+        matches.push({
+          uid,
+          name: u.fullName || u.name || email || 'SmartStock User',
+          email: u.email || '',
+          phone: uPhone || rawPhone || '',
+          org_id: String(u.org_id || '').toUpperCase(),
+          org_name: u.org_name || '',
+          role: u.role || 'Staff',
+        });
+      }
+    });
+    return res.json({ ok: true, users: matches.slice(0, 20) });
+  } catch (e) {
+    return handleRouteError(res, e, 'RECIPIENT_SEARCH_FAILED');
+  }
+});
+
+app.post(
+  '/api/share/send',
+  express.raw({ type: 'multipart/form-data', limit: '15mb' }),
+  async (req, res) => {
+    try {
+      const user = await verifyUser(req);
+      let body = {};
+      if (Buffer.isBuffer(req.body)) {
+        const parsed = parseMultipartFormData(req.body, req.headers['content-type']);
+        if (!parsed) {
+          return res.status(400).json({ ok: false, success: false, error: 'INVALID_MULTIPART_PAYLOAD' });
+        }
+        body = { ...parsed.fields };
+        if (parsed.file) {
+          body.file_buffer = parsed.file.buffer;
+          body.file_name = body.file_name || parsed.file.fileName;
+          body.file_type = body.file_type || parsed.file.mimeType;
+          body.file_size = body.file_size || parsed.file.buffer.length;
+        }
+        if (body.amount !== undefined && body.amount !== '') {
+          body.amount = Number(body.amount);
+        }
+      } else {
+        body = req.body || {};
+      }
+      assertOrgMatch(user, body.org_id);
+      const result = await fileShareService.sendShare({ user, body });
+      return res.json({ ok: true, success: true, ...result });
+    } catch (e) {
+      if (e?.statusCode) {
+        return res.status(e.statusCode).json({
+          ok: false,
+          success: false,
+          error: e.message,
+          ...(e.missing ? { missing: e.missing } : {}),
+          ...(e.deliveryStatus ? { deliveryStatus: e.deliveryStatus } : {}),
+        });
+      }
+      return handleRouteError(res, e, 'SHARE_SEND_FAILED');
+    }
+  }
+);
+
+async function handleShareInbox(req, res) {
+  try {
+    const user = await verifyUser(req);
+    if (req.body?.org_id) assertOrgMatch(user, req.body.org_id);
+    const inbox = await fileShareService.listInbox(user);
+    return res.json({ ok: true, success: true, ...inbox });
+  } catch (e) {
+    return handleRouteError(res, e, 'SHARE_INBOX_FAILED');
+  }
+}
+app.get('/api/share/inbox', handleShareInbox);
+app.post('/api/share/inbox', handleShareInbox);
+
+app.post('/api/share/revoke', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    assertOrgMatch(user, body.org_id);
+    const result = await fileShareService.revokeShare({
+      user,
+      shareId: body.shareId || body.id,
+    });
+    return res.json({ ok: true, success: true, ...result });
+  } catch (e) {
+    if (e?.statusCode) {
+      return res.status(e.statusCode).json({ ok: false, success: false, error: e.message });
+    }
+    return handleRouteError(res, e, 'SHARE_REVOKE_FAILED');
+  }
+});
+
+app.post('/api/share/mark-viewed', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const body = req.body || {};
+    let user = null;
+    if (req.headers.authorization) {
+      user = await verifyUser(req);
+      if (body.org_id) assertOrgMatch(user, body.org_id);
+    }
+    const result = await fileShareService.markViewedOrDownloaded({
+      user,
+      shareId: body.shareId || body.id,
+      shareToken: body.shareToken || body.token,
+      action: body.action || 'VIEWED',
+      includeSignedUrl: !!body.includeSignedUrl,
+      clientIp: req.ip || 'unknown',
+    });
+    return res.json({ ok: true, success: true, ...result });
+  } catch (e) {
+    if (e?.statusCode) {
+      return res.status(e.statusCode).json({ ok: false, success: false, error: e.message });
+    }
+    return handleRouteError(res, e, 'SHARE_MARK_VIEWED_FAILED');
+  }
+});
+
+app.get('/api/share/:token', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const out = await fileShareService.getPublicShareByToken(req.params.token, req.ip || 'unknown');
+    return res.status(out.status).json(out.body);
+  } catch (e) {
+    console.error('[Share public]', e);
+    return res.status(500).json({ ok: false, error: e?.message || 'SHARE_PUBLIC_FAILED' });
+  }
+});
+
+app._fileShareService = fileShareService;
+app._notificationService = notificationService;
 app._helpers = { verifyUser, assertOrgMatch, assertBranchAccess, checkClientId, needsWebSearch, formatSpeechReply, trimAgentHistory, buildSearchQuery, ean13CheckDigit, handleRouteError, safeClientDocId, getApprovalName, requireApprovalName, buildHistoryEntry, getPerformerName };
 
 const PORT = process.env.PORT || 3000;

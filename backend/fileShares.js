@@ -405,7 +405,7 @@ function createFileShareService(deps) {
 
   async function sendShare({ user, body }) {
     const db = getDb();
-    const org_id = user.org_id;
+    const org_id = String(user.org_id || '').trim().toUpperCase();
     const now = new Date().toISOString();
 
     if (body.clientId) {
@@ -716,13 +716,20 @@ function createFileShareService(deps) {
   async function listInbox(user) {
     const db = getDb();
     const uid = user.uid;
-    const org_id = String(user.org_id || '').trim().toUpperCase();
+    const rawOrg = String(user.org_id || '').trim();
+    const org_id = rawOrg.toUpperCase();
 
-    const [byUidSnap, byRecOrgSnap, bySentOrgSnap] = await Promise.all([
+    const queries = [
       db.collection('file_shares').where('recipient_uid', '==', uid).get(),
       db.collection('file_shares').where('recipient_org_id', '==', org_id).get(),
       db.collection('file_shares').where('org_id', '==', org_id).get(),
-    ]);
+      db.collection('file_shares').where('sender_uid', '==', uid).get(),
+    ];
+    if (rawOrg && rawOrg !== org_id) {
+      queries.push(db.collection('file_shares').where('org_id', '==', rawOrg).get());
+    }
+
+    const [byUidSnap, byRecOrgSnap, bySentOrgSnap, bySenderUidSnap, byRawOrgSnap] = await Promise.all(queries);
 
     const receivedMap = new Map();
     for (const d of [...byUidSnap.docs, ...byRecOrgSnap.docs]) {
@@ -733,8 +740,21 @@ function createFileShareService(deps) {
       }
     }
 
-    const sent = bySentOrgSnap.docs
-      .map((d) => sanitizeShareForOwner({ id: d.id, ...d.data() }))
+    const sentMap = new Map();
+    const sentDocs = [
+      ...bySentOrgSnap.docs,
+      ...bySenderUidSnap.docs,
+      ...(byRawOrgSnap ? byRawOrgSnap.docs : []),
+    ];
+    for (const d of sentDocs) {
+      const data = d.data() || {};
+      const shareOrg = String(data.org_id || '').trim().toUpperCase();
+      if (shareOrg === org_id) {
+        sentMap.set(d.id, sanitizeShareForOwner({ id: d.id, ...data }));
+      }
+    }
+
+    const sent = Array.from(sentMap.values())
       .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
 
     const received = Array.from(receivedMap.values())
