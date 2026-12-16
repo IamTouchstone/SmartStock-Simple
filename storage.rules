@@ -1,0 +1,26 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Shared documents: NEVER publicly readable.
+    // All reads must go through backend-generated 15-minute signed URLs.
+    match /shared_files/{orgId}/{shareId}/{fileName} {
+      allow read: if false;
+      allow write: if request.auth != null
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.org_id == orgId
+        && request.resource.size <= 10 * 1024 * 1024
+        && (
+          request.resource.contentType.matches('application/pdf')
+          || request.resource.contentType.matches('image/jpeg')
+          || request.resource.contentType.matches('image/png')
+        );
+    }
+
+    // Existing product images
+    match /products/{orgId}/{fileName} {
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        && firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.org_id == orgId
+        && request.resource.size <= 10 * 1024 * 1024;
+    }
+  }
+}
