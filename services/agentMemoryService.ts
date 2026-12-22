@@ -215,6 +215,19 @@ export async function syncPendingConversation(convId: string): Promise<boolean> 
   }
 }
 
+export async function syncAllPendingConversations(): Promise<number> {
+  const list = await listConversationsLocal();
+  let syncedCount = 0;
+  for (const c of list) {
+    const msgs = await getConversationMessagesLocal(c.id);
+    if (msgs.some((m) => m.syncStatus !== 'synced')) {
+      const ok = await syncPendingConversation(c.id);
+      if (ok) syncedCount++;
+    }
+  }
+  return syncedCount;
+}
+
 export async function renameConversation(convId: string, title: string): Promise<boolean> {
   const clean = title.trim().slice(0, 80);
   if (!clean) return false;

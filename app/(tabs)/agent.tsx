@@ -42,6 +42,7 @@ import {
   loadConversationMessages,
   saveConversationMessagesLocal,
   syncPendingConversation,
+  syncAllPendingConversations,
   renameConversation,
   deleteConversation,
   listMemories,
@@ -241,6 +242,15 @@ export default function AgentScreen() {
               createdAt: m.createdAt,
             })));
           }
+        } else if (active) {
+          // Warm conversation list & memories from backend after re-login or device switch
+          const [convs] = await Promise.all([
+            listConversations('').catch(() => []),
+            listMemories().catch(() => []),
+          ]);
+          if (convs.length > 0 && active) {
+            setConversations(convs);
+          }
         }
       } catch {}
     })();
@@ -248,8 +258,8 @@ export default function AgentScreen() {
     const unsubNet = NetInfo.addEventListener((state) => {
       const connected = !!state.isConnected && state.isInternetReachable !== false;
       setIsOnlineState(connected);
-      if (connected && conversationIdRef.current) {
-        syncPendingConversation(conversationIdRef.current).catch(() => {});
+      if (connected) {
+        syncAllPendingConversations().catch(() => {});
       }
     });
     return () => {
