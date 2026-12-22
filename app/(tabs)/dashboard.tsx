@@ -263,10 +263,16 @@ export default function DashboardScreen() {
             <Text style={styles.roleSubtitle}>Logged in as {userRole}</Text>
           </View>
         </View>
-        <TouchableOpacity style={styles.refreshBadge} onPress={onSync} activeOpacity={0.7} disabled={syncing}>
-          <Ionicons name="refresh-outline" size={14} color="#FDF6E9" />
-          <Text style={styles.refreshBadgeText}>{syncing ? 'Syncing...' : 'Sync'}</Text>
-        </TouchableOpacity>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <TouchableOpacity style={styles.refreshBadge} onPress={() => router.push('/scan' as any)} activeOpacity={0.7}>
+            <Ionicons name="qr-code-outline" size={14} color="#FDF6E9" />
+            <Text style={styles.refreshBadgeText}>Scan</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.refreshBadge} onPress={onSync} activeOpacity={0.7} disabled={syncing}>
+            <Ionicons name="refresh-outline" size={14} color="#FDF6E9" />
+            <Text style={styles.refreshBadgeText}>{syncing ? 'Syncing...' : 'Sync'}</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       <View style={styles.tabToggle}>
@@ -411,11 +417,11 @@ export default function DashboardScreen() {
   </TouchableOpacity>
   <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/market' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#25D366' }]}><Ionicons name="cart-outline" size={22} color="#fff" /></View>
-    <Text style={styles.opayGridText}>Market</Text>
+    <Text style={styles.opayGridText}>Market List</Text>
   </TouchableOpacity>
   <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/orders' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#38BDF8' }]}><Ionicons name="document-text-outline" size={22} color="#000" /></View>
-    <Text style={styles.opayGridText}>Orders</Text>
+    <Text style={styles.opayGridText}>LPO</Text>
   </TouchableOpacity>
   <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/requests' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#10B981' }]}><Ionicons name="people-outline" size={22} color="#fff" /></View>
@@ -436,6 +442,10 @@ export default function DashboardScreen() {
   <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/company-settings' as any)}>
     <View style={[styles.opayGridIcon, { backgroundColor: '#F59E0B' }]}><Ionicons name="business-outline" size={22} color="#000" /></View>
     <Text style={styles.opayGridText}>Company</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/make-list' as any)}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#14B8A6' }]}><Ionicons name="list-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Make a List</Text>
   </TouchableOpacity>
 </View>
           <Text style={styles.sectionTitle}>OVERVIEW</Text>

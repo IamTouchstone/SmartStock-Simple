@@ -121,6 +121,8 @@ export default function RootLayout() {
         <Stack.Screen name="notifications" />
         <Stack.Screen name="notification-settings" />
         <Stack.Screen name="shared-files" />
+        <Stack.Screen name="scan" />
+        <Stack.Screen name="make-list" />
         <Stack.Screen name="share/[token]" />
       </Stack>
       <OnboardingWalkthrough

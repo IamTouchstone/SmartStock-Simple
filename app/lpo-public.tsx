@@ -1,14 +1,14 @@
 // app/lpo-public.tsx - Public LPO view for people WITHOUT SmartStock
 // No login required. No compulsory download. Just view PDF, Accept / Decline with name.
-// Opened via link: https://smartstock.app/lpo/<LPO_NUMBER>?token=<TOKEN>
 // In-app deep link: /lpo-public?lpoNumber=LPO-2026-001&token=xxx
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput, Image, Share, Linking } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
-import { Lpo, BACKEND_URL, LPO_APP_DOWNLOAD_URL, buildShareLink } from '../services/lpoService';
+import { Lpo, BACKEND_URL, APP_DOWNLOAD_URL, buildShareText } from '../services/lpoService';
 
 export default function LpoPublicScreen() {
   const router = useRouter();
@@ -118,10 +118,17 @@ export default function LpoPublicScreen() {
         : `<div style="font-size:28px;font-weight:800;">${lpo.buyerName}</div><div style="color:#666;font-size:12px;margin-top:4px;">${lpo.buyerAddress || ''}<br/>${lpo.buyerPhone || ''} ${lpo.buyerEmail ? '• ' + lpo.buyerEmail : ''} ${lpo.buyerRcNumber ? '• RC: ' + lpo.buyerRcNumber : ''}</div>`;
       const html = `<html><head><meta charset="utf-8" /></head><body style="font-family:Arial;padding:24px;color:#111;">${headerHtml}<div style="margin-top:20px;"><h2 style="margin:0;">LOCAL PURCHASE ORDER</h2><div style="color:#666;font-size:13px;">${lpo.lpoNumber} • Status: ${lpo.status}</div></div><div style="margin-top:16px;background:#f8f8f8;padding:12px;border-radius:8px;"><strong>Supplier:</strong> ${lpo.supplierName}<br/>${lpo.supplierAddress || ''}<br/>${lpo.supplierPhone || ''} ${lpo.supplierEmail || ''}</div><div style="margin-top:12px;"><strong>Delivery Location:</strong> ${lpo.deliveryLocation}<br/><strong>Delivery Date:</strong> ${lpo.deliveryDate || '-'}<br/><strong>Payment Terms:</strong> ${lpo.paymentTerms}<br/>${lpo.notes ? `<strong>Notes:</strong> ${lpo.notes}<br/>` : ''}</div><table style="width:100%;border-collapse:collapse;margin-top:16px;"><thead><tr><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">#</th><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">Item</th><th style="text-align:center;padding:8px;border-bottom:2px solid #111;">Qty</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Unit Price</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Total</th></tr></thead><tbody>${itemsHtml}</tbody></table><div style="text-align:right;margin-top:12px;">Subtotal: ${lpo.currencySymbol}${lpo.subtotal.toLocaleString('en-GB')}<br/>Delivery: ${lpo.currencySymbol}${lpo.deliveryFee.toLocaleString('en-GB')}<br/>Discount: -${lpo.currencySymbol}${lpo.discount.toLocaleString('en-GB')}<br/><strong style="font-size:16px;">Grand Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}</strong></div><div style="margin-top:28px;display:flex;justify-content:space-between;font-size:13px;"><div>Buyer: ${lpo.approvedByName}<br/>Signature: ___________________</div><div>Supplier: ___________________<br/>Signature: ___________________</div></div><div style="margin-top:20px;color:#888;font-size:11px;">This LPO is an approval to supply, not proof of payment.</div></body></html>`;
       const { uri } = await Print.printToFileAsync({ html });
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
+      const safeName = `${String(lpo.lpoNumber || 'LPO').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
+      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
+      if (uri.startsWith('http://') || uri.startsWith('https://')) {
+        await FileSystem.downloadAsync(uri, targetUri);
       } else {
-        Alert.alert('PDF Created', uri);
+        await FileSystem.copyAsync({ from: uri, to: targetUri });
+      }
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
+      } else {
+        Alert.alert('PDF Created', targetUri);
       }
     } catch (e: any) {
       Alert.alert('PDF Error', e?.message || 'Could not create PDF.');
@@ -133,7 +140,7 @@ export default function LpoPublicScreen() {
   const handleShareAgain = async () => {
     if (!lpo) return;
     try {
-      await Share.share({ message: `LPO ${lpo.lpoNumber} - ${lpo.buyerName} -> ${lpo.supplierName} - ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}\nView / Download PDF (no app needed): ${buildShareLink(lpo)}`, url: buildShareLink(lpo) });
+      await Share.share({ message: buildShareText(lpo), title: `LPO ${lpo.lpoNumber}` });
     } catch {}
   };
     if (loading) {
@@ -150,14 +157,14 @@ export default function LpoPublicScreen() {
       <View style={[styles.container, { justifyContent: 'center', alignItems: 'center', padding: 20 }]}>
         <Text style={{ color: '#0B3B2E', fontSize: 18, fontWeight: '800', textAlign: 'center' }}>LPO not found or link expired</Text>
         <Text style={{ color: '#64748B', fontSize: 13, marginTop: 8, textAlign: 'center', lineHeight: 19 }}>
-          Ask the buyer to resend the link from Orders → LPO → Share. The link must include the full token, e.g. {`https://smartstock.app/lpo/LPO-2026-001?token=...`}
+          Ask the buyer to resend the LPO details from LPO → Share.
         </Text>
         <TouchableOpacity onPress={loadPublicLpo} style={[styles.primaryBtn, { backgroundColor: '#0B3B2E', marginTop: 20, paddingHorizontal: 24 }]}><Text style={styles.primaryText}>Try Again</Text></TouchableOpacity>
-        {!hideBanner ? (
+        {APP_DOWNLOAD_URL && !hideBanner ? (
           <View style={styles.banner}>
             <Text style={styles.bannerText}>Have SmartStock? Open this LPO in the app to track it.</Text>
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-              <TouchableOpacity onPress={() => Linking.openURL(LPO_APP_DOWNLOAD_URL)} style={[styles.bannerBtn, { backgroundColor: '#0B3B2E' }]}><Text style={styles.bannerBtnText}>Download SmartStock (Optional)</Text></TouchableOpacity>
+              <TouchableOpacity onPress={() => Linking.openURL(APP_DOWNLOAD_URL)} style={[styles.bannerBtn, { backgroundColor: '#0B3B2E' }]}><Text style={styles.bannerBtnText}>Download App (Optional)</Text></TouchableOpacity>
               <TouchableOpacity onPress={() => setHideBanner(true)}><Text style={{ color: '#64748B', fontSize: 12, marginTop: 10 }}>No thanks</Text></TouchableOpacity>
             </View>
           </View>
@@ -238,17 +245,16 @@ export default function LpoPublicScreen() {
           <TouchableOpacity onPress={handleShareAgain} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share Again</Text></TouchableOpacity>
         </View>
 
-        {!hideBanner ? (
+        {APP_DOWNLOAD_URL && !hideBanner ? (
           <View style={styles.banner}>
             <Text style={styles.bannerTitle}>Want to track all your LPOs in one place?</Text>
-            <Text style={styles.bannerText}>Download SmartStock to see all LPOs, deliveries and payments — optional, never compulsory.</Text>
+            <Text style={styles.bannerText}>Get SmartStock to see all LPOs, deliveries and payments — optional, never compulsory.</Text>
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 10, alignItems: 'center' }}>
-              <TouchableOpacity onPress={() => Linking.openURL(LPO_APP_DOWNLOAD_URL)} style={[styles.bannerBtn, { backgroundColor: '#0B3B2E' }]}><Text style={styles.bannerBtnText}>Download App (Optional)</Text></TouchableOpacity>
+              <TouchableOpacity onPress={() => Linking.openURL(APP_DOWNLOAD_URL)} style={[styles.bannerBtn, { backgroundColor: '#0B3B2E' }]}><Text style={styles.bannerBtnText}>Download App (Optional)</Text></TouchableOpacity>
               <TouchableOpacity onPress={() => setHideBanner(true)}><Text style={{ color: '#64748B', fontSize: 12 }}>No thanks</Text></TouchableOpacity>
             </View>
           </View>
         ) : null}
-        <Text style={styles.hint} selectable>{buildShareLink(lpo)}</Text>
       </ScrollView>
             <Modal visible={showAction} transparent animationType="slide">
         <View style={styles.modalOverlay}>

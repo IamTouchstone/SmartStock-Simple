@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ScrollView, ActivityIndicator, Alert, Modal, TextInput } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   getAuthSession,
   getInventory,
@@ -32,12 +33,28 @@ type ChecklistFilter = 'all' | 'todo' | 'bought';
 
 const toYYYYMMDD = (iso: string) => String(iso).slice(0, 10);
 
+export function cleanMarketItemName(data: any): string {
+  const candidates = [data?.name, data?.title, data?.productName, data?.itemName, data?.product_name];
+  for (const c of candidates) {
+    const val = String(c || '').trim();
+    if (val && !val.includes('ORG-')) return val;
+  }
+  const fallbackRaw = String(data?.sku || data?.itemKey || data?.id || candidates.find(Boolean) || '').trim();
+  if (!fallbackRaw) return 'Market Item';
+  const stripped = fallbackRaw.replace(/^ORG-[^-]+-\d+-/i, '').replace(/^\d{10,}-/, '');
+  const spaced = stripped.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!spaced) return 'Market Item';
+  return spaced.replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
 export default function MarketScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [items, setItems] = useState<MarketItem[]>([]);
   const [checklist, setChecklist] = useState<Record<string, boolean>>({});
   const [filter, setFilter] = useState<ChecklistFilter>('all');
   const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [orgId, setOrgId] = useState('');
   const [currencySymbol, setCurrencySymbol] = useState('₦');
   const [editItem, setEditItem] = useState<MarketItem | null>(null);
@@ -52,11 +69,12 @@ export default function MarketScreen() {
       if (dates.length === 0) return;
       dates.forEach((rawDate: string) => {
         if (!rawDate) return;
+        const resolvedName = cleanMarketItemName(data);
         list.push({
           ...data,
           id: `${data.id || data.sku}__${toYYYYMMDD(rawDate)}`,
           productId: data.id || data.sku,
-          productName: data.name || 'Item',
+          productName: resolvedName,
           qty: String(data.quantity ?? data.total_stock ?? 0),
           cost: Number(data.cost ?? data.price ?? 0) || 0,
           customerName: data.customer_name || data.customerName || '',
@@ -72,26 +90,47 @@ export default function MarketScreen() {
   }, []);
 
   const load = useCallback(async () => {
+    let hadLocal = false;
+    setLoading(true);
+    setErrorMsg(null);
     try {
-      setLoading(true);
-      const { user } = await getAuthSession();
+      const sessionRes = await Promise.race([
+        getAuthSession(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Session check timed out. Check connection and retry.')), 10000)),
+      ]);
+      const user = sessionRes?.user;
       const org = user?.org_id || '';
       setOrgId(org);
       setCurrencySymbol(user?.currency_symbol || '₦');
-      if (!org) { setItems([]); setLoading(false); return; }
+      if (!org) {
+        setItems([]);
+        return;
+      }
 
       const [local, checkMap] = await Promise.all([
-        getProductsLocal(org).catch(() => []),
-        getMarketChecklist(org).catch(() => ({})),
+        getProductsLocal(org).catch((err) => { console.error('market local products error', err); return []; }),
+        getMarketChecklist(org).catch((err) => { console.error('market checklist error', err); return {}; }),
       ]);
-      setChecklist(checkMap);
-      if (local.length > 0) setItems(buildList(local as any, org));
+      setChecklist(checkMap || {});
+      if (Array.isArray(local) && local.length > 0) {
+        hadLocal = true;
+        setItems(buildList(local as any, org));
+        setLoading(false);
+      }
 
-      const products = await getInventory(org);
-      setItems(buildList(products as any, org));
-      if (products.length > 0) await saveProductsLocal(org, products).catch(() => {});
-    } catch (e) {
-      console.log('market load failed', e);
+      const products = await Promise.race([
+        getInventory(org),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Loading Market List timed out. Check internet and tap Retry.')), 12000)),
+      ]);
+      setItems(buildList((products || []) as any, org));
+      if (Array.isArray(products) && products.length > 0) {
+        await saveProductsLocal(org, products).catch((err) => console.error('market saveProductsLocal error', err));
+      }
+    } catch (e: any) {
+      console.error('market load failed', e);
+      if (!hadLocal) {
+        setErrorMsg(e?.message || 'Could not load Market List. Please try again.');
+      }
     } finally {
       setLoading(false);
     }
@@ -139,10 +178,6 @@ export default function MarketScreen() {
   const estimatedBudget = items
     .filter((it) => !checklist[it.id])
     .reduce((sum, it) => sum + (Math.max(1, Number(it.qty) || 1) * (Number(it.cost) || 0)), 0);
-
-  const handleView = (item: MarketItem) => {
-    router.push({ pathname: '/requests', params: { id: item.productId } } as any);
-  };
 
   const openEdit = (item: MarketItem) => {
     setEditItem(item);
@@ -219,88 +254,110 @@ export default function MarketScreen() {
 
   if (loading) {
     return (
-      <View style={styles.center}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading Market Checklist...</Text></View>
+      <View style={styles.center}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading Market List...</Text></View>
     );
   }
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
-      {totalCount > 0 && (
-        <View style={styles.summaryCard}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Text style={styles.summaryTitle}>Market Shopping Checklist</Text>
-            <Text style={styles.summaryBadge}>{boughtCount}/{totalCount} Bought</Text>
-          </View>
-          <View style={styles.progressTrack}>
-            <View style={[styles.progressFill, { width: `${Math.round((boughtCount / Math.max(1, totalCount)) * 100)}%` }]} />
-          </View>
-          <Text style={styles.summaryMeta}>
-            Remaining estimated cost: {currencySymbol}{estimatedBudget.toLocaleString('en-GB', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
-          </Text>
-          <View style={styles.filterRow}>
-            {(['all', 'todo', 'bought'] as ChecklistFilter[]).map((key) => (
-              <TouchableOpacity
-                key={key}
-                onPress={() => setFilter(key)}
-                style={[styles.filterPill, filter === key && styles.filterPillActive]}
-              >
-                <Text style={[styles.filterText, filter === key && styles.filterTextActive]}>
-                  {key === 'all' ? `All (${totalCount})` : key === 'todo' ? `To Buy (${totalCount - boughtCount})` : `Bought (${boughtCount})`}
-                </Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-        </View>
-      )}
+    <View style={styles.container}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 14) }]}>
+        <Text style={styles.headerTitle}>Market List</Text>
+        <Text style={styles.summaryBadge}>{boughtCount}/{totalCount} Bought</Text>
+      </View>
 
-      {visibleItems.length === 0 ? (
-        <View style={styles.emptyBox}>
-          <Text style={styles.emptyText}>
-            {items.length === 0
-              ? 'No market items yet.\nTap + > Customer Request to add one.'
-              : filter === 'todo'
-              ? 'Everything on your market checklist is bought!'
-              : 'No items marked as bought yet.'}
-          </Text>
-        </View>
-      ) : (
-        Object.keys(grouped).map((dateKey) => {
-          const dayItems = grouped[dateKey];
-          const dayBought = dayItems.filter((it) => !!checklist[it.id]).length;
-          return (
-            <View key={dateKey} style={styles.dateCard}>
-              <View style={styles.dateHeader}>
-                <Text style={styles.dateTitle}>📅  {formatDateHeader(dateKey)}</Text>
-                <View style={styles.countBadge}><Text style={styles.countText}>{dayBought}/{dayItems.length} bought</Text></View>
-              </View>
-              {dayItems.map((item) => {
-                const isBought = !!checklist[item.id];
-                return (
-                  <View key={item.id} style={[styles.itemCard, isBought && styles.itemCardBought]}>
-                    <TouchableOpacity onPress={() => handleToggleBought(item)} style={styles.itemRow} activeOpacity={0.75}>
-                      <View style={[styles.checkbox, isBought && styles.checkboxChecked]}>
-                        {isBought && <Ionicons name="checkmark" size={16} color="#0B3B2E" />}
-                      </View>
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.itemName, isBought && styles.itemNameBought]}>{item.productName}</Text>
-                        <Text style={styles.itemSub}>
-                          Qty: {item.qty}  •  For: {item.customerName || 'Store Restock'}
-                          {item.cost > 0 ? `  •  ${currencySymbol}${item.cost}` : ''}
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
-                    <View style={styles.btnRow}>
-                      <TouchableOpacity onPress={() => handleView(item)} style={[styles.btn, styles.viewBtn]}><Text style={styles.btnText}>👁 View</Text></TouchableOpacity>
-                      <TouchableOpacity onPress={() => openEdit(item)} style={[styles.btn, styles.editBtn]}><Text style={styles.btnText}>✏️ Edit</Text></TouchableOpacity>
-                      <TouchableOpacity onPress={() => handleDelete(item)} style={[styles.btn, styles.deleteBtn]}><Text style={styles.btnText}>🗑 Delete</Text></TouchableOpacity>
-                    </View>
-                  </View>
-                );
-              })}
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 16, paddingBottom: 120 }}>
+        {totalCount > 0 && (
+          <View style={styles.summaryCard}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Text style={[styles.summaryTitle, { flex: 1, paddingRight: 8 }]}>Market Shopping Checklist</Text>
+              <Text style={styles.summaryBadge}>{boughtCount}/{totalCount} Bought</Text>
             </View>
-          );
-        })
-      )}
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${Math.round((boughtCount / Math.max(1, totalCount)) * 100)}%` }]} />
+            </View>
+            <Text style={styles.summaryMeta}>
+              Remaining estimated cost: {currencySymbol}{estimatedBudget.toLocaleString('en-GB', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
+            </Text>
+            <View style={styles.filterRow}>
+              {(['all', 'todo', 'bought'] as ChecklistFilter[]).map((key) => (
+                <TouchableOpacity
+                  key={key}
+                  onPress={() => setFilter(key)}
+                  style={[styles.filterPill, filter === key && styles.filterPillActive]}
+                >
+                  <Text style={[styles.filterText, filter === key && styles.filterTextActive]}>
+                    {key === 'all' ? `All (${totalCount})` : key === 'todo' ? `To Buy (${totalCount - boughtCount})` : `Bought (${boughtCount})`}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+        )}
+
+        {errorMsg ? (
+          <View style={styles.emptyBox}>
+            <Text style={styles.emptyText}>{errorMsg}</Text>
+            <TouchableOpacity onPress={load} style={styles.retryBtn}>
+              <Text style={styles.retryBtnText}>Retry</Text>
+            </TouchableOpacity>
+          </View>
+        ) : visibleItems.length === 0 ? (
+          <View style={styles.emptyBox}>
+            <Text style={styles.emptyText}>
+              {items.length === 0
+                ? 'No items yet. Add from Market Plan or Add Item.'
+                : filter === 'todo'
+                ? 'Everything on your market checklist is bought!'
+                : 'No items marked as bought yet.'}
+            </Text>
+          </View>
+        ) : (
+          Object.keys(grouped).map((dateKey) => {
+            const dayItems = grouped[dateKey];
+            const dayBought = dayItems.filter((it) => !!checklist[it.id]).length;
+            return (
+              <View key={dateKey} style={styles.dateCard}>
+                <View style={styles.dateHeader}>
+                  <Text style={styles.dateTitle}>📅  {formatDateHeader(dateKey)}</Text>
+                  <View style={styles.countBadge}><Text style={styles.countText}>{dayBought}/{dayItems.length} bought</Text></View>
+                </View>
+                {dayItems.map((item) => {
+                  const isBought = !!checklist[item.id];
+                  return (
+                    <View key={item.id} style={[styles.itemCard, isBought && styles.itemCardBought]}>
+                      <TouchableOpacity onPress={() => handleToggleBought(item)} style={styles.itemRow} activeOpacity={0.75}>
+                        <View style={[styles.checkbox, isBought && styles.checkboxChecked]}>
+                          {isBought && <Ionicons name="checkmark" size={16} color="#0B3B2E" />}
+                        </View>
+                        <View style={{ flex: 1, paddingRight: 8 }}>
+                          <Text style={[styles.itemName, isBought && styles.itemNameBought]}>{item.productName}</Text>
+                          <Text style={styles.itemSub}>
+                            Qty: {item.qty}  •  For: {item.customerName || 'Store Restock'}
+                            {item.cost > 0 ? `  •  ${currencySymbol}${item.cost}` : ''}
+                          </Text>
+                        </View>
+                      </TouchableOpacity>
+                      <View style={styles.btnRow}>
+                        <TouchableOpacity onPress={() => openEdit(item)} style={[styles.btn, styles.editBtn]}><Text style={styles.btnText}>✏️ Edit</Text></TouchableOpacity>
+                        <TouchableOpacity onPress={() => handleDelete(item)} style={[styles.btn, styles.deleteBtn]}><Text style={styles.btnText}>🗑 Delete</Text></TouchableOpacity>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            );
+          })
+        )}
+
+        <TouchableOpacity
+          onPress={() => router.push('/lpo-create' as any)}
+          style={styles.createLpoBtn}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="document-text-outline" size={18} color="#0B3B2E" />
+          <Text style={styles.createLpoBtnText}>Create LPO from remaining items</Text>
+        </TouchableOpacity>
+      </ScrollView>
 
       <Modal visible={!!editItem} transparent animationType="slide">
         <View style={styles.modalOverlay}>
@@ -318,12 +375,14 @@ export default function MarketScreen() {
           </View>
         </View>
       </Modal>
-    </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: SMARTSTOCK_THEME.colors.surfacePrimary },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingBottom: 12, backgroundColor: '#0B3B2E' },
+  headerTitle: { color: SMARTSTOCK_THEME.colors.cream, fontSize: 22, fontWeight: '800', flex: 1, paddingRight: 8 },
   center: { flex: 1, backgroundColor: SMARTSTOCK_THEME.colors.surfacePrimary, alignItems: 'center', justifyContent: 'center' },
   loadingText: { color: SMARTSTOCK_THEME.colors.cream, marginTop: 10 },
   summaryCard: { backgroundColor: SMARTSTOCK_THEME.colors.surfaceCard, borderRadius: 16, padding: 14, marginBottom: 14, borderWidth: 1, borderColor: '#1E5A48' },
@@ -368,4 +427,8 @@ const styles = StyleSheet.create({
   saveBtnText: { color: '#FFFFFF', fontWeight: '800', fontSize: 15 },
   cancelBtn: { paddingVertical: 12, alignItems: 'center', marginTop: 6 },
   cancelBtnText: { color: '#0B3B2E', fontWeight: '700' },
+  createLpoBtn: { backgroundColor: SMARTSTOCK_THEME.colors.cream, paddingVertical: 14, paddingHorizontal: 16, borderRadius: 12, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8, marginTop: 16 },
+  createLpoBtnText: { color: '#0B3B2E', fontWeight: '800', fontSize: 14 },
+  retryBtn: { backgroundColor: SMARTSTOCK_THEME.colors.cream, paddingHorizontal: 20, paddingVertical: 10, borderRadius: 10, marginTop: 12 },
+  retryBtnText: { color: '#0B3B2E', fontWeight: '800', fontSize: 14 },
 });

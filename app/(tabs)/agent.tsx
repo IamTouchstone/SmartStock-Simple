@@ -1,7 +1,10 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, Pressable, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState, KeyboardAvoidingView, Platform, Keyboard } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, Pressable, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, Image, Linking, AppState, KeyboardAvoidingView, Platform, Keyboard, Share } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
+import { manipulateAsync, SaveFormat } from 'expo-image-manipulator';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import {
   startRecording,
@@ -189,6 +192,8 @@ export default function AgentScreen() {
   const [allowDuplicate, setAllowDuplicate] = useState(false);
   const [noExpiry, setNoExpiry] = useState(false);
   const [forceWebSearch, setForceWebSearch] = useState(false);
+  const [pendingImage, setPendingImage] = useState<{ uri: string; base64: string } | null>(null);
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   // HISTORY + APPROVAL (Priority 4)
   const [showNameApprovalModal, setShowNameApprovalModal] = useState(false);
   const [approvalName, setApprovalName] = useState('');
@@ -870,21 +875,71 @@ export default function AgentScreen() {
     await startListeningLegacy();
   };
 
+  const ensureImageBase64 = async (uri: string, initialBase64?: string | null): Promise<string> => {
+    try {
+      const compressed = await manipulateAsync(
+        uri,
+        [{ resize: { width: 1200 } }],
+        { compress: 0.7, format: SaveFormat.JPEG }
+      );
+      const readB64 = await (FileSystem as any).readAsStringAsync(compressed.uri, { encoding: 'base64' });
+      if (readB64 && String(readB64).trim()) return String(readB64).trim();
+    } catch {}
+    if (initialBase64 && String(initialBase64).trim()) {
+      return String(initialBase64).replace(/^data:image\/\w+;base64,/, '').trim();
+    }
+    try {
+      const rawB64 = await (FileSystem as any).readAsStringAsync(uri, { encoding: 'base64' });
+      if (rawB64 && String(rawB64).trim()) return String(rawB64).trim();
+    } catch {}
+    return '';
+  };
+
+  const handleCopyReply = async (text: string, idx: number) => {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    try {
+      await Clipboard.setStringAsync(clean);
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((curr) => (curr === idx ? null : curr)), 1800);
+    } catch {
+      Alert.alert('Copy', 'Long-press or select text in the message to copy.');
+    }
+  };
+
   const pickImageFromCamera = async (appendMode = false) => {
     const perm = await ImagePicker.requestCameraPermissionsAsync();
     if (!perm.granted) return Alert.alert('Permission required', 'Allow camera access to capture a label photo.');
     const res = await ImagePicker.launchCameraAsync({ quality: 0.6, base64: true });
-    if (res.canceled) return;
-    const uri = res.assets[0].uri; const b64 = res.assets[0].base64!;
-    addMsg('user', appendMode ? 'Additional side photo captured' : 'Label photo captured', uri);
-    readLabel(b64, uri, appendMode);
+    if (res.canceled || !res.assets?.[0]?.uri) return;
+    const uri = res.assets[0].uri;
+    const b64 = await ensureImageBase64(uri, res.assets[0].base64);
+    if (!b64) {
+      Alert.alert('Image Error', 'Could not read image data. Please try another photo.');
+      return;
+    }
+    if (appendMode) {
+      addMsg('user', 'Additional side photo captured', uri);
+      readLabel(b64, uri, true);
+      return;
+    }
+    setPendingImage({ uri, base64: b64 });
   };
   const pickImageFromGallery = async (appendMode = false) => {
     const res = await ImagePicker.launchImageLibraryAsync({ quality: 0.6, base64: true });
-    if (res.canceled) return;
-    const uri = res.assets[0].uri; const b64 = res.assets[0].base64!;
-    addMsg('user', appendMode ? 'Additional side photo selected' : 'Label photo selected', uri);
-    readLabel(b64, uri, appendMode);
+    if (res.canceled || !res.assets?.[0]?.uri) return;
+    const uri = res.assets[0].uri;
+    const b64 = await ensureImageBase64(uri, res.assets[0].base64);
+    if (!b64) {
+      Alert.alert('Image Error', 'Could not read image data. Please try another photo.');
+      return;
+    }
+    if (appendMode) {
+      addMsg('user', 'Additional side photo selected', uri);
+      readLabel(b64, uri, true);
+      return;
+    }
+    setPendingImage({ uri, base64: b64 });
   };
 
   const readLabel = async (base64: string, uri: string, appendMode = false) => {
@@ -1001,9 +1056,14 @@ Rules:
   };
 
   async function handleSend(overrideText?: string, opts?: { isVoiceTurn?: boolean }) {
-    const text = (overrideText ?? input).trim();
-    if (!text) return;
-    if (!overrideText) setInput('');
+    const attached = !overrideText ? pendingImage : null;
+    const rawText = (overrideText ?? input).trim();
+    if (!rawText && !attached) return;
+    const text = rawText || 'Analyze this image and read any visible product details.';
+    if (!overrideText) {
+      setInput('');
+      if (attached) setPendingImage(null);
+    }
 
     // If user sends a new message while assistant is speaking or processing, cancel the old turn immediately
     clearVoiceTimers();
@@ -1020,7 +1080,7 @@ Rules:
     const isVoiceTurn = !!opts?.isVoiceTurn || voiceSessionActiveRef.current;
 
     const historySnapshot = [...msgsRef.current];
-    addMsg('user', text);
+    addMsg('user', text, attached?.uri);
     setChatLoading(true);
     if (isVoiceTurn || (voiceSessionActiveRef.current && !voiceMutedRef.current)) {
       setVoiceStateSafe('processing');
@@ -1046,7 +1106,7 @@ Rules:
         text,
         historySnapshot,
         'chat',
-        undefined,
+        attached?.base64 || undefined,
         forceWebSearch,
         {
           voiceMode: isVoiceTurn,
@@ -1286,11 +1346,11 @@ Rules:
           if (showAgentTipRef.current) dismissAgentTip();
         }}
       >
-        <View style={{ flex: 1, flexShrink: 1, marginRight: 8 }}>
-          <Text style={styles.headerTitle} numberOfLines={1}>SmartStock Agent</Text>
-          <Text style={styles.headerSub} numberOfLines={1}>{scannedLink ? 'Link ready - tap Open Website below' : 'Ask, scan a label, or record a disposal'}</Text>
+        <View style={{ flex: 1, minWidth: 0, marginRight: 6 }}>
+          <Text style={styles.headerTitle} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>SmartStock Agent</Text>
+          <Text style={styles.headerSub} numberOfLines={2}>{scannedLink ? 'Link ready - tap Open Website below' : 'Ask, scan a label, or record a disposal'}</Text>
         </View>
-        <View style={{ flexDirection: 'row', gap: 6, flexShrink: 0 }}>
+        <View style={{ flexDirection: 'row', gap: 4, flexShrink: 0, alignItems: 'center' }}>
           <TouchableOpacity
             onPress={() => (
               voiceState === 'speaking'
@@ -1305,16 +1365,16 @@ Rules:
           >
             <Ionicons
               name={voiceState === 'speaking' ? 'stop' : voiceSessionActive ? 'radio' : listening ? 'stop-outline' : 'mic-outline'}
-              size={14}
+              size={13}
               color={(voiceState === 'speaking' || voiceSessionActive || listening) ? '#fff' : '#FDF6E9'}
             />
             <Text style={styles.onText}>
-              {voiceState === 'speaking' ? 'Interrupt' : voiceSessionActive ? 'End Voice' : listening ? 'Stop' : 'Voice'}
+              {voiceState === 'speaking' ? 'Interrupt' : voiceSessionActive ? 'End' : listening ? 'Stop' : 'Voice'}
             </Text>
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => setMuted(m => { const next = !m; if (next) stopSpeaking(); return next; })} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={16} color="#FDF6E9" /></TouchableOpacity>
+          <TouchableOpacity onPress={() => setMuted(m => { const next = !m; if (next) stopSpeaking(); return next; })} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={14} color="#FDF6E9" /></TouchableOpacity>
           <TouchableOpacity onPress={handleTopScanMe} style={styles.onBadge}>
-            <Ionicons name="globe-outline" size={14} color="#FDF6E9" /><Text style={styles.onText}>SCAN ME</Text>
+            <Ionicons name="globe-outline" size={13} color="#FDF6E9" /><Text style={styles.onText}>Scan</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -1501,7 +1561,13 @@ Rules:
         }}
       >
         {msgs.map((m, i) => (
-          <TouchableOpacity key={i} onPress={() => m.role === 'agent' && speak(m.text, m.speechText)} style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}>
+          <TouchableOpacity
+            key={i}
+            onPress={() => m.role === 'agent' && speak(m.text, m.speechText)}
+            onLongPress={() => m.role === 'agent' && handleCopyReply(m.text, i)}
+            style={[styles.bubble, m.role === 'user' ? styles.userBubble : styles.agentBubble]}
+            activeOpacity={0.85}
+          >
             {m.usedWebSearch ? (
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 6 }}>
                 <Ionicons name="globe-outline" size={12} color="#10B981" />
@@ -1509,7 +1575,7 @@ Rules:
               </View>
             ) : null}
             {m.image ? <Image source={{ uri: m.image }} style={{ width: '100%', height: 160, borderRadius: 10, marginBottom: 8 }} /> : null}
-            <Text style={styles.bubbleText}>{m.text}</Text>
+            <Text style={styles.bubbleText} selectable>{m.text}</Text>
             {m.sources && m.sources.length > 0 ? (
               <View style={{ marginTop: 8, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
                 <Text style={{ color: '#8AA99B', fontSize: 10, fontWeight: '700', marginBottom: 4 }}>Sources:</Text>
@@ -1522,7 +1588,15 @@ Rules:
                 ))}
               </View>
             ) : null}
-            <Text style={{ color: '#8AA99B', fontSize: 10, marginTop: 6, textAlign: 'right' }}>{m.time}</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: m.role === 'agent' ? 'space-between' : 'flex-end', marginTop: 6 }}>
+              {m.role === 'agent' ? (
+                <TouchableOpacity onPress={() => handleCopyReply(m.text, i)} style={styles.copyBtn} hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}>
+                  <Ionicons name={copiedIdx === i ? 'checkmark-outline' : 'copy-outline'} size={12} color={copiedIdx === i ? '#10B981' : '#8AA99B'} />
+                  <Text style={[styles.copyBtnText, copiedIdx === i && { color: '#10B981' }]}>{copiedIdx === i ? 'Copied' : 'Copy'}</Text>
+                </TouchableOpacity>
+              ) : null}
+              <Text style={{ color: '#8AA99B', fontSize: 10 }}>{m.time}</Text>
+            </View>
           </TouchableOpacity>
         ))}
         {(ocrLoading || chatLoading) && <View style={[styles.bubble, styles.agentBubble]}><ActivityIndicator color="#FDF6E9" /><Text style={styles.bubbleText}>{ocrLoading ? 'Reading label...' : 'Thinking...'}</Text></View>}
@@ -1581,6 +1655,26 @@ Rules:
           </Pressable>
         </View>
       ) : null}
+      {pendingImage ? (
+        <View style={styles.pendingImageBar}>
+          <Image source={{ uri: pendingImage.uri }} style={styles.pendingThumb} />
+          <Text style={styles.pendingLabel} numberOfLines={1}>Photo attached — ask or tap Send</Text>
+          <TouchableOpacity
+            onPress={() => {
+              const img = pendingImage;
+              setPendingImage(null);
+              addMsg('user', 'Label photo', img.uri);
+              readLabel(img.base64, img.uri, false);
+            }}
+            style={styles.scanLabelChip}
+          >
+            <Text style={styles.scanLabelChipText}>Scan Label</Text>
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => setPendingImage(null)} style={{ padding: 4 }}>
+            <Ionicons name="close-circle" size={20} color="#CBD5E1" />
+          </TouchableOpacity>
+        </View>
+      ) : null}
       <View style={[styles.inputBar, keyboardVisible && { paddingBottom: 10 }]}>
         <TouchableOpacity onPress={() => pickImageFromGallery(false)} style={styles.iconBtn}><Ionicons name="image-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
         <TouchableOpacity onPress={() => pickImageFromCamera(false)} style={styles.iconBtn}><Ionicons name="camera-outline" size={20} color="#FDF6E9" /></TouchableOpacity>
@@ -1601,7 +1695,7 @@ Rules:
             }
             setInput(val);
           }}
-          placeholder="Type a message..."
+          placeholder={pendingImage ? 'Ask about this image or tap Send...' : 'Type a message...'}
           placeholderTextColor="#8AA99B"
           style={styles.input}
           multiline
@@ -1758,12 +1852,12 @@ Rules:
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0F241D' },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12, backgroundColor: '#0B3B2E' },
-  headerTitle: { color: '#FDF6E9', fontSize: 16, fontWeight: '800' },
-  headerSub: { color: '#8AA99B', fontSize: 11, marginTop: 2 },
-  headerIconBtn: { backgroundColor: '#1E3A30', width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2A4A3E' },
-  onBadge: { backgroundColor: '#1E3A30', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 6, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
-  voicePillBtn: { backgroundColor: '#1E3A30', paddingHorizontal: 10, paddingVertical: 8, borderRadius: 20, flexDirection: 'row', alignItems: 'center', gap: 5, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 10, backgroundColor: '#0B3B2E' },
+  headerTitle: { color: '#FDF6E9', fontSize: 15, fontWeight: '800' },
+  headerSub: { color: '#8AA99B', fontSize: 11, marginTop: 2, lineHeight: 14 },
+  headerIconBtn: { backgroundColor: '#1E3A30', width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center', borderWidth: 1, borderColor: '#2A4A3E' },
+  onBadge: { backgroundColor: '#1E3A30', paddingHorizontal: 8, paddingVertical: 6, borderRadius: 16, flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
+  voicePillBtn: { backgroundColor: '#1E3A30', paddingHorizontal: 8, paddingVertical: 6, borderRadius: 16, flexDirection: 'row', alignItems: 'center', gap: 4, borderWidth: 1, borderColor: '#2A4A3E', flexShrink: 0 },
   voicePillBtnActive: { backgroundColor: '#EF4444', borderColor: '#EF4444' },
   voiceBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#134E3D', borderBottomWidth: 1, borderBottomColor: '#2A4A3E' },
   voicePillCollapsedRow: { paddingHorizontal: 14, paddingVertical: 4, backgroundColor: '#0F241D', alignItems: 'flex-start' },
@@ -1779,12 +1873,19 @@ const styles = StyleSheet.create({
   voiceCtrlText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
   interruptBtn: { backgroundColor: '#DC2626', paddingHorizontal: 14, paddingVertical: 7, borderRadius: 14, borderWidth: 1, borderColor: '#FCA5A5' },
   interruptBtnText: { color: '#FFFFFF', fontSize: 12, fontWeight: '800' },
-  onText: { color: '#FDF6E9', fontSize: 11, fontWeight: '700' },
+  onText: { color: '#FDF6E9', fontSize: 10, fontWeight: '700' },
   chat: { flex: 1 },
   bubble: { padding: 14, borderRadius: 14, marginBottom: 10, maxWidth: '85%' },
   agentBubble: { backgroundColor: '#1E3A30', alignSelf: 'flex-start' },
   userBubble: { backgroundColor: '#0B3B2E', alignSelf: 'flex-end', borderWidth: 1, borderColor: '#2A4A3E' },
   bubbleText: { color: '#FDF6E9', fontSize: 14, lineHeight: 20 },
+  copyBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 10, backgroundColor: '#0B3B2E', borderWidth: 1, borderColor: '#2A4A3E' },
+  copyBtnText: { color: '#8AA99B', fontSize: 10, fontWeight: '700' },
+  pendingImageBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingVertical: 8, backgroundColor: '#134E3D', borderTopWidth: 1, borderTopColor: '#2A4A3E' },
+  pendingThumb: { width: 38, height: 38, borderRadius: 8 },
+  pendingLabel: { flex: 1, color: '#FDF6E9', fontSize: 12, fontWeight: '600' },
+  scanLabelChip: { backgroundColor: '#FDF6E9', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12 },
+  scanLabelChipText: { color: '#0B3B2E', fontSize: 11, fontWeight: '800' },
   inputBar: { flexDirection: 'row', alignItems: 'center', gap: 6, padding: 12, backgroundColor: '#0B3B2E', paddingBottom: 28 },
   holdToTalkRow: { paddingHorizontal: 12, paddingTop: 2, paddingBottom: 6, backgroundColor: '#0F241D' },
   holdToTalkBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#134E3D', borderWidth: 1, borderColor: '#10B981', borderRadius: 20, paddingVertical: 9, paddingHorizontal: 16, minHeight: 40 },

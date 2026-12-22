@@ -158,13 +158,13 @@ function buildPublicShareUrl(shareToken) {
   const base = String(
     process.env.FILE_SHARE_BASE_URL ||
     process.env.APP_BASE_URL ||
-    'https://smartstock.app'
+    ''
   ).replace(/\/+$/, '');
-  return `${base}/share/${encodeURIComponent(shareToken)}`;
+  return base ? `${base}/share/${encodeURIComponent(shareToken)}` : `/share/${encodeURIComponent(shareToken)}`;
 }
 
 function getAppDownloadUrl() {
-  return String(process.env.SMARTSTOCK_APP_DOWNLOAD_URL || 'https://smartstock.app/download').trim();
+  return String(process.env.SMARTSTOCK_APP_DOWNLOAD_URL || '').trim();
 }
 
 function getShareExpiryDays() {
@@ -274,8 +274,8 @@ function createFileShareService(deps) {
         ``,
         `View / Download file (no app required): ${shareUrl}`,
         `Link expires on ${String(shareDoc.expires_at).slice(0, 10)}.`,
-        ``,
-        `Optional: Download SmartStock App: ${appUrl}`,
+        appUrl ? `` : null,
+        appUrl ? `Optional: Get SmartStock App: ${appUrl}` : null,
       ].filter((l) => l !== null).join('\n');
 
       const html = `
@@ -288,7 +288,7 @@ function createFileShareService(deps) {
             ${shareDoc.note ? `<div style="color:#FDF6E9;font-size:13px;margin-top:8px;">Note: ${escapeHtml(shareDoc.note)}</div>` : ''}
           </div>
           <a href="${escapeHtml(shareUrl)}" style="display:inline-block;background:#F59E0B;color:#0B3B2E;text-decoration:none;font-weight:800;padding:12px 20px;border-radius:8px;font-size:14px;">View & Download File</a>
-          <p style="margin:16px 0 0 0;color:#8AA99B;font-size:11px;">No SmartStock account needed. Optional: <a href="${escapeHtml(appUrl)}" style="color:#FDF6E9;">Download SmartStock App</a></p>
+          <p style="margin:16px 0 0 0;color:#8AA99B;font-size:11px;">No SmartStock account needed.${appUrl ? ` Optional: <a href="${escapeHtml(appUrl)}" style="color:#FDF6E9;">Get SmartStock App</a>` : ''}</p>
         </div>
       `;
 
@@ -416,24 +416,28 @@ function createFileShareService(deps) {
       }
     }
 
-    const fileCheck = validateFileInput({
-      file_name: body.file_name,
-      file_type: body.file_type,
-      file_size: body.file_size,
-      file_base64: body.file_base64,
-      file_buffer: body.file_buffer,
-      storage_path: body.storage_path,
-      file_url: body.file_url,
-      org_id,
-    });
-    if (!fileCheck.ok) {
-      const err = new Error(fileCheck.error);
-      err.statusCode = 400;
-      throw err;
+    let fileCheck = { ok: true, file_name: sanitizeFileName(body.file_name || 'document.pdf'), file_type: 'application/pdf', file_size: 0, buffer: null, storage_path: '', isRemoteUrl: false };
+    const isLpoShareWithoutFile = String(body.doc_type || '').toLowerCase() === 'lpo' && !!body.order_id && !body.file_base64 && !body.file_buffer && !body.storage_path && !body.file_url;
+    if (!isLpoShareWithoutFile) {
+      fileCheck = validateFileInput({
+        file_name: body.file_name,
+        file_type: body.file_type,
+        file_size: body.file_size,
+        file_base64: body.file_base64,
+        file_buffer: body.file_buffer,
+        storage_path: body.storage_path,
+        file_url: body.file_url,
+        org_id,
+      });
+      if (!fileCheck.ok) {
+        const err = new Error(fileCheck.error);
+        err.statusCode = 400;
+        throw err;
+      }
     }
 
     let recipient_uid = body.recipient_uid ? String(body.recipient_uid).trim() : null;
-    let recipient_org_id = null;
+    let recipient_org_id = body.recipient_org_id ? String(body.recipient_org_id).trim().toUpperCase() : null;
     let recipient_name = String(body.recipient_name || '').trim();
     let recipient_phone = body.recipient_phone ? notificationService.normalizeE164Phone(body.recipient_phone) : null;
     let recipient_email = body.recipient_email ? String(body.recipient_email).trim().toLowerCase() : null;
@@ -461,6 +465,8 @@ function createFileShareService(deps) {
       recipient_name = recipient_name || recData.fullName || recData.name || recData.org_name || 'SmartStock User';
       recipient_email = recipient_email || (recData.email ? String(recData.email).trim().toLowerCase() : null);
       recipient_phone = recipient_phone || notificationService.normalizeE164Phone(recData.phone || recData.phone_number || recData.whatsapp || '');
+    } else if (recipient_org_id) {
+      recipient_name = recipient_name || recipient_org_id;
     } else {
       if (!recipient_name) {
         const err = new Error('MISSING_RECIPIENT_NAME');
@@ -474,18 +480,18 @@ function createFileShareService(deps) {
       }
     }
 
-    const deliveryChannel = body.channel ? String(body.channel).toLowerCase() : (recipient_uid ? 'push' : (recipient_phone ? 'whatsapp' : 'email'));
-    if (!recipient_uid && !['sms', 'whatsapp', 'email'].includes(deliveryChannel)) {
+    const deliveryChannel = body.channel ? String(body.channel).toLowerCase() : ((recipient_uid || recipient_org_id) ? 'push' : (recipient_phone ? 'whatsapp' : 'email'));
+    if (!recipient_uid && !recipient_org_id && !['sms', 'whatsapp', 'email'].includes(deliveryChannel)) {
       const err = new Error('INVALID_DELIVERY_CHANNEL');
       err.statusCode = 400;
       throw err;
     }
-    if (!recipient_uid && deliveryChannel === 'email' && !recipient_email) {
+    if (!recipient_uid && !recipient_org_id && deliveryChannel === 'email' && !recipient_email) {
       const err = new Error('MISSING_RECIPIENT_EMAIL');
       err.statusCode = 400;
       throw err;
     }
-    if (!recipient_uid && (deliveryChannel === 'sms' || deliveryChannel === 'whatsapp') && !recipient_phone) {
+    if (!recipient_uid && !recipient_org_id && (deliveryChannel === 'sms' || deliveryChannel === 'whatsapp') && !recipient_phone) {
       const err = new Error('MISSING_RECIPIENT_PHONE');
       err.statusCode = 400;
       throw err;
@@ -499,14 +505,16 @@ function createFileShareService(deps) {
     const expiryDays = getShareExpiryDays();
     const expires_at = new Date(Date.now() + expiryDays * 24 * 60 * 60 * 1000).toISOString();
 
-    const uploadRes = await uploadOrVerifyStorage({
-      org_id,
-      shareId,
-      file_name: fileCheck.file_name,
-      file_type: fileCheck.file_type,
-      buffer: fileCheck.buffer,
-      storage_path: fileCheck.storage_path || body.storage_path,
-    });
+    const uploadRes = isLpoShareWithoutFile
+      ? { storage_path: '', uploadedByBackend: false, isRemoteUrl: false }
+      : await uploadOrVerifyStorage({
+          org_id,
+          shareId,
+          file_name: fileCheck.file_name,
+          file_type: fileCheck.file_type,
+          buffer: fileCheck.buffer,
+          storage_path: fileCheck.storage_path || body.storage_path,
+        });
 
     const sender_name = String(user?.profile?.fullName || user?.profile?.name || user?.email || 'Sender').trim();
     const sender_org_name = String(user?.profile?.org_name || org_id).trim();
@@ -547,7 +555,7 @@ function createFileShareService(deps) {
     };
 
     let deliveryResult = { ok: true, status: 'IN_APP', provider_id: null };
-    if (!recipient_uid) {
+    if (!recipient_uid && !recipient_org_id) {
       deliveryResult = await sendExternalShareMessage({
         channel: deliveryChannel,
         toEmail: recipient_email,
@@ -887,6 +895,8 @@ function createFileShareService(deps) {
         throw err;
       }
       docSnap = s;
+    } else if (recipient_org_id) {
+      recipient_name = recipient_name || recipient_org_id;
     } else {
       const err = new Error('MISSING_SHARE_IDENTIFIER');
       err.statusCode = 400;
@@ -953,6 +963,113 @@ function createFileShareService(deps) {
     return { ok: true, id: docSnap.id, status: nextStatus, ...(signedUrl ? { signedUrl } : {}) };
   }
 
+  async function respondToShare({ user, shareId, action, approvedByName }) {
+    const db = getDb();
+    const cleanAction = String(action || '').trim();
+    if (cleanAction !== 'Accepted' && cleanAction !== 'Declined') {
+      const err = new Error('INVALID_ACTION');
+      err.statusCode = 400;
+      throw err;
+    }
+    const ref = db.collection('file_shares').doc(String(shareId || '').trim());
+    const snap = await ref.get();
+    if (!snap.exists) {
+      const err = new Error('SHARE_NOT_FOUND');
+      err.statusCode = 404;
+      throw err;
+    }
+    const share = snap.data() || {};
+    const userOrg = String(user.org_id || '').trim().toUpperCase();
+    const shareOrg = String(share.org_id || '').trim().toUpperCase();
+    const recOrg = String(share.recipient_org_id || '').trim().toUpperCase();
+
+    if (shareOrg === userOrg) {
+      const err = new Error('SENDER_CANNOT_RESPOND');
+      err.statusCode = 403;
+      throw err;
+    }
+    const isReceiver = share.recipient_uid === user.uid || (recOrg && recOrg === userOrg);
+    if (!isReceiver) {
+      const err = new Error('WRONG_ORG');
+      err.statusCode = 403;
+      throw err;
+    }
+    if (share.revoked) {
+      const err = new Error('SHARE_REVOKED');
+      err.statusCode = 410;
+      throw err;
+    }
+    if (share.expires_at && new Date(share.expires_at).getTime() <= Date.now()) {
+      const err = new Error('SHARE_EXPIRED');
+      err.statusCode = 410;
+      throw err;
+    }
+
+    const now = new Date().toISOString();
+    const byName = String(approvedByName || user?.profile?.fullName || user?.profile?.name || user?.email || 'Receiver').trim();
+    await ref.update({
+      status: cleanAction,
+      responded_at: now,
+      responded_by_name: byName,
+      updated_at: now,
+    });
+
+    if (share.order_id) {
+      const lpoRef = db.collection('lpos').doc(String(share.order_id).trim());
+      const lpoSnap = await lpoRef.get();
+      if (lpoSnap.exists) {
+        const lpoData = lpoSnap.data() || {};
+        const prevHistory = Array.isArray(lpoData.history) ? lpoData.history : [];
+        await lpoRef.set(
+          {
+            status: cleanAction,
+            approvedByName: byName,
+            updatedAt: now,
+            history: [
+              ...prevHistory,
+              { at: now, status: cleanAction, byName, note: `LPO ${cleanAction} via SmartStock` },
+            ],
+          },
+          { merge: true }
+        );
+      }
+    }
+
+    await db.collection('file_share_events').add({
+      share_id: snap.id,
+      org_id: share.org_id,
+      actor: user.uid,
+      action: cleanAction.toUpperCase(),
+      created_at: now,
+    });
+
+    // Notify sender org
+    const notifRef = db.collection('notifications').doc();
+    await notifRef.set({
+      id: notifRef.id,
+      org_id: shareOrg,
+      branch: 'Main Warehouse',
+      sku: share.order_id || share.invoice_id || 'SHARE',
+      product_name: `${user?.profile?.org_name || userOrg} ${cleanAction.toLowerCase()} ${share.file_name || share.doc_type || 'shared item'}`,
+      type: 'FILE_SHARED',
+      stage: `SHARE_${cleanAction.toUpperCase()}`,
+      dedupeKey: `${shareOrg}_${snap.id}_${cleanAction}`,
+      qty: 1,
+      threshold: 0,
+      expiry_date: null,
+      batch_no: '',
+      share_id: snap.id,
+      status: 'SENT',
+      read: false,
+      read_at: null,
+      created_at: now,
+      updated_at: now,
+      resolved_at: null,
+    });
+
+    return { ok: true, id: snap.id, status: cleanAction };
+  }
+
   return {
     MAX_FILE_SIZE_BYTES,
     validateFileInput,
@@ -961,6 +1078,7 @@ function createFileShareService(deps) {
     getPublicShareByToken,
     revokeShare,
     markViewedOrDownloaded,
+    respondToShare,
     buildPublicShareUrl,
     getAppDownloadUrl,
   };

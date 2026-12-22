@@ -41,7 +41,7 @@ const STEPS: WalkthroughStep[] = [
   {
     key: 'quick-actions',
     title: 'Quick Actions get you there fast',
-    body: 'Add Item, Market, Orders, Requests, Shelf, Expiry, Activity, Company — tap one to jump straight there.',
+    body: 'Add Item, Market List, LPO, Requests, Shelf, Expiry, Activity, Company — tap one to jump straight there.',
     nextLabel: 'Next',
     skipLabel: 'Skip',
     showBack: true,

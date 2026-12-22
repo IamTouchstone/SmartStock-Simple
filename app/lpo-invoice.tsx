@@ -7,6 +7,7 @@ import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIn
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { getLpoById, changeLpoStatus, Lpo } from '../services/lpoService';
 import ShareDocumentModal from '../components/ShareDocumentModal';
@@ -85,10 +86,17 @@ export default function LpoInvoiceScreen() {
     setPdfBusy(true);
     try {
       const { uri } = await Print.printToFileAsync({ html: buildInvoiceHtml() });
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `${isReceipt ? 'Receipt' : 'Invoice'} ${invoiceNumber}` });
+      const safeName = `${String(invoiceNumber || lpo.lpoNumber || 'document').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
+      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
+      if (uri.startsWith('http://') || uri.startsWith('https://')) {
+        await FileSystem.downloadAsync(uri, targetUri);
       } else {
-        Alert.alert('PDF Created', uri);
+        await FileSystem.copyAsync({ from: uri, to: targetUri });
+      }
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `${isReceipt ? 'Receipt' : 'Invoice'} ${invoiceNumber}` });
+      } else {
+        Alert.alert('PDF Created', targetUri);
       }
     } catch (e: any) {
       Alert.alert('PDF Error', e?.message || 'Could not create PDF.');

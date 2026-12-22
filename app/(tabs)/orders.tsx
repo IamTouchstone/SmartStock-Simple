@@ -6,7 +6,7 @@ import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIn
 import { useRouter, useFocusEffect } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
-import { getLpos, getLpoCounts, filterLposByStatus, buildShareLink, buildShareText, Lpo, LpoStatus, LPO_SHARE_BASE_URL } from '../../services/lpoService';
+import { getLpos, getLpoCounts, filterLposByStatus, buildShareText, Lpo, LpoStatus } from '../../services/lpoService';
 import { getCompanyProfile, saveCompanyProfile, CompanyProfile, emptyCompanyProfile } from '../../services/companyService';
 import { getAuthSession } from '../../services/inventoryService';
 
@@ -149,7 +149,7 @@ export default function OrdersScreen() {
 
   const handleShareLpo = async (lpo: Lpo) => {
     try {
-      await Share.share({ message: buildShareText(lpo), url: buildShareLink(lpo), title: `LPO ${lpo.lpoNumber}` });
+      await Share.share({ message: buildShareText(lpo), title: `LPO ${lpo.lpoNumber}` });
     } catch {}
   };
 
@@ -180,8 +180,8 @@ export default function OrdersScreen() {
   return (
     <View style={styles.container}>
       <View style={styles.header}>
-        <Text style={styles.title}>Orders</Text>
-        <Text style={styles.subtitle}>LPOs • Company letterhead & logo</Text>
+        <Text style={styles.title}>LPO</Text>
+        <Text style={styles.subtitle}>Local Purchase Orders</Text>
       </View>
 
       <View style={styles.topPills}>
@@ -245,7 +245,7 @@ export default function OrdersScreen() {
                       <Text style={styles.shareText}>Share</Text>
                     </TouchableOpacity>
                   </View>
-                  <Text style={styles.linkHint} numberOfLines={1}>{buildShareLink(lpo)}</Text>
+                  <Text style={styles.linkHint} numberOfLines={1}>Approved by: {lpo.approvedByName || '-'}</Text>
                 </TouchableOpacity>
               ))
             )}
@@ -280,17 +280,13 @@ export default function OrdersScreen() {
               <Ionicons name="create-outline" size={16} color="#0B3B2E" />
               <Text style={styles.editCompanyText}>Edit Company Profile</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => router.push('/market-checklist' as any)} style={[styles.editCompanyBtn, { backgroundColor: '#10B981', marginTop: 10 }]}>
-  <Ionicons name="cart-outline" size={16} color="#fff" />
-  <Text style={[styles.editCompanyText, { color: '#fff' }]}>Open Market / Shopping List</Text>
-</TouchableOpacity>
             <Text style={styles.voiceHint}>Logo + Letterhead are optional. If no letterhead, PDF uses Logo + Company Name + Address — still professional.</Text>
           </View>
 
           <View style={styles.infoCard}>
             <Text style={styles.infoTitle}>How LPO sharing works</Text>
             <Text style={styles.infoText}>1. Create LPO → Approve with your name</Text>
-            <Text style={styles.infoText}>2. Share link on WhatsApp — supplier opens it, no app needed</Text>
+            <Text style={styles.infoText}>2. Share LPO details or PDF on WhatsApp with your supplier</Text>
             <Text style={styles.infoText}>3. Supplier views PDF, Accepts / Declines with name</Text>
             <Text style={styles.infoText}>4. Supplier marks Delivered, uploads Invoice</Text>
             <Text style={styles.infoText}>5. You mark Paid. Both sides see the same status.</Text>

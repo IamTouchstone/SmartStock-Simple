@@ -16,7 +16,6 @@ const SECTIONS: { heading: string; items: Item[] }[] = [
   {
     heading: 'Sales',
     items: [
-      { title: 'Market Buy', sub: 'Buy stock from the market', icon: 'storefront-outline', route: '/market' },
       { title: 'Requests', sub: 'Customer requests and orders', icon: 'people-outline', route: '/requests' },
     ],
   },

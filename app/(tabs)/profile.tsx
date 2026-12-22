@@ -10,6 +10,7 @@ import {
   Image
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -221,7 +222,7 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Version</Text>
-            <Text style={styles.infoValue}>1.1.7 (Production Release)</Text>
+            <Text style={styles.infoValue}>{Constants.expoConfig?.version ?? "1.2.0"} (Production Release)</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Database</Text>
@@ -249,7 +250,7 @@ export default function ProfileScreen() {
         >
           <Text style={styles.logoutBtnText}>Sign Out</Text>
         </TouchableOpacity>
-        <Text style={styles.versionFooter}>SmartStock v1.1.7</Text>
+        <Text style={styles.versionFooter}>SmartStock v{Constants.expoConfig?.version ?? "1.2.0"}</Text>
       </ScrollView>
     </View>
   );

@@ -5,6 +5,7 @@ import React, { useState, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, TextInput, RefreshControl } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { getAuthSession } from '../services/inventoryService';
 
 const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
@@ -15,8 +16,22 @@ type ChecklistItem = {
   addedToInventory?: boolean;
 };
 
+function cleanChecklistName(it: any): string {
+  const candidates = [it?.name, it?.title, it?.productName, it?.itemName, it?.product_name];
+  for (const c of candidates) {
+    const val = String(c || '').trim();
+    if (val && !val.includes('ORG-')) return val;
+  }
+  const raw = String(it?.itemKey || it?.sku || it?.id || candidates.find(Boolean) || '').trim();
+  if (!raw) return 'Market Item';
+  const stripped = raw.replace(/^ORG-[^-]+-\d+-/i, '').replace(/^\d{10,}-/, '');
+  const spaced = stripped.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return spaced ? spaced.replace(/\b\w/g, (ch) => ch.toUpperCase()) : 'Market Item';
+}
+
 export default function MarketChecklistScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [items, setItems] = useState<ChecklistItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -37,17 +52,20 @@ export default function MarketChecklistScreen() {
       });
       const data = await res.json().catch(() => ({} as any));
       const list = Array.isArray(data?.items) ? data.items : Array.isArray(data?.checklist) ? data.checklist : [];
-      setItems(list.map((it: any, i: number) => ({
-        id: String(it.id || it.itemKey || i),
-        itemKey: String(it.itemKey || it.id || `item-${i}`),
-        productName: String(it.productName || it.name || ''),
-        sku: it.sku || '',
-        marketDate: it.marketDate || '',
-        checked: !!it.checked,
-        actualQty: it.actualQty ?? null,
-        actualPrice: it.actualPrice ?? null,
-        addedToInventory: !!it.addedToInventory,
-      })));
+      setItems(list.map((it: any, i: number) => {
+        const resolvedName = cleanChecklistName(it);
+        return {
+          id: String(it.id || it.itemKey || i),
+          itemKey: String(it.itemKey || it.id || `item-${i}`),
+          productName: resolvedName,
+          sku: it.sku || '',
+          marketDate: it.marketDate || '',
+          checked: !!it.checked,
+          actualQty: it.actualQty ?? null,
+          actualPrice: it.actualPrice ?? null,
+          addedToInventory: !!it.addedToInventory,
+        };
+      }));
     } catch (e) { console.log('market list load error', e); }
     finally { setLoading(false); setRefreshing(false); }
   }, []);
@@ -109,12 +127,12 @@ export default function MarketChecklistScreen() {
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 12) + 8 }]}>
         <TouchableOpacity onPress={() => router.back()}><Ionicons name="arrow-back-outline" size={22} color="#FDF6E9" /></TouchableOpacity>
         <Text style={styles.headerTitle}>Market List</Text>
-        <Text style={{ color: '#FDF6E9', fontSize: 12 }}>{checkedCount}/{items.length} bought</Text>
+        <Text style={styles.headerCount}>{checkedCount}/{items.length} Bought</Text>
       </View>
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 100 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor="#FDF6E9" />}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 120 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor="#FDF6E9" />}>
         <Text style={styles.label}>MARKET DATE (YYYY-MM-DD)</Text>
         <TextInput style={styles.input} value={marketDate} onChangeText={setMarketDate} placeholder="2026-12-10" placeholderTextColor="#8AA99B" />
         <Text style={styles.label}>ADD ITEM</Text>
@@ -128,15 +146,19 @@ export default function MarketChecklistScreen() {
         ) : items.map(it => (
           <TouchableOpacity key={it.id} onPress={() => toggleItem(it)} style={[styles.itemRow, it.checked && { opacity: 0.6 }]}>
             <View style={[styles.check, it.checked && styles.checkOn]}>{it.checked ? <Text style={{ color: '#0B3B2E', fontWeight: '800' }}>✓</Text> : null}</View>
-            <View style={{ flex: 1 }}>
+            <View style={{ flex: 1, paddingRight: 8 }}>
               <Text style={[styles.itemName, it.checked && { textDecorationLine: 'line-through' }]}>{it.productName}</Text>
-              <Text style={styles.itemMeta}>{it.marketDate ? `Market: ${it.marketDate} • ` : ''}{it.sku ? `SKU: ${it.sku}` : 'Tap to mark bought'}</Text>
+              <Text style={styles.itemMeta}>
+                {it.marketDate ? `Market: ${it.marketDate} • ` : ''}
+                {it.sku ? `SKU: ${it.sku} • ` : ''}
+                {it.checked ? 'Bought ✓' : 'Tap to tick when bought'}
+              </Text>
             </View>
             <Ionicons name="chevron-forward-outline" size={16} color="#8AA99B" />
           </TouchableOpacity>
         ))}
         <TouchableOpacity onPress={() => router.push('/lpo-create' as any)} style={[styles.primaryBtn, { backgroundColor: '#FDF6E9', marginTop: 20 }]}>
-          <Text style={[styles.primaryText, { color: '#0B3B2E' }]}>Create LPO from Market List</Text>
+          <Text style={[styles.primaryText, { color: '#0B3B2E' }]}>Create LPO from remaining items</Text>
         </TouchableOpacity>
         <Text style={styles.hint}>After market, tick items you bought, then create an LPO for the remaining items if you need supplier delivery.</Text>
       </ScrollView>
@@ -146,8 +168,9 @@ export default function MarketChecklistScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#0F241D' },
-  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12, backgroundColor: '#0B3B2E' },
-  headerTitle: { color: '#FDF6E9', fontSize: 17, fontWeight: '800' },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, paddingBottom: 12, backgroundColor: '#0B3B2E' },
+  headerTitle: { color: '#FDF6E9', fontSize: 17, fontWeight: '800', flex: 1, paddingHorizontal: 12 },
+  headerCount: { color: '#FDF6E9', fontSize: 12, fontWeight: '700', flexShrink: 0 },
   label: { color: '#8AA99B', fontSize: 11, fontWeight: '700', letterSpacing: 0.5, marginBottom: 6, marginTop: 12 },
   input: { backgroundColor: '#1E3A30', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 12, borderRadius: 10, borderWidth: 1, borderColor: '#2A4A3E', fontSize: 15 },
   addBtn: { backgroundColor: '#FDF6E9', paddingHorizontal: 16, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },

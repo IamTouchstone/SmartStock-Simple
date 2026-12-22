@@ -24,6 +24,7 @@ import {
   markFileShareViewed,
   FileShareItem,
 } from '../services/inventoryService';
+import { respondToShare, getCleanShareTitle } from '../services/scanService';
 import ShareDocumentModal from '../components/ShareDocumentModal';
 
 function formatDate(iso?: string): string {
@@ -124,6 +125,16 @@ export default function SharedFilesScreen() {
     setReceived((prev) => prev.map((x) => (x.id === item.id ? { ...x, status: res.status || 'Viewed' } : x)));
   };
 
+  const handleRespond = async (item: FileShareItem, action: 'Accepted' | 'Declined') => {
+    if (!orgId) return;
+    const res = await respondToShare(orgId, item.id, action);
+    if (!res.success) {
+      Alert.alert('Error', res.error || `Could not ${action.toLowerCase()} item.`);
+      return;
+    }
+    setReceived((prev) => prev.map((x) => (x.id === item.id ? { ...x, status: res.status || action } : x)));
+  };
+
   const handleRevoke = async (item: FileShareItem) => {
     if (!orgId) return;
     Alert.alert('Revoke Share Link?', `Recipients will no longer be able to access ${item.file_name}.`, [
@@ -147,19 +158,26 @@ export default function SharedFilesScreen() {
 
   const renderItem = ({ item }: { item: FileShareItem }) => {
     const isRevoked = !!item.revoked || item.status === 'Revoked';
+    const cleanTitle = getCleanShareTitle(item);
+    const isLpoItem = String(item.doc_type || '').toLowerCase() === 'lpo' || !!item.order_id;
+    const canRespond = isLpoItem && tab === 'received' && !isRevoked && item.status !== 'Accepted' && item.status !== 'Declined';
+    const senderLabel = item.sender_org_name && !String(item.sender_org_name).startsWith('ORG-')
+      ? item.sender_org_name
+      : (item.sender_name || 'SmartStock User');
+    const receiverLabel = item.recipient_name || 'SmartStock User';
     return (
       <View style={styles.card}>
         <View style={styles.cardTop}>
           <View style={{ flex: 1 }}>
-            <Text style={styles.fileName} numberOfLines={1}>{item.file_name}</Text>
+            <Text style={styles.fileName} numberOfLines={1}>{cleanTitle}</Text>
             <Text style={styles.metaText}>
-              {tab === 'received'
-                ? `From: ${item.sender_name} (${item.sender_org_name || item.org_id})`
-                : `To: ${item.recipient_name}${item.recipient_org_id ? ` (${item.recipient_org_id})` : ''}`}
+              {tab === 'received' ? `From: ${senderLabel}` : `To: ${receiverLabel}`}
             </Text>
           </View>
           <View style={[styles.badge, isRevoked && { backgroundColor: '#7F1D1D' }]}>
-            <Text style={styles.badgeText}>{item.status}</Text>
+            <Text style={styles.badgeText}>
+              {item.status === 'Viewed' ? '✓ Viewed' : item.status}
+            </Text>
           </View>
         </View>
 
@@ -184,11 +202,21 @@ export default function SharedFilesScreen() {
                 <Text style={styles.btnSecondaryText}>Mark Viewed</Text>
               </TouchableOpacity>
             ) : null}
+            {canRespond ? (
+              <>
+                <TouchableOpacity onPress={() => handleRespond(item, 'Accepted')} style={[styles.btnSecondary, { borderColor: '#10B981' }]}>
+                  <Text style={[styles.btnSecondaryText, { color: '#34D399' }]}>Accept</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => handleRespond(item, 'Declined')} style={[styles.btnSecondary, { borderColor: '#EF4444' }]}>
+                  <Text style={[styles.btnSecondaryText, { color: '#FCA5A5' }]}>Decline</Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
           </View>
         ) : (
           <View style={styles.actionsRow}>
             <Text style={styles.statsText}>
-              Views: {item.view_count || 0} • Downloads: {item.download_count || 0}
+              Views: {item.view_count || 0} • Expires: {formatDate(item.expires_at)}
             </Text>
             {!isRevoked ? (
               <TouchableOpacity
@@ -293,7 +321,7 @@ export default function SharedFilesScreen() {
             <TouchableOpacity onPress={() => { setViewerUrl(null); setViewerItem(null); }}>
               <Ionicons name="close" size={24} color="#FDF6E9" />
             </TouchableOpacity>
-            <Text style={styles.viewerTitle} numberOfLines={1}>{viewerItem?.file_name || 'Document'}</Text>
+            <Text style={styles.viewerTitle} numberOfLines={1}>{viewerItem ? getCleanShareTitle(viewerItem) : 'Document'}</Text>
             <TouchableOpacity onPress={() => { if (viewerUrl) Linking.openURL(viewerUrl); }}>
               <Ionicons name="download-outline" size={22} color="#F59E0B" />
             </TouchableOpacity>

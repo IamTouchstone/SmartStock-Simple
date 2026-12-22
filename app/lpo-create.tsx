@@ -1,7 +1,7 @@
 // app/lpo-create.tsx - Create LPO
 // Buyer = Company Profile (auto). Supplier = typed / picked. Items = Inventory or manual.
 // Totals ALWAYS recalculated. Approval name REQUIRED.
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -30,6 +30,9 @@ export default function LpoCreateScreen() {
   const [paymentTerms, setPaymentTerms] = useState('Payment on delivery');
   const [notes, setNotes] = useState('');
   const [approvalName, setApprovalName] = useState('');
+  const [missingFields, setMissingFields] = useState<Record<string, boolean>>({});
+  const scrollRef = useRef<any>(null);
+  const fieldPositions = useRef<Record<string, number>>({});
   // Add item form
   const [showAddItem, setShowAddItem] = useState(false);
   const [newName, setNewName] = useState('');
@@ -132,35 +135,49 @@ export default function LpoCreateScreen() {
     const price = Number(priceStr) || 0;
     setItems((prev) => prev.map((it) => (it.id === id ? { ...it, unitPrice: price, total: it.quantity * price } : it)));
   };
-    const handleSave = async () => {
+  const clearMissing = (key: string) => {
+    setMissingFields((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
+  };
+
+  const failField = (key: string, title: string, msg: string) => {
+    setMissingFields((prev) => ({ ...prev, [key]: true }));
+    const y = fieldPositions.current[key];
+    if (typeof y === 'number') {
+      scrollRef.current?.scrollTo({ y: Math.max(0, y - 24), animated: true });
+    }
+    Alert.alert(title, msg);
+  };
+
+  const handleSave = async () => {
     if (!company?.companyName?.trim()) {
-      Alert.alert('Company profile first', 'Set Company Profile first in Orders > Company, then create LPO.');
+      Alert.alert('Company profile first', 'Set Company Profile first in Company, then create LPO.');
       return;
     }
     if (!supplierName.trim()) {
-      Alert.alert('Validation', 'Enter supplier name.');
+      failField('supplierName', 'Validation', 'Enter supplier name.');
       return;
     }
     if (items.length === 0) {
-      Alert.alert('Validation', 'Add at least one item.');
+      failField('items', 'Validation', 'Add at least one item.');
       return;
     }
     if (!deliveryLocation.trim()) {
-      Alert.alert('Validation', 'Enter delivery location.');
+      failField('deliveryLocation', 'Validation', 'Enter delivery location.');
       return;
     }
     if (!deliveryDate.trim()) {
-      Alert.alert('Validation', 'Enter delivery date (YYYY-MM-DD).');
+      failField('deliveryDate', 'Validation', 'Enter delivery date (YYYY-MM-DD).');
       return;
     }
     if (!paymentTerms.trim()) {
-      Alert.alert('Validation', 'Enter payment terms.');
+      failField('paymentTerms', 'Validation', 'Enter payment terms.');
       return;
     }
-    if (!approvalName.trim()) {
-      Alert.alert('Approval required', 'Type your full name to approve this LPO.');
+    if (approvalName.trim().length < 2) {
+      failField('approvalName', 'Approval required', 'Type your name (at least 2 characters) to approve this LPO.');
       return;
     }
+    setMissingFields({});
     setSaving(true);
     try {
       const res = await createLpo(
@@ -193,7 +210,7 @@ export default function LpoCreateScreen() {
         setSaving(false);
         return;
       }
-      Alert.alert('LPO Created', `${res.lpo?.lpoNumber} created as Draft. Share it from Orders to send to supplier.`, [
+      Alert.alert('LPO Created', `${res.lpo?.lpoNumber} created as Draft. Share it from LPO to send to supplier.`, [
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
@@ -221,16 +238,26 @@ export default function LpoCreateScreen() {
         <Text style={styles.headerTitle}>New LPO</Text>
         <View style={{ width: 22 }} />
       </View>
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 100 }} showsVerticalScrollIndicator={false}>
+      <ScrollView ref={scrollRef} contentContainerStyle={{ padding: 16, paddingBottom: 100 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Buyer — From Company Profile</Text>
-          <Text style={styles.cardText}>{company?.companyName || 'No company set — go to Orders > Company first'}</Text>
+          <Text style={styles.cardText}>{company?.companyName || 'No company set — go to Company first'}</Text>
           <Text style={styles.cardSub}>{company?.address || ''}</Text>
           <Text style={styles.cardSub}>{company?.phone || ''}{company?.phone && company?.email ? ' • ' : ''}{company?.email || ''}</Text>
         </View>
 
-        <Text style={styles.label}>SUPPLIER NAME *</Text>
-        <TextInput style={styles.input} placeholder="e.g. Mama Nkechi Wholesale" placeholderTextColor="#8AA99B" value={supplierName} onChangeText={setSupplierName} autoCapitalize="words" />
+        <View onLayout={(e) => { fieldPositions.current.supplierName = e.nativeEvent.layout.y; }}>
+          <Text style={[styles.label, missingFields.supplierName && { color: '#EF4444' }]}>SUPPLIER NAME *</Text>
+          <TextInput
+            style={[styles.input, missingFields.supplierName && styles.inputError]}
+            placeholder="e.g. Mama Nkechi Wholesale"
+            placeholderTextColor="#8AA99B"
+            value={supplierName}
+            onChangeText={(t) => { setSupplierName(t); if (t.trim()) clearMissing('supplierName'); }}
+            autoCapitalize="words"
+          />
+          {missingFields.supplierName ? <Text style={styles.errorHint}>Supplier name is required.</Text> : null}
+        </View>
         <Text style={styles.label}>SUPPLIER PHONE</Text>
         <TextInput style={styles.input} placeholder="e.g. 0803..." placeholderTextColor="#8AA99B" value={supplierPhone} onChangeText={setSupplierPhone} keyboardType="phone-pad" />
         <Text style={styles.label}>SUPPLIER EMAIL (Optional)</Text>
@@ -238,14 +265,14 @@ export default function LpoCreateScreen() {
         <Text style={styles.label}>SUPPLIER ADDRESS</Text>
         <TextInput style={[styles.input, { minHeight: 50, textAlignVertical: 'top' }]} placeholder="Supplier address" placeholderTextColor="#8AA99B" value={supplierAddress} onChangeText={setSupplierAddress} multiline />
 
-        <View style={styles.sectionRow}>
-          <Text style={[styles.label, { flex: 1 }]}>ITEMS ({items.length})</Text>
-          <TouchableOpacity onPress={() => setShowAddItem(true)} style={styles.smallBtn}><Text style={styles.smallBtnText}>+ Manual</Text></TouchableOpacity>
-          <TouchableOpacity onPress={openInventoryPicker} style={[styles.smallBtn, { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E' }]}><Text style={[styles.smallBtnText, { color: '#FDF6E9' }]}>Pick from Stock</Text></TouchableOpacity>
+        <View onLayout={(e) => { fieldPositions.current.items = e.nativeEvent.layout.y; }} style={styles.sectionRow}>
+          <Text style={[styles.label, { flex: 1 }, missingFields.items && { color: '#EF4444' }]}>ITEMS ({items.length})</Text>
+          <TouchableOpacity onPress={() => { setShowAddItem(true); clearMissing('items'); }} style={styles.smallBtn}><Text style={styles.smallBtnText}>+ Manual</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => { openInventoryPicker(); clearMissing('items'); }} style={[styles.smallBtn, { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E' }]}><Text style={[styles.smallBtnText, { color: '#FDF6E9' }]}>Pick from Stock</Text></TouchableOpacity>
         </View>
 
         {items.length === 0 ? (
-          <View style={styles.emptyItems}>
+          <View style={[styles.emptyItems, missingFields.items && styles.inputError]}>
             <Text style={styles.emptyText}>No items yet. Tap + Manual or Pick from Stock.</Text>
           </View>
         ) : (
@@ -277,12 +304,18 @@ export default function LpoCreateScreen() {
         <TextInput style={styles.input} keyboardType="numeric" value={deliveryFee} onChangeText={setDeliveryFee} placeholder="0" placeholderTextColor="#8AA99B" />
         <Text style={styles.label}>DISCOUNT</Text>
         <TextInput style={styles.input} keyboardType="numeric" value={discount} onChangeText={setDiscount} placeholder="0" placeholderTextColor="#8AA99B" />
-        <Text style={styles.label}>DELIVERY LOCATION *</Text>
-        <TextInput style={styles.input} value={deliveryLocation} onChangeText={setDeliveryLocation} placeholder="Main Warehouse" placeholderTextColor="#8AA99B" />
-        <Text style={styles.label}>DELIVERY DATE (YYYY-MM-DD) *</Text>
-        <TextInput style={styles.input} value={deliveryDate} onChangeText={setDeliveryDate} placeholder="2026-12-15" placeholderTextColor="#8AA99B" />
-        <Text style={styles.label}>PAYMENT TERMS *</Text>
-        <TextInput style={styles.input} value={paymentTerms} onChangeText={setPaymentTerms} placeholder="Payment on delivery" placeholderTextColor="#8AA99B" />
+        <View onLayout={(e) => { fieldPositions.current.deliveryLocation = e.nativeEvent.layout.y; }}>
+          <Text style={[styles.label, missingFields.deliveryLocation && { color: '#EF4444' }]}>DELIVERY LOCATION *</Text>
+          <TextInput style={[styles.input, missingFields.deliveryLocation && styles.inputError]} value={deliveryLocation} onChangeText={(t) => { setDeliveryLocation(t); if (t.trim()) clearMissing('deliveryLocation'); }} placeholder="Main Warehouse" placeholderTextColor="#8AA99B" />
+        </View>
+        <View onLayout={(e) => { fieldPositions.current.deliveryDate = e.nativeEvent.layout.y; }}>
+          <Text style={[styles.label, missingFields.deliveryDate && { color: '#EF4444' }]}>DELIVERY DATE (YYYY-MM-DD) *</Text>
+          <TextInput style={[styles.input, missingFields.deliveryDate && styles.inputError]} value={deliveryDate} onChangeText={(t) => { setDeliveryDate(t); if (t.trim()) clearMissing('deliveryDate'); }} placeholder="2026-12-15" placeholderTextColor="#8AA99B" />
+        </View>
+        <View onLayout={(e) => { fieldPositions.current.paymentTerms = e.nativeEvent.layout.y; }}>
+          <Text style={[styles.label, missingFields.paymentTerms && { color: '#EF4444' }]}>PAYMENT TERMS *</Text>
+          <TextInput style={[styles.input, missingFields.paymentTerms && styles.inputError]} value={paymentTerms} onChangeText={(t) => { setPaymentTerms(t); if (t.trim()) clearMissing('paymentTerms'); }} placeholder="Payment on delivery" placeholderTextColor="#8AA99B" />
+        </View>
         <Text style={styles.label}>NOTES (Optional)</Text>
         <TextInput style={[styles.input, { minHeight: 60, textAlignVertical: 'top' }]} value={notes} onChangeText={setNotes} placeholder="e.g. Deliver before 12pm, call on arrival" placeholderTextColor="#8AA99B" multiline />
 
@@ -296,11 +329,21 @@ export default function LpoCreateScreen() {
           </View>
         </View>
 
-        <Text style={[styles.label, { color: '#FBBF24' }]}>TYPE YOUR FULL NAME TO APPROVE *</Text>
-        <TextInput style={[styles.input, { borderColor: '#F59E0B' }]} placeholder="e.g. Chukwuebuka Bernie" placeholderTextColor="#8AA99B" value={approvalName} onChangeText={setApprovalName} autoCapitalize="words" />
-        <Text style={styles.hint}>This name will be recorded as created-by + approved-by in LPO history.</Text>
+        <View onLayout={(e) => { fieldPositions.current.approvalName = e.nativeEvent.layout.y; }}>
+          <Text style={[styles.label, { color: missingFields.approvalName ? '#EF4444' : '#FBBF24' }]}>TYPE YOUR NAME TO APPROVE *</Text>
+          <TextInput
+            style={[styles.input, { borderColor: missingFields.approvalName ? '#EF4444' : '#F59E0B', borderWidth: missingFields.approvalName ? 2 : 1 }]}
+            placeholder="Type your name"
+            placeholderTextColor="#8AA99B"
+            value={approvalName}
+            onChangeText={(t) => { setApprovalName(t); if (t.trim().length >= 2) clearMissing('approvalName'); }}
+            autoCapitalize="words"
+          />
+          {missingFields.approvalName ? <Text style={styles.errorHint}>Enter at least 2 characters to approve.</Text> : null}
+          <Text style={styles.hint}>This name will be recorded as created-by + approved-by in LPO history.</Text>
+        </View>
 
-        <TouchableOpacity onPress={handleSave} disabled={saving} style={[styles.saveBtn, { backgroundColor: approvalName.trim() ? '#FDF6E9' : '#334155' }]}>
+        <TouchableOpacity onPress={handleSave} disabled={saving} style={[styles.saveBtn, { backgroundColor: approvalName.trim().length >= 2 ? '#FDF6E9' : '#334155' }]}>
           {saving ? <ActivityIndicator color="#0B3B2E" /> : <Text style={styles.saveText}>Create LPO as Draft</Text>}
         </TouchableOpacity>
       </ScrollView>
@@ -361,6 +404,8 @@ const styles = StyleSheet.create({
   label: { color: '#8AA99B', fontSize: 11, fontWeight: '700', letterSpacing: 0.5, marginTop: 14, marginBottom: 6 },
   miniLabel: { color: '#8AA99B', fontSize: 10, fontWeight: '700', marginBottom: 4 },
   input: { backgroundColor: '#1E3A30', color: '#FFFFFF', paddingHorizontal: 14, paddingVertical: 12, borderRadius: 10, borderWidth: 1, borderColor: '#2A4A3E', fontSize: 15 },
+  inputError: { borderColor: '#EF4444', borderWidth: 2 },
+  errorHint: { color: '#FCA5A5', fontSize: 11, fontWeight: '700', marginTop: 4 },
   sectionRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
   smallBtn: { backgroundColor: '#FDF6E9', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 20 },
   smallBtnText: { color: '#0B3B2E', fontSize: 12, fontWeight: '800' },

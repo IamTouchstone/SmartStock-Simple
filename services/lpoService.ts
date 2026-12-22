@@ -12,10 +12,10 @@
 // - Share token: random, per LPO, for public link
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAuthSession } from './inventoryService';
+import { APP_DOWNLOAD_URL } from '../constants/config';
 
 export const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
-export const LPO_SHARE_BASE_URL = 'https://smartstock.app/lpo';
-export const LPO_APP_DOWNLOAD_URL = 'https://smartstock.app/download';
+export { APP_DOWNLOAD_URL };
 
 export type LpoStatus = 'Draft' | 'Sent' | 'Accepted' | 'Declined' | 'Delivered' | 'Invoiced' | 'Paid';
 
@@ -141,19 +141,25 @@ function makeShareToken(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function buildShareLink(lpo: Pick<Lpo, 'lpoNumber' | 'shareToken'>): string {
-  return `${LPO_SHARE_BASE_URL}/${encodeURIComponent(lpo.lpoNumber)}?token=${encodeURIComponent(lpo.shareToken)}`;
-}
-
 export function buildShareText(lpo: Lpo): string {
+  const sym = lpo.currencySymbol || '₦';
+  const itemLines = (lpo.items || [])
+    .map(
+      (it, i) =>
+        `${i + 1}. ${it.name}${it.size ? ` (${it.size})` : ''} — Qty: ${it.quantity} x ${sym}${Number(it.unitPrice || 0).toLocaleString('en-GB')} = ${sym}${Number(it.total || 0).toLocaleString('en-GB')}`
+    )
+    .join('\n');
   return (
-    `SmartStock LPO ${lpo.lpoNumber}\n` +
-    `From: ${lpo.buyerName}\n` +
-    `To: ${lpo.supplierName}\n` +
-    `Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}\n` +
-    `Delivery: ${lpo.deliveryDate || '-'} - ${lpo.deliveryLocation}\n\n` +
-    `View / Accept / Download PDF (no app needed):\n${buildShareLink(lpo)}\n\n` +
-    `Optional: Download SmartStock to track all your LPOs:\n${LPO_APP_DOWNLOAD_URL}`
+    `LOCAL PURCHASE ORDER\n` +
+    `LPO Number: ${lpo.lpoNumber}\n` +
+    `Buyer: ${lpo.buyerName}\n` +
+    `Supplier: ${lpo.supplierName}\n\n` +
+    `Items:\n${itemLines || '-'}\n\n` +
+    `Total: ${sym}${Number(lpo.grandTotal || 0).toLocaleString('en-GB')}\n` +
+    `Delivery Date: ${lpo.deliveryDate || '-'}\n` +
+    `Delivery Location: ${lpo.deliveryLocation || '-'}\n` +
+    `Payment Terms: ${lpo.paymentTerms || '-'}\n` +
+    `Approved By: ${lpo.approvedByName || '-'}`
   );
 }
 
@@ -257,7 +263,7 @@ export async function createLpo(
   orgId?: string
 ): Promise<{ success: boolean; error?: string; lpo?: Lpo }> {
   const approver = (approvedByName || '').trim();
-  if (!approver) return { success: false, error: 'Type your full name to approve this LPO.' };
+  if (approver.length < 2) return { success: false, error: 'Type your name (at least 2 characters) to approve this LPO.' };
   const org = orgId || (await getCurrentOrgId());
   if (!org) return { success: false, error: 'Not logged in. Please log in again.' };
   if (!input.supplierName.trim()) return { success: false, error: 'Enter supplier name.' };

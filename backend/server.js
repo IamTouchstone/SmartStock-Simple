@@ -1850,6 +1850,125 @@ app.post('/api/share/mark-viewed', async (req, res) => {
   }
 });
 
+const SMART_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const resolveRateLimits = new Map();
+
+function generateRandomSmartId() {
+  const bytes = crypto.randomBytes(6);
+  let out = 'SS-';
+  for (let i = 0; i < 6; i++) {
+    out += SMART_ID_ALPHABET[bytes[i] % SMART_ID_ALPHABET.length];
+  }
+  return out;
+}
+
+function isResolveRateLimited(key, limitPerMinute = 20) {
+  const now = Date.now();
+  const oneMinAgo = now - 60 * 1000;
+  const list = (resolveRateLimits.get(key) || []).filter((ts) => ts > oneMinAgo);
+  if (list.length >= limitPerMinute) {
+    resolveRateLimits.set(key, list);
+    return true;
+  }
+  list.push(now);
+  resolveRateLimits.set(key, list);
+  return false;
+}
+
+app.post('/api/share/smart-id', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const org_id = String(user.org_id || '').trim().toUpperCase();
+    if (!org_id) return res.status(403).json({ ok: false, error: 'NO_ORG' });
+
+    const settingsRef = db.collection('company_settings').doc(org_id);
+    const settingsSnap = await settingsRef.get();
+    const existing = settingsSnap.exists ? (settingsSnap.data() || {}) : {};
+    if (existing.smart_id && /^SS-[2-9A-HJ-NP-Z]{6}$/.test(String(existing.smart_id))) {
+      return res.json({
+        ok: true,
+        smart_id: existing.smart_id,
+        org_id,
+        companyName: existing.companyName || user?.profile?.org_name || org_id,
+      });
+    }
+
+    let smartId = '';
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const candidate = generateRandomSmartId();
+      const dupSnap = await db.collection('company_settings').where('smart_id', '==', candidate).limit(1).get();
+      if (dupSnap.empty) {
+        smartId = candidate;
+        break;
+      }
+    }
+    if (!smartId) {
+      return res.status(500).json({ ok: false, error: 'SMART_ID_GENERATION_FAILED' });
+    }
+
+    const now = new Date().toISOString();
+    const companyName = existing.companyName || user?.profile?.org_name || org_id;
+    await settingsRef.set({ org_id, companyName, smart_id: smartId, updated_at: now }, { merge: true });
+
+    const role = String(user?.profile?.role || '').toLowerCase();
+    if (role === 'owner' || role === 'admin') {
+      await db.collection('users').doc(user.uid).set({ smart_id: smartId, updated_at: now }, { merge: true });
+    }
+
+    return res.json({ ok: true, smart_id: smartId, org_id, companyName });
+  } catch (e) {
+    return handleRouteError(res, e, 'SMART_ID_FAILED');
+  }
+});
+
+app.get('/api/share/resolve/:smartId', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    if (isResolveRateLimited(user.uid || req.ip || 'unknown', 20)) {
+      return res.status(429).json({ ok: false, error: 'RATE_LIMITED' });
+    }
+    const smartId = String(req.params.smartId || '').trim().toUpperCase();
+    if (!/^SS-[2-9A-HJ-NP-Z]{6}$/.test(smartId)) {
+      return res.status(400).json({ ok: false, error: 'INVALID_SMART_ID' });
+    }
+    const snap = await db.collection('company_settings').where('smart_id', '==', smartId).limit(1).get();
+    if (snap.empty) {
+      return res.status(404).json({ ok: false, error: 'SMART_ID_NOT_FOUND' });
+    }
+    const data = snap.docs[0].data() || {};
+    return res.json({
+      ok: true,
+      org_id: String(data.org_id || snap.docs[0].id).toUpperCase(),
+      companyName: data.companyName || data.org_id || 'SmartStock Business',
+      smart_id: data.smart_id,
+    });
+  } catch (e) {
+    return handleRouteError(res, e, 'RESOLVE_SMART_ID_FAILED');
+  }
+});
+
+app.post('/api/share/respond', async (req, res) => {
+  try {
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    assertOrgMatch(user, body.org_id);
+    const result = await fileShareService.respondToShare({
+      user,
+      shareId: body.shareId || body.id,
+      action: body.action,
+      approvedByName: body.approvedByName || body.byName,
+    });
+    return res.json({ ok: true, success: true, ...result });
+  } catch (e) {
+    if (e?.statusCode) {
+      return res.status(e.statusCode).json({ ok: false, success: false, error: e.message });
+    }
+    return handleRouteError(res, e, 'SHARE_RESPOND_FAILED');
+  }
+});
+
 app.get('/api/share/:token', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });

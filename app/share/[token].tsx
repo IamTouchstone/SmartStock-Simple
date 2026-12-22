@@ -15,6 +15,7 @@ import { useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { getPublicShare, FileShareItem } from '../../services/inventoryService';
+import { APP_DOWNLOAD_URL } from '../../constants/config';
 
 export default function PublicShareViewerScreen() {
   const params = useLocalSearchParams<{ token?: string }>();
@@ -23,7 +24,7 @@ export default function PublicShareViewerScreen() {
   const [loading, setLoading] = useState(true);
   const [share, setShare] = useState<FileShareItem | null>(null);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
-  const [appDownloadUrl, setAppDownloadUrl] = useState<string>('https://smartstock.app/download');
+  const [appDownloadUrl, setAppDownloadUrl] = useState<string>(APP_DOWNLOAD_URL);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showInlinePreview, setShowInlinePreview] = useState(false);
 
@@ -43,7 +44,11 @@ export default function PublicShareViewerScreen() {
     } else {
       setShare(res.share);
       setDownloadUrl(res.downloadUrl || null);
-      if (res.appDownloadUrl) setAppDownloadUrl(res.appDownloadUrl);
+      if (APP_DOWNLOAD_URL && res.appDownloadUrl) {
+        setAppDownloadUrl(res.appDownloadUrl);
+      } else {
+        setAppDownloadUrl(APP_DOWNLOAD_URL);
+      }
     }
     setLoading(false);
   }, [token]);
@@ -72,9 +77,11 @@ export default function PublicShareViewerScreen() {
         <TouchableOpacity onPress={loadShare} style={styles.retryBtn}>
           <Text style={styles.retryBtnText}>Try Again</Text>
         </TouchableOpacity>
-        <TouchableOpacity onPress={() => Linking.openURL(appDownloadUrl)} style={styles.appLinkBtn}>
-          <Text style={styles.appLinkText}>Download SmartStock App - Free</Text>
-        </TouchableOpacity>
+        {appDownloadUrl ? (
+          <TouchableOpacity onPress={() => Linking.openURL(appDownloadUrl)} style={styles.appLinkBtn}>
+            <Text style={styles.appLinkText}>Get SmartStock App</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
     );
   }
@@ -161,16 +168,18 @@ export default function PublicShareViewerScreen() {
           </View>
         ) : null}
 
-        <View style={styles.promoCard}>
-          <Text style={styles.promoTitle}>Track all your orders & invoices in one app</Text>
-          <Text style={styles.promoSub}>Optional — no account needed to view or download this file.</Text>
-          <TouchableOpacity
-            onPress={() => Linking.openURL(appDownloadUrl)}
-            style={styles.promoBtn}
-          >
-            <Text style={styles.promoBtnText}>Download SmartStock App - Free</Text>
-          </TouchableOpacity>
-        </View>
+        {appDownloadUrl ? (
+          <View style={styles.promoCard}>
+            <Text style={styles.promoTitle}>Track all your orders & invoices in one app</Text>
+            <Text style={styles.promoSub}>Optional — no account needed to view or download this file.</Text>
+            <TouchableOpacity
+              onPress={() => Linking.openURL(appDownloadUrl)}
+              style={styles.promoBtn}
+            >
+              <Text style={styles.promoBtnText}>Get SmartStock App</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
       </ScrollView>
     </View>
   );

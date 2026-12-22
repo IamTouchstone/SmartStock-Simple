@@ -1209,6 +1209,7 @@ export interface FileShareItem {
 export interface SendFileShareInput {
   org_id: string;
   recipient_uid?: string;
+  recipient_org_id?: string;
   recipient_name?: string;
   recipient_phone?: string;
   recipient_email?: string;
@@ -1416,6 +1417,7 @@ export async function sendFileShare(input: SendFileShareInput): Promise<{
         body: JSON.stringify({
           org_id: input.org_id,
           recipient_uid: input.recipient_uid,
+          recipient_org_id: input.recipient_org_id,
           recipient_name: input.recipient_name,
           recipient_phone: input.recipient_phone,
           recipient_email: input.recipient_email,

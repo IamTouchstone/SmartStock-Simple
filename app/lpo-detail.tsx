@@ -8,8 +8,9 @@ import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
+import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
-import { getLpoById, changeLpoStatus, buildShareLink, buildShareText, Lpo } from '../services/lpoService';
+import { getLpoById, changeLpoStatus, buildShareText, Lpo } from '../services/lpoService';
 import ShareDocumentModal from '../components/ShareDocumentModal';
 
 export default function LpoDetailScreen() {
@@ -136,7 +137,7 @@ export default function LpoDetailScreen() {
   const handleShare = async () => {
     if (!lpo) return;
     try {
-      await Share.share({ message: buildShareText(lpo), url: buildShareLink(lpo), title: `LPO ${lpo.lpoNumber}` });
+      await Share.share({ message: buildShareText(lpo), title: `LPO ${lpo.lpoNumber}` });
     } catch {}
   };
 
@@ -164,14 +165,21 @@ export default function LpoDetailScreen() {
           ${lpo.invoiceNumber ? `<div style="margin-top:16px;">Invoice: ${lpo.invoiceNumber} • Amount: ${lpo.currencySymbol}${(lpo.invoiceAmount || 0).toLocaleString('en-GB')}</div>` : ''}
           ${lpo.paymentMethod ? `<div>Payment: ${lpo.paymentMethod} ${lpo.paymentReference ? '• Ref: ' + lpo.paymentReference : ''} ${lpo.paymentDate ? '• ' + lpo.paymentDate : ''}</div>` : ''}
           <div style="margin-top:28px;display:flex;justify-content:space-between;font-size:13px;"><div>Buyer: ${lpo.approvedByName}<br/>Signature: ___________________</div><div>Supplier: ___________________<br/>Signature: ___________________</div></div>
-          <div style="margin-top:20px;color:#888;font-size:11px;">This LPO is an approval to supply, not proof of payment. Share link: ${buildShareLink(lpo)}</div>
+          <div style="margin-top:20px;color:#888;font-size:11px;">This LPO is an approval to supply, not proof of payment.</div>
         </body></html>
       `;
       const { uri } = await Print.printToFileAsync({ html });
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
+      const safeName = `${String(lpo.lpoNumber || 'LPO').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
+      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
+      if (uri.startsWith('http://') || uri.startsWith('https://')) {
+        await FileSystem.downloadAsync(uri, targetUri);
       } else {
-        Alert.alert('PDF Created', uri);
+        await FileSystem.copyAsync({ from: uri, to: targetUri });
+      }
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
+      } else {
+        Alert.alert('PDF Created', targetUri);
       }
     } catch (e: any) {
       Alert.alert('PDF Error', e?.message || 'Could not create PDF.');
@@ -296,14 +304,13 @@ export default function LpoDetailScreen() {
             </TouchableOpacity>
           ) : null}
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-            <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share Link</Text></TouchableOpacity>
+            <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share LPO</Text></TouchableOpacity>
             <TouchableOpacity onPress={() => setShowShareDoc(true)} style={[styles.secondaryBtn, { flex: 1, borderColor: '#F59E0B' }]}><Text style={[styles.secondaryText, { color: '#F59E0B' }]}>Share File</Text></TouchableOpacity>
             <TouchableOpacity onPress={handleGeneratePdf} disabled={pdfBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
               {pdfBusy ? <ActivityIndicator color="#FDF6E9" size="small" /> : <Text style={styles.secondaryText}>Download PDF</Text>}
             </TouchableOpacity>
           </View>
-          <Text style={styles.hint}>Share link works without app. Downloading SmartStock is optional.</Text>
-          <Text style={styles.hint} selectable numberOfLines={2}>{buildShareLink(lpo)}</Text>
+          <Text style={styles.hint}>Share LPO details as plain text or send the generated PDF.</Text>
         </View>
 
         <View style={styles.card}>
