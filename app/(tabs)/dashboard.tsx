@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
   StyleSheet,
   Text,
@@ -15,9 +15,15 @@ import {
 } from 'react-native';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { getAuthSession, getDashboardSummary, getInventory } from '../../services/inventoryService';
+import {
+  getAuthSession,
+  getDashboardSummary,
+  getInventory,
+  getInventoryLocalOnly,
+  computeDashboardSummaryFromProducts,
+} from '../../services/inventoryService';
 import { snoozeAlert, SnoozeOption, filterVisibleAlerts, clearAllSnoozedAlerts } from '../../services/alertsService';
-import { syncAll } from '../../services/syncService';
+import { syncAll, subscribeSyncStatus, SyncStatus } from '../../services/syncService';
 
 type AlertItem = {
   id: string;
@@ -48,7 +54,6 @@ function normalizeNgPhone(raw: string): string {
 export default function DashboardScreen() {
   const router = useRouter();
   const [homeTab, setHomeTab] = useState<HomeTab>('alerts');
-  const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [syncing, setSyncing] = useState<boolean>(false);
   const [orgName, setOrgName] = useState<string>('SmartStock');
@@ -66,8 +71,62 @@ export default function DashboardScreen() {
   const [showSnooze, setShowSnooze] = useState<boolean>(false);
   const [userEmail, setUserEmail] = useState<string>('');
   const [userPhone, setUserPhone] = useState<string>('');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>({ state: 'idle', pendingCount: 0, lastSyncedAt: null, lastError: null });
+  const lastFetchedAtRef = useRef<number>(0);
+  const inFlightRef = useRef<boolean>(false);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    return subscribeSyncStatus((status) => setSyncStatus(status));
+  }, []);
+
+  const buildAlerts = useCallback(async (summary: Stats, items: any[]) => {
+    const newAlerts: AlertItem[] = [];
+    if ((summary?.lowStockAlerts ?? 0) > 0) {
+      newAlerts.push({
+        id: 'low-1',
+        type: 'LOW_STOCK',
+        message: `${summary.lowStockAlerts} items are low on stock - reorder now!`,
+      });
+    }
+    if ((summary?.expiredCount ?? 0) > 0) {
+      newAlerts.push({
+        id: 'exp-1',
+        type: 'EXPIRED',
+        message: `${summary.expiredCount} items EXPIRED - remove from shelf now!`,
+      });
+    }
+    if ((summary?.expiring3MonthsCount ?? 0) > 0) {
+      newAlerts.push({
+        id: 'exp-3m',
+        type: 'EXPIRING_3_MONTHS',
+        message: `${summary.expiring3MonthsCount} items expire in next 3 months - sell first!`,
+      });
+    }
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const tomorrowStr = tomorrow.toDateString();
+    const hasMarketTomorrow = (items || []).some((p: any) => {
+      const dates = p.market_dates || p.marketDates || [];
+      return dates.some((d: string) => {
+        const dd = new Date(d);
+        return !isNaN(dd.getTime()) && dd.toDateString() === tomorrowStr;
+      });
+    });
+    if (hasMarketTomorrow) {
+      newAlerts.push({
+        id: 'market-1',
+        type: 'MARKET_DAY',
+        message: 'Tomorrow is Market Day! Check low stock & expired items.',
+      });
+    }
+    const visibleAlerts = await filterVisibleAlerts(newAlerts);
+    setHiddenAlertCount(Math.max(0, newAlerts.length - visibleAlerts.length));
+    setAlerts(visibleAlerts);
+  }, []);
+
+  const loadData = useCallback(async (forceRefresh = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const { user } = await getAuthSession();
       if (!user) {
@@ -79,81 +138,54 @@ export default function DashboardScreen() {
       setUserEmail(user.email || '');
       setUserPhone(user.phone || '');
 
-      const summary: any = await getDashboardSummary(user.org_id);
-      setStats({
-        totalProducts: summary?.totalProducts ?? 0,
-        lowStockAlerts: summary?.lowStockAlerts ?? 0,
-        totalUnits: summary?.totalUnits ?? 0,
-        expiredCount: summary?.expiredCount ?? 0,
-        expiring3MonthsCount: summary?.expiring3MonthsCount ?? 0,
-      });
+      // 1. Instant local-first render from SQLite (no blocking spinner)
+      const localItems = await getInventoryLocalOnly(user.org_id);
+      if (localItems.length > 0) {
+        const localSummary = computeDashboardSummaryFromProducts(localItems);
+        setStats(localSummary);
+        await buildAlerts(localSummary, localItems);
+      }
 
-      const newAlerts: AlertItem[] = [];
-      if ((summary?.lowStockAlerts ?? 0) > 0) {
-        newAlerts.push({
-          id: 'low-1',
-          type: 'LOW_STOCK',
-          message: `${summary.lowStockAlerts} items are low on stock - reorder now!`,
-        });
+      // 2. Skip network call if recently refreshed and not forced
+      const now = Date.now();
+      if (!forceRefresh && localItems.length > 0 && now - lastFetchedAtRef.current < 15_000) {
+        return;
       }
-      if ((summary?.expiredCount ?? 0) > 0) {
-        newAlerts.push({
-          id: 'exp-1',
-          type: 'EXPIRED',
-          message: `${summary.expiredCount} items EXPIRED - remove from shelf now!`,
-        });
-      }
-      if ((summary?.expiring3MonthsCount ?? 0) > 0) {
-        newAlerts.push({
-          id: 'exp-3m',
-          type: 'EXPIRING_3_MONTHS',
-          message: `${summary.expiring3MonthsCount} items expire in next 3 months - sell first!`,
-        });
-      }
-      try {
-        const items = await getInventory(user.org_id).catch(() => []);
-        const tomorrow = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        const tomorrowStr = tomorrow.toDateString();
-        const hasMarketTomorrow = (items || []).some((p: any) => {
-          const dates = p.market_dates || p.marketDates || [];
-          return dates.some((d: string) => {
-            const dd = new Date(d);
-            return !isNaN(dd.getTime()) && dd.toDateString() === tomorrowStr;
-          });
-        });
-        if (hasMarketTomorrow) {
-          newAlerts.push({
-            id: 'market-1',
-            type: 'MARKET_DAY',
-            message: 'Tomorrow is Market Day! Check low stock & expired items.',
-          });
-        }
-      } catch {}
-      const visibleAlerts = await filterVisibleAlerts(newAlerts);
-      setHiddenAlertCount(Math.max(0, newAlerts.length - visibleAlerts.length));
-      setAlerts(visibleAlerts);
+
+      // 3. Revalidate in parallel in the background
+      setSyncing(true);
+      const [summaryRes, itemsRes] = await Promise.all([
+        getDashboardSummary(user.org_id),
+        getInventory(user.org_id).catch(() => localItems),
+      ]);
+      const nextStats: Stats = {
+        totalProducts: summaryRes?.totalProducts ?? 0,
+        lowStockAlerts: summaryRes?.lowStockAlerts ?? 0,
+        totalUnits: summaryRes?.totalUnits ?? 0,
+        expiredCount: summaryRes?.expiredCount ?? 0,
+        expiring3MonthsCount: summaryRes?.expiring3MonthsCount ?? 0,
+      };
+      setStats(nextStats);
+      await buildAlerts(nextStats, itemsRes || []);
+      lastFetchedAtRef.current = Date.now();
     } catch (err) {
       console.error('Dashboard load error:', err);
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      setSyncing(false);
       setRefreshing(false);
     }
-  }, [router]);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
+  }, [router, buildAlerts]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
+      loadData(false);
     }, [loadData])
   );
 
   const onRefresh = () => {
     setRefreshing(true);
-    loadData();
+    loadData(true);
   };
 
   const onSync = async () => {
@@ -240,15 +272,7 @@ export default function DashboardScreen() {
     return 'storefront';
   };
 
-  if (loading) {
-    return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#FDF6E9" />
-        <Text style={styles.loadingText}>Loading Dashboard...</Text>
-      </View>
-    );
-  }
-    return (
+  return (
     <View style={styles.container}>
       <StatusBar barStyle="light-content" />
       <View style={styles.header}>
@@ -269,8 +293,34 @@ export default function DashboardScreen() {
             <Text style={styles.refreshBadgeText}>Scan</Text>
           </TouchableOpacity>
           <TouchableOpacity style={styles.refreshBadge} onPress={onSync} activeOpacity={0.7} disabled={syncing}>
-            <Ionicons name="refresh-outline" size={14} color="#FDF6E9" />
-            <Text style={styles.refreshBadgeText}>{syncing ? 'Syncing...' : 'Sync'}</Text>
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 4,
+                backgroundColor:
+                  syncStatus.state === 'offline'
+                    ? '#F59E0B'
+                    : syncStatus.state === 'error'
+                      ? '#EF4444'
+                      : syncStatus.state === 'syncing' || syncing
+                        ? '#38BDF8'
+                        : '#22C55E',
+              }}
+            />
+            <Text style={styles.refreshBadgeText}>
+              {syncing || syncStatus.state === 'syncing'
+                ? 'Syncing...'
+                : syncStatus.state === 'offline'
+                  ? syncStatus.pendingCount > 0
+                    ? `Offline (${syncStatus.pendingCount})`
+                    : 'Offline'
+                  : syncStatus.state === 'error'
+                    ? 'Retry Sync'
+                    : syncStatus.state === 'synced'
+                      ? 'Synced'
+                      : 'Sync'}
+            </Text>
           </TouchableOpacity>
         </View>
       </View>

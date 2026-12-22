@@ -243,7 +243,11 @@ export async function generateUniqueBarcode(orgId: string): Promise<string> {
 const TOKEN_KEY = 'smartstock_auth_token';
 const USER_KEY = 'smartstock_user_profile';
 
+let _sessionCache: { token: string | null; user: any | null; ts: number } | null = null;
+const SESSION_CACHE_TTL_MS = 30_000;
+
 export async function saveAuthSession(token: string, user: any) {
+  _sessionCache = { token, user, ts: Date.now() };
   try {
     if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
       await SecureStore.setItemAsync(TOKEN_KEY, token);
@@ -310,6 +314,9 @@ async function buildUserFromProfile(): Promise<any | null> {
 }
 
 export async function getAuthSession(): Promise<{ token: string | null; user: any | null }> {
+  if (_sessionCache && _sessionCache.user && Date.now() - _sessionCache.ts < SESSION_CACHE_TTL_MS) {
+    return { token: _sessionCache.token, user: _sessionCache.user };
+  }
   try {
     if (auth?.currentUser) {
       const freshToken = await getFreshToken(false);
@@ -321,6 +328,7 @@ export async function getAuthSession(): Promise<{ token: string | null; user: an
         if (user) {
           await saveAuthSession(freshToken, user).catch(() => {});
         }
+        _sessionCache = { token: freshToken, user, ts: Date.now() };
         return { token: freshToken, user };
       }
     }
@@ -332,12 +340,18 @@ export async function getAuthSession(): Promise<{ token: string | null; user: an
       token = await AsyncStorage.getItem(TOKEN_KEY);
     }
     const user = await loadStoredUser();
+    if (user) {
+      _sessionCache = { token, user, ts: Date.now() };
+    }
     return { token, user };
   } catch (e) {
     if (auth && auth.currentUser) {
       try {
         const token = await auth.currentUser.getIdToken(true);
         const user = (await loadStoredUser()) || (await buildUserFromProfile());
+        if (user) {
+          _sessionCache = { token, user, ts: Date.now() };
+        }
         return { token, user };
       } catch (inner) {}
     }
@@ -346,6 +360,7 @@ export async function getAuthSession(): Promise<{ token: string | null; user: an
 }
 
 export async function clearAuthSession() {
+  _sessionCache = null;
   try {
     if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
       await SecureStore.deleteItemAsync(TOKEN_KEY);
@@ -404,6 +419,44 @@ function normalizeProduct(data: any, orgId: string): ProductItem {
     created_by_name: data.created_by_name || '',
     created_by: data.created_by || '',
   };
+}
+
+export async function getInventoryLocalOnly(orgId: string): Promise<ProductItem[]> {
+  if (!orgId) return [];
+  try {
+    const local = await getProductsLocal(orgId);
+    return local.map((p: any) => normalizeProduct(p, orgId));
+  } catch {
+    return [];
+  }
+}
+
+export function computeDashboardSummaryFromProducts(products: ProductItem[]): { totalProducts: number; lowStockAlerts: number; totalUnits: number; expiredCount: number; expiring3MonthsCount: number } {
+  let lowStockAlerts = 0;
+  let totalUnits = 0;
+  let expiredCount = 0;
+  let expiring3MonthsCount = 0;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const in90Days = new Date(today);
+  in90Days.setDate(in90Days.getDate() + 90);
+  for (const p of products) {
+    totalUnits += p.total_stock || 0;
+    if ((p.total_stock || 0) <= (p.safety_stock || 10)) lowStockAlerts++;
+    if (p.expiry_date) {
+      let expDate: Date | null = null;
+      const raw: any = p.expiry_date;
+      if (raw instanceof Date) expDate = raw;
+      else if (typeof raw?.toDate === 'function') expDate = raw.toDate();
+      else if (typeof raw === 'string') expDate = new Date(raw);
+      if (expDate && !isNaN(expDate.getTime())) {
+        expDate.setHours(0, 0, 0, 0);
+        if (expDate < today) expiredCount++;
+        else if (expDate <= in90Days) expiring3MonthsCount++;
+      }
+    }
+  }
+  return { totalProducts: products.length, lowStockAlerts, totalUnits, expiredCount, expiring3MonthsCount };
 }
 
 export async function getInventory(orgId: string): Promise<ProductItem[]> {
@@ -754,32 +807,8 @@ export async function getDashboardSummary(orgId: string): Promise<{ totalProduct
     if (data?.ok) return { totalProducts: data.totalProducts || 0, lowStockAlerts: data.lowStockAlerts || 0, totalUnits: data.totalUnits || 0, expiredCount: data.expiredCount || 0, expiring3MonthsCount: data.expiring3MonthsCount || 0 };
     throw new Error('Dashboard failed');
   } catch {
-    const products = await getInventory(orgId);
-    let lowStockAlerts = 0;
-    let totalUnits = 0;
-    let expiredCount = 0;
-    let expiring3MonthsCount = 0;
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const in90Days = new Date(today);
-    in90Days.setDate(in90Days.getDate() + 90);
-    for (const p of products) {
-      totalUnits += p.total_stock || 0;
-      if ((p.total_stock || 0) <= (p.safety_stock || 10)) lowStockAlerts++;
-      if (p.expiry_date) {
-        let expDate: Date | null = null;
-        const raw: any = p.expiry_date;
-        if (raw instanceof Date) expDate = raw;
-        else if (typeof raw?.toDate === 'function') expDate = raw.toDate();
-        else if (typeof raw === 'string') expDate = new Date(raw);
-        if (expDate && !isNaN(expDate.getTime())) {
-          expDate.setHours(0, 0, 0, 0);
-          if (expDate < today) expiredCount++;
-          else if (expDate <= in90Days) expiring3MonthsCount++;
-        }
-      }
-    }
-    return { totalProducts: products.length, lowStockAlerts, totalUnits, expiredCount, expiring3MonthsCount };
+    const products = await getInventoryLocalOnly(orgId);
+    return computeDashboardSummaryFromProducts(products);
   }
 }
 

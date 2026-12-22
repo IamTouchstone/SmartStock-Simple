@@ -2,15 +2,21 @@
 // One screen for Buyer + Supplier. Status flow enforced. Approval name REQUIRED for every action.
 // PDF uses letterhead image if set, else logo + company text.
 // File 6 wired: Supplier Invoice + Receipt buttons in Actions card.
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useMemo } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput, Image, Share } from 'react-native';
 import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
-import * as Print from 'expo-print';
-import * as Sharing from 'expo-sharing';
-import * as FileSystem from 'expo-file-system/legacy';
+import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 import { getLpoById, changeLpoStatus, buildShareText, Lpo } from '../services/lpoService';
+import {
+  buildLpoPdfHtml,
+  generateLpoFile,
+  printLpoDocument,
+  shareLpoDocumentFile,
+  saveLpoDocumentToDevice,
+  LpoExportFormat,
+} from '../services/lpoExportService';
 import ShareDocumentModal from '../components/ShareDocumentModal';
 
 export default function LpoDetailScreen() {
@@ -33,6 +39,11 @@ export default function LpoDetailScreen() {
   const [deliveryProofUri, setDeliveryProofUri] = useState<string | null>(null);
   const [invoiceUri, setInvoiceUri] = useState<string | null>(null);
   const [showShareDoc, setShowShareDoc] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [exportFormat, setExportFormat] = useState<LpoExportFormat>('pdf');
+  const [exportBusy, setExportBusy] = useState(false);
+
+  const previewHtml = useMemo(() => (lpo ? buildLpoPdfHtml(lpo) : ''), [lpo]);
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -141,50 +152,50 @@ export default function LpoDetailScreen() {
     } catch {}
   };
 
-  const handleGeneratePdf = async () => {
+  const handleExportShare = async (format: LpoExportFormat = exportFormat) => {
     if (!lpo) return;
+    setExportBusy(true);
     setPdfBusy(true);
     try {
-      const itemsHtml = lpo.items
-        .map(
-          (it, i) =>
-            `<tr><td style="padding:8px;border-bottom:1px solid #eee;">${i + 1}</td><td style="padding:8px;border-bottom:1px solid #eee;">${it.name}${it.size ? ` (${it.size})` : ''}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:center;">${it.quantity}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.unitPrice.toLocaleString('en-GB')}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.total.toLocaleString('en-GB')}</td></tr>`
-        )
-        .join('');
-      const headerHtml = lpo.buyerLetterheadUri
-        ? `<img src="${lpo.buyerLetterheadUri}" style="width:100%;max-height:120px;object-fit:cover;border-radius:8px;" />`
-        : `<div style="display:flex;align-items:center;gap:12px;"><div style="font-size:28px;font-weight:800;">${lpo.buyerName}</div></div><div style="color:#666;font-size:12px;margin-top:4px;">${lpo.buyerAddress || ''}<br/>${lpo.buyerPhone || ''} ${lpo.buyerEmail ? '• ' + lpo.buyerEmail : ''} ${lpo.buyerRcNumber ? '• RC: ' + lpo.buyerRcNumber : ''}</div>`;
-      const html = `
-        <html><head><meta charset="utf-8" /></head><body style="font-family:Arial;padding:24px;color:#111;">
-          ${headerHtml}
-          <div style="margin-top:20px;display:flex;justify-content:space-between;"><div><h2 style="margin:0;">LOCAL PURCHASE ORDER</h2><div style="color:#666;font-size:13px;">${lpo.lpoNumber} • Status: ${lpo.status}</div></div><div style="text-align:right;font-size:13px;">Date: ${new Date(lpo.createdAt).toLocaleDateString('en-GB')}<br/>Delivery: ${lpo.deliveryDate || '-'}</div></div>
-          <div style="margin-top:16px;background:#f8f8f8;padding:12px;border-radius:8px;"><strong>Supplier:</strong> ${lpo.supplierName}<br/>${lpo.supplierAddress || ''}<br/>${lpo.supplierPhone || ''} ${lpo.supplierEmail || ''}</div>
-          <div style="margin-top:12px;"><strong>Delivery Location:</strong> ${lpo.deliveryLocation}<br/><strong>Payment Terms:</strong> ${lpo.paymentTerms}<br/>${lpo.notes ? `<strong>Notes:</strong> ${lpo.notes}<br/>` : ''}</div>
-          <table style="width:100%;border-collapse:collapse;margin-top:16px;"><thead><tr><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">#</th><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">Item</th><th style="text-align:center;padding:8px;border-bottom:2px solid #111;">Qty</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Unit Price</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Total</th></tr></thead><tbody>${itemsHtml}</tbody></table>
-          <div style="text-align:right;margin-top:12px;font-size:14px;">Subtotal: ${lpo.currencySymbol}${lpo.subtotal.toLocaleString('en-GB')}<br/>Delivery: ${lpo.currencySymbol}${lpo.deliveryFee.toLocaleString('en-GB')}<br/>Discount: -${lpo.currencySymbol}${lpo.discount.toLocaleString('en-GB')}<br/><strong style="font-size:16px;">Grand Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}</strong></div>
-          ${lpo.invoiceNumber ? `<div style="margin-top:16px;">Invoice: ${lpo.invoiceNumber} • Amount: ${lpo.currencySymbol}${(lpo.invoiceAmount || 0).toLocaleString('en-GB')}</div>` : ''}
-          ${lpo.paymentMethod ? `<div>Payment: ${lpo.paymentMethod} ${lpo.paymentReference ? '• Ref: ' + lpo.paymentReference : ''} ${lpo.paymentDate ? '• ' + lpo.paymentDate : ''}</div>` : ''}
-          <div style="margin-top:28px;display:flex;justify-content:space-between;font-size:13px;"><div>Buyer: ${lpo.approvedByName}<br/>Signature: ___________________</div><div>Supplier: ___________________<br/>Signature: ___________________</div></div>
-          <div style="margin-top:20px;color:#888;font-size:11px;">This LPO is an approval to supply, not proof of payment.</div>
-        </body></html>
-      `;
-      const { uri } = await Print.printToFileAsync({ html });
-      const safeName = `${String(lpo.lpoNumber || 'LPO').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
-      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
-      if (uri.startsWith('http://') || uri.startsWith('https://')) {
-        await FileSystem.downloadAsync(uri, targetUri);
-      } else {
-        await FileSystem.copyAsync({ from: uri, to: targetUri });
-      }
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
-      } else {
-        Alert.alert('PDF Created', targetUri);
+      const file = await generateLpoFile(lpo, format);
+      const shared = await shareLpoDocumentFile(file, `LPO ${lpo.lpoNumber} (${format.toUpperCase()})`);
+      if (!shared) {
+        Alert.alert('Document Created', file.uri);
       }
     } catch (e: any) {
-      Alert.alert('PDF Error', e?.message || 'Could not create PDF.');
+      Alert.alert('Export Error', e?.message || `Could not generate ${format.toUpperCase()} document.`);
     } finally {
+      setExportBusy(false);
       setPdfBusy(false);
+    }
+  };
+
+  const handleExportSave = async (format: LpoExportFormat = exportFormat) => {
+    if (!lpo) return;
+    setExportBusy(true);
+    try {
+      const file = await generateLpoFile(lpo, format);
+      const res = await saveLpoDocumentToDevice(file);
+      if (res.cancelled) return;
+      if (res.saved) {
+        Alert.alert('Saved', `${file.filename} saved successfully.`);
+      }
+    } catch (e: any) {
+      Alert.alert('Save Error', e?.message || `Could not save ${format.toUpperCase()} document.`);
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  const handlePrintLpo = async () => {
+    if (!lpo) return;
+    setExportBusy(true);
+    try {
+      await printLpoDocument(lpo);
+    } catch (e: any) {
+      Alert.alert('Print Error', e?.message || 'Could not print LPO.');
+    } finally {
+      setExportBusy(false);
     }
   };
 
@@ -303,14 +314,32 @@ export default function LpoDetailScreen() {
               <Text style={styles.actionText}>Generate Receipt PDF (PAID)</Text>
             </TouchableOpacity>
           ) : null}
+          <TouchableOpacity
+            onPress={() => setShowExportModal(true)}
+            style={[styles.actionBtn, { backgroundColor: '#FDF6E9', flexDirection: 'row', justifyContent: 'center', gap: 8 }]}
+          >
+            <Ionicons name="document-text-outline" size={18} color="#0B3B2E" />
+            <Text style={[styles.actionText, { color: '#0B3B2E' }]}>Preview & Export (PDF / Word / Excel)</Text>
+          </TouchableOpacity>
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-            <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share LPO</Text></TouchableOpacity>
+            <TouchableOpacity onPress={handleShare} style={[styles.secondaryBtn, { flex: 1 }]}><Text style={styles.secondaryText}>Share Text</Text></TouchableOpacity>
             <TouchableOpacity onPress={() => setShowShareDoc(true)} style={[styles.secondaryBtn, { flex: 1, borderColor: '#F59E0B' }]}><Text style={[styles.secondaryText, { color: '#F59E0B' }]}>Share File</Text></TouchableOpacity>
-            <TouchableOpacity onPress={handleGeneratePdf} disabled={pdfBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
-              {pdfBusy ? <ActivityIndicator color="#FDF6E9" size="small" /> : <Text style={styles.secondaryText}>Download PDF</Text>}
+            <TouchableOpacity onPress={() => handleExportShare('pdf')} disabled={pdfBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
+              {pdfBusy ? <ActivityIndicator color="#FDF6E9" size="small" /> : <Text style={styles.secondaryText}>Share PDF</Text>}
             </TouchableOpacity>
           </View>
-          <Text style={styles.hint}>Share LPO details as plain text or send the generated PDF.</Text>
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+            <TouchableOpacity onPress={() => handleExportShare('docx')} disabled={exportBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
+              <Text style={styles.secondaryText}>Word (.docx)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => handleExportShare('xlsx')} disabled={exportBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
+              <Text style={styles.secondaryText}>Excel (.xlsx)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={handlePrintLpo} disabled={exportBusy} style={[styles.secondaryBtn, { flex: 1 }]}>
+              <Text style={styles.secondaryText}>Print</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.hint}>Preview, print, save, or share LPO as PDF, editable Word (.docx), editable Excel (.xlsx), or plain text — works offline.</Text>
         </View>
 
         <View style={styles.card}>
@@ -384,14 +413,99 @@ export default function LpoDetailScreen() {
         defaultNote={`LPO ${lpo.lpoNumber} - ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}`}
         generatedPdfLabel={`Use LPO PDF (${lpo.lpoNumber})`}
         onGeneratePdfUri={async () => {
-          const itemsHtml = lpo.items
-            .map((it, i) => `<tr><td style="padding:8px;border-bottom:1px solid #eee;">${i + 1}</td><td style="padding:8px;border-bottom:1px solid #eee;">${it.name}${it.size ? ` (${it.size})` : ''}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:center;">${it.quantity}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.unitPrice.toLocaleString('en-GB')}</td><td style="padding:8px;border-bottom:1px solid #eee;text-align:right;">${lpo.currencySymbol}${it.total.toLocaleString('en-GB')}</td></tr>`)
-            .join('');
-          const html = `<html><head><meta charset="utf-8" /></head><body style="font-family:Arial;padding:24px;color:#111;"><h2>LOCAL PURCHASE ORDER ${lpo.lpoNumber}</h2><div>Buyer: ${lpo.buyerName} | Supplier: ${lpo.supplierName}</div><table style="width:100%;border-collapse:collapse;margin-top:16px;"><tbody>${itemsHtml}</tbody></table><div style="text-align:right;margin-top:12px;"><strong>Grand Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}</strong></div></body></html>`;
-          const { uri } = await Print.printToFileAsync({ html });
-          return { uri, fileName: `${lpo.lpoNumber}.pdf` };
+          const file = await generateLpoFile(lpo, 'pdf');
+          return { uri: file.uri, fileName: file.filename };
         }}
       />
+
+      <Modal visible={showExportModal} animationType="slide" onRequestClose={() => setShowExportModal(false)}>
+        <View style={styles.container}>
+          <View style={styles.header}>
+            <TouchableOpacity onPress={() => setShowExportModal(false)}>
+              <Ionicons name="close-outline" size={26} color="#FDF6E9" />
+            </TouchableOpacity>
+            <Text style={styles.headerTitle}>Export LPO • {lpo.lpoNumber}</Text>
+            <TouchableOpacity onPress={handlePrintLpo} disabled={exportBusy}>
+              <Ionicons name="print-outline" size={22} color="#FDF6E9" />
+            </TouchableOpacity>
+          </View>
+
+          <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingVertical: 10, backgroundColor: '#0B3B2E' }}>
+            {(['pdf', 'docx', 'xlsx'] as LpoExportFormat[]).map((fmt) => {
+              const active = exportFormat === fmt;
+              const label = fmt === 'pdf' ? 'PDF' : fmt === 'docx' ? 'Word (.docx)' : 'Excel (.xlsx)';
+              return (
+                <TouchableOpacity
+                  key={fmt}
+                  onPress={() => setExportFormat(fmt)}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 9,
+                    borderRadius: 8,
+                    alignItems: 'center',
+                    backgroundColor: active ? '#FDF6E9' : '#1E3A30',
+                    borderWidth: 1,
+                    borderColor: active ? '#FDF6E9' : '#2A4A3E',
+                  }}
+                >
+                  <Text style={{ color: active ? '#0B3B2E' : '#FDF6E9', fontWeight: '800', fontSize: 12 }}>{label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          <View style={{ flex: 1, backgroundColor: '#FFFFFF' }}>
+            <WebView
+              originWhitelist={['*']}
+              source={{ html: previewHtml }}
+              style={{ flex: 1 }}
+              scalesPageToFit
+            />
+          </View>
+
+          <View style={{ padding: 14, backgroundColor: '#0B3B2E', borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
+            {exportFormat !== 'pdf' && (
+              <Text style={{ color: '#8AA99B', fontSize: 11, marginBottom: 8, textAlign: 'center' }}>
+                {exportFormat === 'docx'
+                  ? 'Generates an editable Microsoft Word (.docx) document with all LPO tables and totals.'
+                  : 'Generates an editable Microsoft Excel (.xlsx) workbook with live item & total formulas.'}
+              </Text>
+            )}
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              <TouchableOpacity
+                onPress={() => handleExportSave(exportFormat)}
+                disabled={exportBusy}
+                style={[styles.secondaryBtn, { flex: 1, flexDirection: 'row', justifyContent: 'center', gap: 6 }]}
+              >
+                <Ionicons name="download-outline" size={16} color="#FDF6E9" />
+                <Text style={styles.secondaryText}>Download</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handlePrintLpo}
+                disabled={exportBusy}
+                style={[styles.secondaryBtn, { flex: 1, flexDirection: 'row', justifyContent: 'center', gap: 6 }]}
+              >
+                <Ionicons name="print-outline" size={16} color="#FDF6E9" />
+                <Text style={styles.secondaryText}>Print</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => handleExportShare(exportFormat)}
+                disabled={exportBusy}
+                style={[styles.primaryBtn, { flex: 1.3, backgroundColor: '#F59E0B', paddingVertical: 11, flexDirection: 'row', justifyContent: 'center', gap: 6 }]}
+              >
+                {exportBusy ? (
+                  <ActivityIndicator color="#0B3B2E" size="small" />
+                ) : (
+                  <>
+                    <Ionicons name="share-social-outline" size={16} color="#0B3B2E" />
+                    <Text style={[styles.primaryText, { color: '#0B3B2E', fontSize: 13 }]}>Share {exportFormat.toUpperCase()}</Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }

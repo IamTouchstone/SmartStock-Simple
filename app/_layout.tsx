@@ -10,27 +10,37 @@ import { startAutoSync, stopAutoSync } from '../services/syncService';
 import { registerPushToken, parseNotificationRoute } from '../services/inventoryService';
 import OnboardingWalkthrough from '../components/OnboardingWalkthrough';
 
+// Keep native splash screen visible until initial auth check completes
+SplashScreen.preventAutoHideAsync().catch(() => {});
+
 export default function RootLayout() {
   const router = useRouter();
   const segments = useSegments();
   const [isLoggedIn, setIsLoggedIn] = useState<boolean | null>(null);
   const authCheckedRef = useRef(false);
+  const splashHiddenRef = useRef(false);
+
+  const hideSplashOnce = () => {
+    if (splashHiddenRef.current) return;
+    splashHiddenRef.current = true;
+    SplashScreen.hideAsync().catch(() => {});
+  };
 
   useEffect(() => {
-    // Immediately hide native splash so splash never blocks on network/Firebase
-    SplashScreen.hideAsync().catch(() => {});
-
-    console.log('[RootLayout] Firebase app loaded, initializing auth listener...');
     let unsub = () => {};
 
     try {
       if (!auth) {
         throw new Error('Firebase Auth instance is not available');
       }
+      // Fast path: if Firebase already has a synchronous currentUser in memory
+      if (auth.currentUser) {
+        authCheckedRef.current = true;
+        setIsLoggedIn(true);
+      }
       unsub = onAuthStateChanged(
         auth,
         (user) => {
-          console.log('[RootLayout] onAuthStateChanged fired, loggedIn:', !!user);
           authCheckedRef.current = true;
           setIsLoggedIn(!!user);
         },
@@ -46,14 +56,14 @@ export default function RootLayout() {
       setIsLoggedIn(false);
     }
 
-    // Safety timeout: if auth hasn't responded in 3.5s, don't trap the user
+    // Safety timeout: if auth hasn't responded in 2.5s, don't trap the user
     const timer = setTimeout(() => {
       if (!authCheckedRef.current) {
-        console.warn('[RootLayout] Auth check timed out after 3.5s, defaulting to loggedOut');
+        console.warn('[RootLayout] Auth check timed out after 2.5s, defaulting to loggedOut');
         authCheckedRef.current = true;
         setIsLoggedIn(false);
       }
-    }, 3500);
+    }, 2500);
 
     return () => {
       unsub();
@@ -67,8 +77,6 @@ export default function RootLayout() {
     const isPublicRoute = currentRoute === 'share' || currentRoute.startsWith('share/') || currentRoute === 'lpo-public';
     const isAuthRoute = currentRoute === 'phone-login' || currentRoute === 'register';
 
-    console.log(`[RootLayout] Routing check: route=${currentRoute}, loggedIn=${isLoggedIn}`);
-
     if (!isLoggedIn && !isAuthRoute && !isPublicRoute) {
       stopAutoSync();
       router.replace('/phone-login');
@@ -79,6 +87,8 @@ export default function RootLayout() {
         router.replace('/dashboard');
       }
     }
+    // Hide splash once target route is decided so user never sees a blank/spinner transition
+    hideSplashOnce();
   }, [isLoggedIn, segments]);
 
   useEffect(() => {

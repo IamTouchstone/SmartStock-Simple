@@ -4,11 +4,10 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput, Image, Share, Linking } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
-import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { Lpo, BACKEND_URL, APP_DOWNLOAD_URL, buildShareText } from '../services/lpoService';
+import { createVerifiedPdfFromHtml } from '../services/lpoExportService';
 
 export default function LpoPublicScreen() {
   const router = useRouter();
@@ -117,14 +116,7 @@ export default function LpoPublicScreen() {
         ? `<img src="${lpo.buyerLetterheadUri}" style="width:100%;max-height:120px;object-fit:cover;border-radius:8px;" />`
         : `<div style="font-size:28px;font-weight:800;">${lpo.buyerName}</div><div style="color:#666;font-size:12px;margin-top:4px;">${lpo.buyerAddress || ''}<br/>${lpo.buyerPhone || ''} ${lpo.buyerEmail ? '• ' + lpo.buyerEmail : ''} ${lpo.buyerRcNumber ? '• RC: ' + lpo.buyerRcNumber : ''}</div>`;
       const html = `<html><head><meta charset="utf-8" /></head><body style="font-family:Arial;padding:24px;color:#111;">${headerHtml}<div style="margin-top:20px;"><h2 style="margin:0;">LOCAL PURCHASE ORDER</h2><div style="color:#666;font-size:13px;">${lpo.lpoNumber} • Status: ${lpo.status}</div></div><div style="margin-top:16px;background:#f8f8f8;padding:12px;border-radius:8px;"><strong>Supplier:</strong> ${lpo.supplierName}<br/>${lpo.supplierAddress || ''}<br/>${lpo.supplierPhone || ''} ${lpo.supplierEmail || ''}</div><div style="margin-top:12px;"><strong>Delivery Location:</strong> ${lpo.deliveryLocation}<br/><strong>Delivery Date:</strong> ${lpo.deliveryDate || '-'}<br/><strong>Payment Terms:</strong> ${lpo.paymentTerms}<br/>${lpo.notes ? `<strong>Notes:</strong> ${lpo.notes}<br/>` : ''}</div><table style="width:100%;border-collapse:collapse;margin-top:16px;"><thead><tr><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">#</th><th style="text-align:left;padding:8px;border-bottom:2px solid #111;">Item</th><th style="text-align:center;padding:8px;border-bottom:2px solid #111;">Qty</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Unit Price</th><th style="text-align:right;padding:8px;border-bottom:2px solid #111;">Total</th></tr></thead><tbody>${itemsHtml}</tbody></table><div style="text-align:right;margin-top:12px;">Subtotal: ${lpo.currencySymbol}${lpo.subtotal.toLocaleString('en-GB')}<br/>Delivery: ${lpo.currencySymbol}${lpo.deliveryFee.toLocaleString('en-GB')}<br/>Discount: -${lpo.currencySymbol}${lpo.discount.toLocaleString('en-GB')}<br/><strong style="font-size:16px;">Grand Total: ${lpo.currencySymbol}${lpo.grandTotal.toLocaleString('en-GB')}</strong></div><div style="margin-top:28px;display:flex;justify-content:space-between;font-size:13px;"><div>Buyer: ${lpo.approvedByName}<br/>Signature: ___________________</div><div>Supplier: ___________________<br/>Signature: ___________________</div></div><div style="margin-top:20px;color:#888;font-size:11px;">This LPO is an approval to supply, not proof of payment.</div></body></html>`;
-      const { uri } = await Print.printToFileAsync({ html });
-      const safeName = `${String(lpo.lpoNumber || 'LPO').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
-      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
-      if (uri.startsWith('http://') || uri.startsWith('https://')) {
-        await FileSystem.downloadAsync(uri, targetUri);
-      } else {
-        await FileSystem.copyAsync({ from: uri, to: targetUri });
-      }
+      const { uri: targetUri } = await createVerifiedPdfFromHtml(html, `${lpo.lpoNumber || 'LPO'}.pdf`);
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `LPO ${lpo.lpoNumber}` });
       } else {

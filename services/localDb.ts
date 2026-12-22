@@ -82,6 +82,17 @@ export async function getLocalDb(): Promise<SQLite.SQLiteDatabase> {
       try { await db.execAsync('ALTER TABLE products ADD COLUMN last_sold_date TEXT'); } catch {}
       try { await db.execAsync('ALTER TABLE products ADD COLUMN customer_description TEXT'); } catch {}
       try { await db.execAsync("ALTER TABLE products ADD COLUMN images TEXT DEFAULT '[]'"); } catch {}
+      // Indexes for fast offline search, barcode lookup, and org-scoped reads
+      await db.execAsync(`
+        CREATE INDEX IF NOT EXISTS idx_products_org ON products (org_id);
+        CREATE INDEX IF NOT EXISTS idx_products_org_sku ON products (org_id, sku);
+        CREATE INDEX IF NOT EXISTS idx_products_org_barcode ON products (org_id, barcode);
+        CREATE INDEX IF NOT EXISTS idx_inventory_org_sku ON inventory (org_id, sku);
+        CREATE INDEX IF NOT EXISTS idx_supplies_org ON supplies (org_id);
+        CREATE INDEX IF NOT EXISTS idx_receipts_org ON receipts (org_id);
+        CREATE INDEX IF NOT EXISTS idx_expiry_org ON expiry_history (org_id);
+        CREATE INDEX IF NOT EXISTS idx_outbox_org ON outbox (org_id);
+      `);
       return db;
     })();
   }
@@ -111,53 +122,57 @@ export async function setLastSyncAtForOrg(orgId: string, iso: string): Promise<v
 }
 
 export async function saveProductsLocal(orgId: string, products: any[]): Promise<void> {
+  if (!products || products.length === 0) return;
   const db = await getLocalDb();
-  for (const p of products) {
-    const sku = String(p.sku || '');
-    const branches = Array.isArray(p.branches) ? p.branches : [];
-    const branchesNormalized = branches.map((b: any) => ({ branch: String(b.branch || b.name || 'Main Warehouse'), quantity: Number(b.quantity) || 0 }));
-    const totalFromBranches = branchesNormalized.reduce((s: number, b: any) => s + b.quantity, 0);
-    const total_stock = p.total_stock !== undefined && p.total_stock !== null ? Number(p.total_stock) || 0 : totalFromBranches;
-    const finalBranches = branchesNormalized.length > 0 ? branchesNormalized : (total_stock > 0 ? [{ branch: 'Main Warehouse', quantity: total_stock }] : []);
-    const images = Array.isArray(p.images) ? p.images.filter(Boolean) : (p.image_url ? [p.image_url] : []);
-    await db.runAsync(
-      `INSERT OR REPLACE INTO products (id, sku, name, category, price, cost, safety_stock, barcode, expiry_date, item_size, customer_requested, customer_name, market_dates, image_url, images, org_id, created_at, updated_at, total_stock, branches, sales_count, last_sold_date, customer_description)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        String(p.id || p.sku || ''),
-        sku,
-        String(p.name || ''),
-        String(p.category || 'General'),
-        Number(p.price) || 0,
-        Number(p.cost) || 0,
-        Number(p.safety_stock) || 10,
-        String(p.barcode || ''),
-        String(p.expiry_date || ''),
-        String(p.item_size || p.itemSize || ''),
-        p.customer_requested || p.customerRequested ? 1 : 0,
-        String(p.customer_name || p.customerName || ''),
-        JSON.stringify(p.market_dates || p.marketDates || []),
-        String(p.image_url || images[0] || ''),
-        JSON.stringify(images),
-        String(orgId),
-        String(p.created_at || new Date().toISOString()),
-        new Date().toISOString(),
-        total_stock,
-        JSON.stringify(finalBranches),
-        Number(p.sales_count) || 0,
-        String(p.last_sold_date || ''),
-        String(p.customer_description || p.customerDescription || ''),
-      ]
-    );
-    await db.runAsync('DELETE FROM inventory WHERE org_id = ? AND sku = ?', [String(orgId), sku]);
-    for (const b of finalBranches) {
-      const invId = `${orgId}_${sku}_${String(b.branch).replace(/\s+/g, '_')}`;
+  const nowIso = new Date().toISOString();
+  await db.withTransactionAsync(async () => {
+    for (const p of products) {
+      const sku = String(p.sku || '');
+      const branches = Array.isArray(p.branches) ? p.branches : [];
+      const branchesNormalized = branches.map((b: any) => ({ branch: String(b.branch || b.name || 'Main Warehouse'), quantity: Number(b.quantity) || 0 }));
+      const totalFromBranches = branchesNormalized.reduce((s: number, b: any) => s + b.quantity, 0);
+      const total_stock = p.total_stock !== undefined && p.total_stock !== null ? Number(p.total_stock) || 0 : totalFromBranches;
+      const finalBranches = branchesNormalized.length > 0 ? branchesNormalized : (total_stock > 0 ? [{ branch: 'Main Warehouse', quantity: total_stock }] : []);
+      const images = Array.isArray(p.images) ? p.images.filter(Boolean) : (p.image_url ? [p.image_url] : []);
       await db.runAsync(
-        'INSERT OR REPLACE INTO inventory (id, sku, branch, quantity, org_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [invId, sku, b.branch, Number(b.quantity) || 0, String(orgId), new Date().toISOString()]
+        `INSERT OR REPLACE INTO products (id, sku, name, category, price, cost, safety_stock, barcode, expiry_date, item_size, customer_requested, customer_name, market_dates, image_url, images, org_id, created_at, updated_at, total_stock, branches, sales_count, last_sold_date, customer_description)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          String(p.id || p.sku || ''),
+          sku,
+          String(p.name || ''),
+          String(p.category || 'General'),
+          Number(p.price) || 0,
+          Number(p.cost) || 0,
+          Number(p.safety_stock) || 10,
+          String(p.barcode || ''),
+          String(p.expiry_date || ''),
+          String(p.item_size || p.itemSize || ''),
+          p.customer_requested || p.customerRequested ? 1 : 0,
+          String(p.customer_name || p.customerName || ''),
+          JSON.stringify(p.market_dates || p.marketDates || []),
+          String(p.image_url || images[0] || ''),
+          JSON.stringify(images),
+          String(orgId),
+          String(p.created_at || nowIso),
+          nowIso,
+          total_stock,
+          JSON.stringify(finalBranches),
+          Number(p.sales_count) || 0,
+          String(p.last_sold_date || ''),
+          String(p.customer_description || p.customerDescription || ''),
+        ]
       );
+      await db.runAsync('DELETE FROM inventory WHERE org_id = ? AND sku = ?', [String(orgId), sku]);
+      for (const b of finalBranches) {
+        const invId = `${orgId}_${sku}_${String(b.branch).replace(/\s+/g, '_')}`;
+        await db.runAsync(
+          'INSERT OR REPLACE INTO inventory (id, sku, branch, quantity, org_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+          [invId, sku, b.branch, Number(b.quantity) || 0, String(orgId), nowIso]
+        );
+      }
     }
-  }
+  });
 }
 
 export async function getProductsLocal(orgId: string): Promise<any[]> {
@@ -178,14 +193,16 @@ export async function getProductsLocal(orgId: string): Promise<any[]> {
     const total_stock = branches.length > 0 ? branches.reduce((s: number, b: any) => s + (Number(b.quantity) || 0), 0) : (Number(r.total_stock) || 0);
     let images: string[] = [];
     try { images = r.images ? JSON.parse(r.images) : (r.image_url ? [r.image_url] : []); } catch { images = r.image_url ? [r.image_url] : []; }
+    let marketDates: any[] = [];
+    try { marketDates = r.market_dates ? JSON.parse(r.market_dates) : []; } catch { marketDates = []; }
     return {
       ...r,
       branches,
       total_stock,
       images,
       image_url: r.image_url || images[0] || '',
-      market_dates: r.market_dates ? JSON.parse(r.market_dates) : [],
-      marketDates: r.market_dates ? JSON.parse(r.market_dates) : [],
+      market_dates: marketDates,
+      marketDates,
       customer_requested: !!r.customer_requested,
       customerRequested: !!r.customer_requested,
       isCustomerRequested: !!r.customer_requested,

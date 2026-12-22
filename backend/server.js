@@ -454,6 +454,158 @@ app.post('/api/company/settings', async (req, res) => {
   } catch (e) { return handleRouteError(res, e, 'COMPANY_SETTINGS_FAILED'); }
 });
 
+// --- Agent Memory & Conversation Helpers ---
+const ORG_MEMORY_ROLES = new Set(['owner', 'admin', 'manager', 'supervisor']);
+
+function canManageOrgMemory(role) {
+  return ORG_MEMORY_ROLES.has(String(role || '').trim().toLowerCase());
+}
+
+function tokenizeForMemory(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3);
+}
+
+function scoreMemoryRelevance(queryTokens, text, updatedAt) {
+  if (!queryTokens.length) return 1;
+  const hay = String(text || '').toLowerCase();
+  let hits = 0;
+  for (const t of queryTokens) {
+    if (hay.includes(t)) hits++;
+  }
+  const recencyBoost = updatedAt ? Math.max(0, 1 - (Date.now() - new Date(updatedAt).getTime()) / (1000 * 60 * 60 * 24 * 30)) * 0.5 : 0;
+  return hits * 2 + recencyBoost;
+}
+
+function extractMemoryCandidate(message) {
+  const raw = String(message || '').trim();
+  if (raw.length < 12 || raw.length > 600) return null;
+  const lower = raw.toLowerCase();
+  const explicit = /\b(remember|don't forget|note that|always|from now on|my preference|we prefer|our policy)\b/i.test(lower);
+  if (explicit) {
+    return { category: 'instruction', content: raw.slice(0, 320) };
+  }
+  return null;
+}
+
+async function loadRelevantAgentContext(user, query, currentConvId) {
+  const queryTokens = tokenizeForMemory(query);
+  const [memUserSnap, memOrgSnap, convSnap] = await Promise.all([
+    db.collection('agent_memories').where('uid', '==', user.uid).limit(40).get().catch(() => ({ docs: [] })),
+    db.collection('agent_memories').where('org_id', '==', user.org_id).where('scope', '==', 'org').limit(25).get().catch(() => ({ docs: [] })),
+    db.collection('agent_conversations').where('uid', '==', user.uid).limit(20).get().catch(() => ({ docs: [] })),
+  ]);
+
+  const seenMem = new Set();
+  const allMemories = [];
+  for (const d of [...memUserSnap.docs, ...memOrgSnap.docs]) {
+    if (seenMem.has(d.id)) continue;
+    seenMem.add(d.id);
+    const data = d.data() || {};
+    if (data.org_id !== user.org_id) continue;
+    if (data.scope !== 'org' && data.uid !== user.uid) continue;
+    allMemories.push({ id: d.id, ...data });
+  }
+
+  const rankedMemories = allMemories
+    .map((m) => ({ ...m, _score: scoreMemoryRelevance(queryTokens, `${m.category || ''} ${m.content || ''}`, m.updatedAt) }))
+    .sort((a, b) => b._score - a._score)
+    .slice(0, 8);
+
+  const pastConversations = convSnap.docs
+    .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+    .filter((c) => c.org_id === user.org_id && c.id !== currentConvId && (c.summary || c.lastMessagePreview || c.title))
+    .map((c) => ({
+      id: c.id,
+      title: c.title || 'Conversation',
+      summary: c.summary || c.lastMessagePreview || '',
+      updatedAt: c.updatedAt || c.createdAt || '',
+      _score: scoreMemoryRelevance(queryTokens, `${c.title || ''} ${c.summary || ''} ${c.lastMessagePreview || ''}`, c.updatedAt),
+    }))
+    .sort((a, b) => b._score - a._score)
+    .slice(0, 5);
+
+  return { memories: rankedMemories, pastConversations };
+}
+
+async function persistAgentTurn(user, opts) {
+  const { conversationId, userMessage, assistantReply, usedWebSearch, sources } = opts;
+  if (!userMessage && !assistantReply) return conversationId;
+  const now = new Date().toISOString();
+  const convId = conversationId || `conv_${user.uid.slice(0, 8)}_${Date.now().toString(36)}`;
+  const convRef = db.collection('agent_conversations').doc(convId);
+  const existing = await convRef.get().catch(() => null);
+  const existingData = existing && existing.exists ? existing.data() : null;
+  if (existingData && (existingData.uid !== user.uid || existingData.org_id !== user.org_id)) {
+    throw new Error('WRONG_ORG');
+  }
+
+  const title = existingData?.title || String(userMessage || 'New Conversation').replace(/\s+/g, ' ').trim().slice(0, 60) || 'New Conversation';
+  const prevCount = Number(existingData?.messageCount) || 0;
+  const preview = String(assistantReply || userMessage || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const summaryPiece = `User: ${String(userMessage || '').slice(0, 120)} | Agent: ${String(assistantReply || '').slice(0, 160)}`;
+  const prevSummary = String(existingData?.summary || '');
+  const nextSummary = [prevSummary, summaryPiece].filter(Boolean).join('\n').slice(-900);
+
+  await convRef.set({
+    id: convId,
+    uid: user.uid,
+    org_id: user.org_id,
+    title,
+    summary: nextSummary,
+    lastMessagePreview: preview,
+    messageCount: prevCount + 2,
+    createdAt: existingData?.createdAt || now,
+    updatedAt: now,
+  }, { merge: true });
+
+  const msgCol = convRef.collection('messages');
+  const batch = db.batch();
+  const userMsgRef = msgCol.doc();
+  batch.set(userMsgRef, {
+    id: userMsgRef.id,
+    conversationId: convId,
+    uid: user.uid,
+    org_id: user.org_id,
+    role: 'user',
+    content: String(userMessage || ''),
+    createdAt: now,
+  });
+  const botMsgRef = msgCol.doc();
+  batch.set(botMsgRef, {
+    id: botMsgRef.id,
+    conversationId: convId,
+    uid: user.uid,
+    org_id: user.org_id,
+    role: 'assistant',
+    content: String(assistantReply || ''),
+    usedWebSearch: !!usedWebSearch,
+    sources: Array.isArray(sources) ? sources.slice(0, 5) : [],
+    createdAt: new Date(Date.now() + 1).toISOString(),
+  });
+  await batch.commit();
+
+  const memCandidate = extractMemoryCandidate(userMessage);
+  if (memCandidate) {
+    const memRef = db.collection('agent_memories').doc();
+    await memRef.set({
+      id: memRef.id,
+      uid: user.uid,
+      org_id: user.org_id,
+      scope: 'user',
+      category: memCandidate.category,
+      content: memCandidate.content,
+      sourceConversationId: convId,
+      createdAt: now,
+      updatedAt: now,
+    }).catch(() => {});
+  }
+  return convId;
+}
+
 // --- Agent ---
 app.post('/api/agent', async (req, res) => {
   try {
@@ -464,12 +616,15 @@ app.post('/api/agent', async (req, res) => {
     const message = body.message || body.prompt || body.text || '';
     const imageBase64 = body.imageBase64 ? String(body.imageBase64).replace(/^data:image\/\w+;base64,/, '').trim() : null;
     const history = body.history || [];
+    const requestedConvId = body.conversationId ? String(body.conversationId).trim() : null;
+    const useMemory = body.useMemory !== false;
     if (!String(message).trim() && !imageBase64) return res.status(400).json({ ok: false, error: 'EMPTY_MESSAGE' });
 
-    const [prodSnap, invSnap, salesSnap] = await Promise.all([
+    const [prodSnap, invSnap, salesSnap, memContext] = await Promise.all([
       db.collection('products').where('org_id', '==', user.org_id).limit(20).get().catch(() => ({ docs: [] })),
       db.collection('inventory').where('org_id', '==', user.org_id).limit(20).get().catch(() => ({ docs: [] })),
       db.collection('sales').where('org_id', '==', user.org_id).orderBy('created_at', 'desc').limit(10).get().catch(() => ({ docs: [] })),
+      type === 'chat' && useMemory ? loadRelevantAgentContext(user, message, requestedConvId) : Promise.resolve({ memories: [], pastConversations: [] }),
     ]);
     const context = {
       org_id: user.org_id, role: user.role,
@@ -516,8 +671,13 @@ DATA & RESEARCH RULES:
 - For external / current-world questions (market prices, exchange rate, news, suppliers, general knowledge), use the Web Search Results below if present. Clearly distinguish live web research from general knowledge.
 - If Web Search Status is missing_key or failed: DO NOT refuse the question. Answer from general knowledge, clearly label it as from general knowledge rather than live web research, and say live search is temporarily unavailable. Only for live prices/rates, say you cannot give a verified live price without web search, and give an approximate range labeled as approximate.
 - Never mix them: do NOT present web prices as your store's prices.
+- MEMORY & HISTORY ACCURACY: Distinguish clearly between (1) actual previous conversations shown below, (2) saved long-term memories shown below, (3) current SmartStock business records in Org Context, and (4) information you cannot verify. Never fabricate memories or claim to recall a discussion that is not in the provided history or memories.
 
 Org Context: ${JSON.stringify(context).slice(0, 8000)}
+
+${memContext.memories.length > 0 ? `Saved Long-Term Memories:\n${memContext.memories.map((m) => `- [${m.scope || 'user'}/${m.category || 'note'}] ${m.content}`).join('\n')}` : 'Saved Long-Term Memories: none.'}
+
+${memContext.pastConversations.length > 0 ? `Relevant Previous Conversation Summaries:\n${memContext.pastConversations.map((c) => `- "${c.title}" (${String(c.updatedAt || '').slice(0, 10)}): ${c.summary}`).join('\n')}` : ''}
 
 ${shouldSearch ? `Web Search Status: ${webStatus}\nWeb Search Results:\n${webContext || '(no results)'}` : 'Web Search Results: none (answered from org context and general assistant knowledge).'}`;
 
@@ -533,19 +693,240 @@ ${shouldSearch ? `Web Search Status: ${webStatus}\nWeb Search Results:\n${webCon
 
     const speechReply = type === 'label' ? '' : formatSpeechReply(reply);
 
+    let savedConversationId = requestedConvId;
+    if (type === 'chat' && body.persist !== false) {
+      try {
+        savedConversationId = await persistAgentTurn(user, {
+          conversationId: requestedConvId,
+          userMessage: message,
+          assistantReply: reply,
+          usedWebSearch,
+          sources,
+        });
+      } catch (persistErr) {
+        console.warn('[Agent] conversation persist warning:', persistErr.message);
+      }
+    }
+
     try {
       await db.collection('activity_logs').add({
         org_id: user.org_id, uid: user.uid, type: 'AGENT_CHAT',
         message: String(message).slice(0, 500), provider, usedWebSearch, voiceMode, created_at: new Date().toISOString(),
       });
     } catch (logErr) { console.warn('[Agent] activity log failed, ignoring:', logErr.message); }
-    return res.json({ ok: true, reply, text: reply, speechReply, provider, usedWebSearch, webStatus, sources, requestId, org_id: user.org_id });
+    return res.json({
+      ok: true,
+      reply,
+      text: reply,
+      speechReply,
+      provider,
+      usedWebSearch,
+      webStatus,
+      sources,
+      requestId,
+      org_id: user.org_id,
+      conversationId: savedConversationId,
+      memoriesUsed: memContext.memories.length,
+    });
   } catch (e) {
     if (e.message === 'NO_TOKEN') return res.status(401).json({ ok: false, error: 'NO_TOKEN' });
     if (e.message === 'NO_PROFILE' || e.message === 'NO_ORG') return res.status(403).json({ ok: false, error: e.message });
     console.error('[Agent] error:', e);
     return res.status(500).json({ ok: false, error: e.message || 'AGENT_FAILED' });
   }
+});
+
+// --- Agent Conversations & Memory Endpoints ---
+app.post('/api/agent/conversations/list', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const search = String(req.body?.search || '').trim().toLowerCase();
+    const snap = await db.collection('agent_conversations').where('uid', '==', user.uid).limit(50).get();
+    let conversations = snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+      .filter((c) => c.org_id === user.org_id)
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    if (search) {
+      conversations = conversations.filter((c) =>
+        `${c.title || ''} ${c.summary || ''} ${c.lastMessagePreview || ''}`.toLowerCase().includes(search)
+      );
+    }
+    return res.json({ ok: true, conversations });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_CONVERSATIONS_LIST_FAILED'); }
+});
+
+app.post('/api/agent/conversations/get', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const conversationId = String(req.body?.conversationId || '').trim();
+    if (!conversationId) return res.status(400).json({ ok: false, error: 'CONVERSATION_ID_REQUIRED' });
+    const convRef = db.collection('agent_conversations').doc(conversationId);
+    const doc = await convRef.get();
+    if (!doc.exists) return res.status(404).json({ ok: false, error: 'CONVERSATION_NOT_FOUND' });
+    const conv = doc.data() || {};
+    if (conv.uid !== user.uid || conv.org_id !== user.org_id) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const msgSnap = await convRef.collection('messages').orderBy('createdAt', 'asc').limit(200).get();
+    const messages = msgSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+    return res.json({ ok: true, conversation: { id: doc.id, ...conv }, messages });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_CONVERSATION_GET_FAILED'); }
+});
+
+app.post('/api/agent/conversations/rename', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const conversationId = String(req.body?.conversationId || '').trim();
+    const title = String(req.body?.title || '').trim().slice(0, 80);
+    if (!conversationId || !title) return res.status(400).json({ ok: false, error: 'INVALID_PARAMS' });
+    const convRef = db.collection('agent_conversations').doc(conversationId);
+    const doc = await convRef.get();
+    if (!doc.exists) return res.status(404).json({ ok: false, error: 'CONVERSATION_NOT_FOUND' });
+    const conv = doc.data() || {};
+    if (conv.uid !== user.uid || conv.org_id !== user.org_id) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await convRef.set({ title, updatedAt: new Date().toISOString() }, { merge: true });
+    return res.json({ ok: true, title });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_CONVERSATION_RENAME_FAILED'); }
+});
+
+app.post('/api/agent/conversations/delete', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const conversationId = String(req.body?.conversationId || '').trim();
+    if (!conversationId) return res.status(400).json({ ok: false, error: 'CONVERSATION_ID_REQUIRED' });
+    const convRef = db.collection('agent_conversations').doc(conversationId);
+    const doc = await convRef.get();
+    if (!doc.exists) return res.json({ ok: true, deleted: false });
+    const conv = doc.data() || {};
+    if (conv.uid !== user.uid || conv.org_id !== user.org_id) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const msgSnap = await convRef.collection('messages').limit(200).get();
+    const batch = db.batch();
+    msgSnap.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(convRef);
+    await batch.commit();
+    return res.json({ ok: true, deleted: true });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_CONVERSATION_DELETE_FAILED'); }
+});
+
+app.post('/api/agent/conversations/sync', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const body = req.body || {};
+    const conversationId = String(body.conversationId || '').trim() || `conv_${user.uid.slice(0, 8)}_${Date.now().toString(36)}`;
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const now = new Date().toISOString();
+    const convRef = db.collection('agent_conversations').doc(conversationId);
+    const existing = await convRef.get();
+    if (existing.exists) {
+      const c = existing.data() || {};
+      if (c.uid !== user.uid || c.org_id !== user.org_id) return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const title = String(body.title || existing.data()?.title || 'Offline Conversation').slice(0, 80);
+    const batch = db.batch();
+    const msgCol = convRef.collection('messages');
+    for (const m of messages.slice(-50)) {
+      const msgId = String(m.clientId || m.id || `m_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+      batch.set(msgCol.doc(msgId), {
+        id: msgId,
+        conversationId,
+        uid: user.uid,
+        org_id: user.org_id,
+        role: m.role === 'assistant' || m.role === 'agent' ? 'assistant' : 'user',
+        content: String(m.content || m.text || ''),
+        createdAt: m.createdAt || now,
+      }, { merge: true });
+    }
+    batch.set(convRef, {
+      id: conversationId,
+      uid: user.uid,
+      org_id: user.org_id,
+      title,
+      lastMessagePreview: String(messages[messages.length - 1]?.content || messages[messages.length - 1]?.text || '').slice(0, 140),
+      messageCount: Math.max(Number(existing.data()?.messageCount) || 0, messages.length),
+      createdAt: existing.data()?.createdAt || now,
+      updatedAt: now,
+    }, { merge: true });
+    await batch.commit();
+    return res.json({ ok: true, conversationId });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_CONVERSATION_SYNC_FAILED'); }
+});
+
+app.post('/api/agent/memories/list', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const [userSnap, orgSnap] = await Promise.all([
+      db.collection('agent_memories').where('uid', '==', user.uid).limit(50).get(),
+      db.collection('agent_memories').where('org_id', '==', user.org_id).where('scope', '==', 'org').limit(30).get(),
+    ]);
+    const map = new Map();
+    for (const d of [...userSnap.docs, ...orgSnap.docs]) {
+      const data = d.data() || {};
+      if (data.org_id !== user.org_id) continue;
+      if (data.scope !== 'org' && data.uid !== user.uid) continue;
+      map.set(d.id, { id: d.id, ...data });
+    }
+    const memories = Array.from(map.values()).sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return res.json({ ok: true, memories });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_MEMORIES_LIST_FAILED'); }
+});
+
+app.post('/api/agent/memories/add', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const content = String(req.body?.content || '').trim().slice(0, 400);
+    if (!content) return res.status(400).json({ ok: false, error: 'MEMORY_CONTENT_REQUIRED' });
+    const requestedScope = req.body?.scope === 'org' ? 'org' : 'user';
+    if (requestedScope === 'org' && !canManageOrgMemory(user.role)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN_ORG_MEMORY' });
+    }
+    const now = new Date().toISOString();
+    const ref = db.collection('agent_memories').doc();
+    const memory = {
+      id: ref.id,
+      uid: user.uid,
+      org_id: user.org_id,
+      scope: requestedScope,
+      category: String(req.body?.category || 'note').slice(0, 32),
+      content,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await ref.set(memory);
+    return res.json({ ok: true, memory });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_MEMORIES_ADD_FAILED'); }
+});
+
+app.post('/api/agent/memories/delete', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const memoryId = String(req.body?.memoryId || '').trim();
+    if (!memoryId) return res.status(400).json({ ok: false, error: 'MEMORY_ID_REQUIRED' });
+    const ref = db.collection('agent_memories').doc(memoryId);
+    const doc = await ref.get();
+    if (!doc.exists) return res.json({ ok: true, deleted: false });
+    const data = doc.data() || {};
+    if (data.org_id !== user.uid && data.org_id !== user.org_id) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    const isOwnerOrAdmin = canManageOrgMemory(user.role);
+    if (data.uid !== user.uid && !(data.scope === 'org' && isOwnerOrAdmin)) {
+      return res.status(403).json({ ok: false, error: 'FORBIDDEN' });
+    }
+    await ref.delete();
+    return res.json({ ok: true, deleted: true });
+  } catch (e) { return handleRouteError(res, e, 'AGENT_MEMORIES_DELETE_FAILED'); }
 });
 
 // --- Inventory ---

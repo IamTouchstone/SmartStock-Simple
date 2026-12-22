@@ -31,12 +31,29 @@ import {
   isCurrentlySpeaking,
 } from '../../services/voiceService';
 import { Ionicons } from '@expo/vector-icons';
+import NetInfo from '@react-native-community/netinfo';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { addProduct, generateUniqueBarcode, getAuthSession, getInventory, uploadProductImagesToStorage } from '../../services/inventoryService';
+import { addProduct, generateUniqueBarcode, getAuthSession, getInventory, getInventoryLocalOnly, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { recordExpiry } from '../../services/expiryHistoryService';
+import {
+  getActiveConversationId,
+  setActiveConversationId,
+  listConversations,
+  loadConversationMessages,
+  saveConversationMessagesLocal,
+  syncPendingConversation,
+  renameConversation,
+  deleteConversation,
+  listMemories,
+  addMemory,
+  deleteMemory,
+  AgentConversationSummary,
+  AgentMemoryItem,
+  MessageSyncStatus,
+} from '../../services/agentMemoryService';
 
 type WebSource = { title: string; url: string };
-type Msg = { role: 'user' | 'agent', text: string, speechText?: string, image?: string, time?: string, usedWebSearch?: boolean, sources?: WebSource[] };
+type Msg = { role: 'user' | 'agent', text: string, speechText?: string, image?: string, time?: string, usedWebSearch?: boolean, sources?: WebSource[], syncStatus?: MessageSyncStatus, id?: string, createdAt?: string };
 type ParsedLabel = {
   name: string; size: string; expiryDate: string; productionDate: string;
   batchNo: string; nafdacNo: string; barcode: string; supplier: string;
@@ -91,8 +108,9 @@ async function callBackendAgent(
     requestId?: string;
     signal?: AbortSignal;
     activeRequestIdRef?: React.MutableRefObject<number>;
+    conversationId?: string | null;
   }
-): Promise<{ reply: string; speechReply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[] } | null> {
+): Promise<{ reply: string; speechReply: string; usedWebSearch: boolean; webStatus: string; sources: WebSource[]; conversationId?: string | null } | null> {
   const session = await getAuthSession();
   const token = session?.token || null;
   if (!token) throw new Error('Please log in again to use SmartStock Agent.');
@@ -109,6 +127,7 @@ async function callBackendAgent(
       forceWebSearch,
       voiceMode: !!opts?.voiceMode,
       requestId: reqId,
+      ...(opts?.conversationId ? { conversationId: opts.conversationId } : {}),
       ...(imageBase64 ? { imageBase64 } : {}),
     }),
   });
@@ -130,6 +149,7 @@ async function callBackendAgent(
     usedWebSearch: !!data?.usedWebSearch,
     webStatus: String(data?.webStatus || ''),
     sources: Array.isArray(data?.sources) ? data.sources : [],
+    conversationId: data?.conversationId || opts?.conversationId || null,
   };
 }
 
@@ -185,7 +205,155 @@ export default function AgentScreen() {
   const [priceError, setPriceError] = useState(false);
   const [expiryError, setExpiryError] = useState(false);
   const [currencySymbol, setCurrencySymbol] = useState('₦');
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const conversationIdRef = useRef<string | null>(null);
+  const [showMemoryModal, setShowMemoryModal] = useState(false);
+  const [memoryTab, setMemoryTab] = useState<'history' | 'memories'>('history');
+  const [conversations, setConversations] = useState<AgentConversationSummary[]>([]);
+  const [convSearch, setConvSearch] = useState('');
+  const [memories, setMemories] = useState<AgentMemoryItem[]>([]);
+  const [newMemoryText, setNewMemoryText] = useState('');
+  const [renamingConvId, setRenamingConvId] = useState<string | null>(null);
+  const [renameTitle, setRenameTitle] = useState('');
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [isOnlineState, setIsOnlineState] = useState(true);
   const [permission, requestPermission] = useCameraPermissions();
+
+  // Restore last active conversation locally on open and sync pending offline messages when online
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const savedConvId = await getActiveConversationId();
+        if (savedConvId && active) {
+          conversationIdRef.current = savedConvId;
+          setConversationId(savedConvId);
+          const stored = await loadConversationMessages(savedConvId);
+          if (stored.length > 0 && active) {
+            setMsgs(stored.map((m) => ({
+              id: m.id,
+              role: m.role,
+              text: m.text,
+              time: m.time,
+              usedWebSearch: m.usedWebSearch,
+              sources: m.sources,
+              syncStatus: m.syncStatus,
+              createdAt: m.createdAt,
+            })));
+          }
+        }
+      } catch {}
+    })();
+
+    const unsubNet = NetInfo.addEventListener((state) => {
+      const connected = !!state.isConnected && state.isInternetReachable !== false;
+      setIsOnlineState(connected);
+      if (connected && conversationIdRef.current) {
+        syncPendingConversation(conversationIdRef.current).catch(() => {});
+      }
+    });
+    return () => {
+      active = false;
+      unsubNet();
+    };
+  }, []);
+
+  const refreshMemoryModalData = useCallback(async (searchQuery = convSearch) => {
+    setMemoryBusy(true);
+    try {
+      const [convList, memList] = await Promise.all([
+        listConversations(searchQuery),
+        listMemories(),
+      ]);
+      setConversations(convList);
+      setMemories(memList);
+    } finally {
+      setMemoryBusy(false);
+    }
+  }, [convSearch]);
+
+  const openMemoryModal = (tab: 'history' | 'memories' = 'history') => {
+    setMemoryTab(tab);
+    setShowMemoryModal(true);
+    refreshMemoryModalData(convSearch);
+  };
+
+  const startNewConversation = async () => {
+    const welcome: Msg = {
+      role: 'agent',
+      text: 'Started a new conversation. Ask me anything about your inventory, sales, expiry, or business plans.',
+      time: new Date().toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true }),
+    };
+    conversationIdRef.current = null;
+    setConversationId(null);
+    await setActiveConversationId(null).catch(() => {});
+    setMsgs([welcome]);
+    setShowMemoryModal(false);
+  };
+
+  const selectConversation = async (conv: AgentConversationSummary) => {
+    setMemoryBusy(true);
+    try {
+      conversationIdRef.current = conv.id;
+      setConversationId(conv.id);
+      await setActiveConversationId(conv.id);
+      const loaded = await loadConversationMessages(conv.id);
+      setMsgs(
+        loaded.length > 0
+          ? loaded.map((m) => ({
+              id: m.id,
+              role: m.role,
+              text: m.text,
+              time: m.time,
+              usedWebSearch: m.usedWebSearch,
+              sources: m.sources,
+              syncStatus: m.syncStatus,
+              createdAt: m.createdAt,
+            }))
+          : [{ role: 'agent', text: `Loaded "${conv.title}". Continue your conversation below.` }]
+      );
+      setShowMemoryModal(false);
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const handleRenameConv = async (convId: string) => {
+    if (!renameTitle.trim()) return;
+    await renameConversation(convId, renameTitle);
+    setRenamingConvId(null);
+    setRenameTitle('');
+    refreshMemoryModalData(convSearch);
+  };
+
+  const handleDeleteConv = async (convId: string) => {
+    await deleteConversation(convId);
+    if (conversationIdRef.current === convId) {
+      await startNewConversation();
+    }
+    refreshMemoryModalData(convSearch);
+  };
+
+  const handleAddMemory = async () => {
+    const txt = newMemoryText.trim();
+    if (!txt) return;
+    setMemoryBusy(true);
+    try {
+      await addMemory(txt, 'instruction', 'user');
+      setNewMemoryText('');
+      const memList = await listMemories();
+      setMemories(memList);
+    } catch (e: any) {
+      Alert.alert('Memory Error', e?.message || 'Could not save memory while offline.');
+    } finally {
+      setMemoryBusy(false);
+    }
+  };
+
+  const handleDeleteMemory = async (memoryId: string) => {
+    await deleteMemory(memoryId);
+    setMemories((prev) => prev.filter((m) => m.id !== memoryId));
+  };
   const scannedRef = useRef(false);
   const chatScrollRef = useRef<any>(null);
   const [duplicateInfo, setDuplicateInfo] = useState<any | null>(null);
@@ -1099,8 +1267,18 @@ Rules:
         }
         return;
       }
-      const items = await getInventory(orgId);
+      const items = await getInventoryLocalOnly(orgId);
+      if (items.length === 0) {
+        getInventory(orgId).catch(() => []);
+      }
       if (requestId !== activeRequestIdRef.current) return;
+
+      const activeConvId = conversationIdRef.current || `conv_local_${Date.now().toString(36)}`;
+      if (!conversationIdRef.current) {
+        conversationIdRef.current = activeConvId;
+        setConversationId(activeConvId);
+        setActiveConversationId(activeConvId).catch(() => {});
+      }
 
       const agentRes = await callBackendAgent(
         text,
@@ -1113,9 +1291,15 @@ Rules:
           requestId: String(requestId),
           signal: controller.signal,
           activeRequestIdRef,
+          conversationId: conversationIdRef.current,
         }
       );
       if (!agentRes || requestId !== activeRequestIdRef.current) return;
+      if (agentRes.conversationId && agentRes.conversationId !== conversationIdRef.current) {
+        conversationIdRef.current = agentRes.conversationId;
+        setConversationId(agentRes.conversationId);
+        setActiveConversationId(agentRes.conversationId).catch(() => {});
+      }
 
       const raw = agentRes.reply;
       const trimmed = raw.trim();
@@ -1156,6 +1340,19 @@ Rules:
         sources: agentRes.sources,
         speechText: agentRes.speechReply || undefined,
       });
+      if (conversationIdRef.current) {
+        const nowIso = new Date().toISOString();
+        const syncedMsgs = [...historySnapshot, { role: 'agent' as const, text: raw.trim(), createdAt: nowIso, syncStatus: 'synced' as const }].map((m, idx) => ({
+          id: m.id || `m_${idx}_${Date.now()}`,
+          role: m.role,
+          text: m.text,
+          createdAt: m.createdAt || nowIso,
+          syncStatus: 'synced' as const,
+          usedWebSearch: m.usedWebSearch,
+          sources: m.sources,
+        }));
+        saveConversationMessagesLocal(conversationIdRef.current, syncedMsgs).catch(() => {});
+      }
     } catch (e: any) {
       if (e?.name === 'AbortError' || requestId !== activeRequestIdRef.current) {
         return;
@@ -1165,7 +1362,26 @@ Rules:
         setVoiceError(e?.message || 'Connection error');
         setVoiceStateSafe('error');
       }
-      addMsg('agent', `I could not process that. Real error: ${e?.message || e}`, undefined, true);
+      const isOfflineErr = !isOnlineState || /network|fetch|failed to fetch|offline/i.test(String(e?.message || ''));
+      if (conversationIdRef.current) {
+        const nowIso = new Date().toISOString();
+        const pendingMsgs = historySnapshot.map((m, idx) => ({
+          id: m.id || `m_${idx}_${Date.now()}`,
+          role: m.role,
+          text: m.text,
+          createdAt: m.createdAt || nowIso,
+          syncStatus: (isOfflineErr ? 'pending' : 'local') as MessageSyncStatus,
+        }));
+        saveConversationMessagesLocal(conversationIdRef.current, pendingMsgs).catch(() => {});
+      }
+      addMsg(
+        'agent',
+        isOfflineErr
+          ? 'You are offline. Your message has been saved locally and queued for sync when internet returns. Cloud AI replies require an internet connection.'
+          : `I could not process that. Real error: ${e?.message || e}`,
+        undefined,
+        true
+      );
     } finally {
       if (requestId === activeRequestIdRef.current) {
         activeAbortControllerRef.current = null;
@@ -1373,6 +1589,8 @@ Rules:
             </Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={() => setMuted(m => { const next = !m; if (next) stopSpeaking(); return next; })} style={[styles.headerIconBtn, muted && { opacity: 0.5 }]}><Ionicons name={muted ? 'volume-mute-outline' : 'volume-high-outline'} size={14} color="#FDF6E9" /></TouchableOpacity>
+          <TouchableOpacity onPress={() => openMemoryModal('history')} style={styles.headerIconBtn}><Ionicons name="time-outline" size={14} color="#FDF6E9" /></TouchableOpacity>
+          <TouchableOpacity onPress={startNewConversation} style={styles.headerIconBtn}><Ionicons name="add-outline" size={16} color="#FDF6E9" /></TouchableOpacity>
           <TouchableOpacity onPress={handleTopScanMe} style={styles.onBadge}>
             <Ionicons name="globe-outline" size={13} color="#FDF6E9" /><Text style={styles.onText}>Scan</Text>
           </TouchableOpacity>
@@ -1844,6 +2062,129 @@ Rules:
           <CameraView style={{ flex: 1 }} barcodeScannerSettings={{ barcodeTypes: ["ean13", "ean8", "upc_a", "upc_e", "code128", "code39", "qr"] }} onBarcodeScanned={onBarcodeScanned} />
           <View style={{ position: 'absolute', top: 60, left: 0, right: 0, alignItems: 'center' }}><Text style={{ color: '#fff', fontWeight: '700', fontSize: 14, backgroundColor: '#0B3B2E', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10 }}>{scanMode === 'website' ? 'Scan website QR' : 'Scan product barcode'}</Text></View>
           <TouchableOpacity onPress={() => setShowBarcode(false)} style={{ position: 'absolute', bottom: 40, alignSelf: 'center', backgroundColor: '#fff', paddingHorizontal: 24, paddingVertical: 14, borderRadius: 24 }}><Text style={{ fontWeight: '800' }}>Close</Text></TouchableOpacity>
+        </View>
+      </Modal>
+
+      {/* Persistent Conversation History & Saved Memories Modal */}
+      <Modal visible={showMemoryModal} transparent animationType="slide" onRequestClose={() => setShowMemoryModal(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modal, { maxHeight: '88%' }]}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Agent Memory & History</Text>
+              <TouchableOpacity onPress={() => setShowMemoryModal(false)}>
+                <Ionicons name="close-outline" size={24} color="#FDF6E9" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+              <TouchableOpacity
+                onPress={() => setMemoryTab('history')}
+                style={[styles.primaryBtn, { flex: 1, paddingVertical: 9, backgroundColor: memoryTab === 'history' ? '#FDF6E9' : '#1E3A30' }]}
+              >
+                <Text style={{ color: memoryTab === 'history' ? '#0B3B2E' : '#FDF6E9', fontWeight: '800', fontSize: 12 }}>Conversation History</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setMemoryTab('memories')}
+                style={[styles.primaryBtn, { flex: 1, paddingVertical: 9, backgroundColor: memoryTab === 'memories' ? '#FDF6E9' : '#1E3A30' }]}
+              >
+                <Text style={{ color: memoryTab === 'memories' ? '#0B3B2E' : '#FDF6E9', fontWeight: '800', fontSize: 12 }}>Saved Memories ({memories.length})</Text>
+              </TouchableOpacity>
+            </View>
+
+            {memoryTab === 'history' ? (
+              <>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+                  <TextInput
+                    value={convSearch}
+                    onChangeText={(v) => { setConvSearch(v); refreshMemoryModalData(v); }}
+                    placeholder="Search conversations..."
+                    placeholderTextColor="#8AA99B"
+                    style={[styles.editInput, { flex: 1, marginTop: 0, paddingVertical: 8 }]}
+                  />
+                  <TouchableOpacity onPress={startNewConversation} style={[styles.primaryBtn, { backgroundColor: '#F59E0B', paddingHorizontal: 14, paddingVertical: 9 }]}>
+                    <Text style={{ color: '#0B3B2E', fontWeight: '800', fontSize: 12 }}>+ New</Text>
+                  </TouchableOpacity>
+                </View>
+                {conversationId && (
+                  <TouchableOpacity
+                    onPress={startNewConversation}
+                    style={{ marginBottom: 8, alignSelf: 'flex-start' }}
+                  >
+                    <Text style={{ color: '#F59E0B', fontSize: 12, fontWeight: '700' }}>Clear Current Chat</Text>
+                  </TouchableOpacity>
+                )}
+                {memoryBusy && <ActivityIndicator color="#FDF6E9" style={{ marginVertical: 8 }} />}
+                <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
+                  {conversations.length === 0 ? (
+                    <Text style={{ color: '#8AA99B', textAlign: 'center', marginVertical: 24 }}>No saved conversations yet.</Text>
+                  ) : (
+                    conversations.map((c) => (
+                      <View key={c.id} style={{ backgroundColor: '#1E3A30', borderRadius: 10, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: c.id === conversationId ? '#F59E0B' : '#2A4A3E' }}>
+                        {renamingConvId === c.id ? (
+                          <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                            <TextInput value={renameTitle} onChangeText={setRenameTitle} placeholder="New title" placeholderTextColor="#8AA99B" style={[styles.editInput, { flex: 1, marginTop: 0, paddingVertical: 6 }]} />
+                            <TouchableOpacity onPress={() => handleRenameConv(c.id)} style={{ backgroundColor: '#10B981', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8 }}>
+                              <Text style={{ color: '#fff', fontWeight: '700', fontSize: 12 }}>Save</Text>
+                            </TouchableOpacity>
+                          </View>
+                        ) : (
+                          <TouchableOpacity onPress={() => selectConversation(c)}>
+                            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <Text style={{ color: '#FDF6E9', fontWeight: '800', fontSize: 14, flex: 1 }} numberOfLines={1}>{c.title || 'Conversation'}</Text>
+                              <Text style={{ color: '#8AA99B', fontSize: 10 }}>{c.localOnly ? 'Pending sync' : 'Synced'}</Text>
+                            </View>
+                            {c.lastMessagePreview ? (
+                              <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 3 }} numberOfLines={2}>{c.lastMessagePreview}</Text>
+                            ) : null}
+                          </TouchableOpacity>
+                        )}
+                        <View style={{ flexDirection: 'row', gap: 14, marginTop: 8 }}>
+                          <TouchableOpacity onPress={() => { setRenamingConvId(c.id); setRenameTitle(c.title || ''); }}>
+                            <Text style={{ color: '#38BDF8', fontSize: 11, fontWeight: '700' }}>Rename</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity onPress={() => handleDeleteConv(c.id)}>
+                            <Text style={{ color: '#FCA5A5', fontSize: 11, fontWeight: '700' }}>Delete</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ))
+                  )}
+                </ScrollView>
+              </>
+            ) : (
+              <>
+                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+                  <TextInput
+                    value={newMemoryText}
+                    onChangeText={setNewMemoryText}
+                    placeholder="Add memory or business instruction..."
+                    placeholderTextColor="#8AA99B"
+                    style={[styles.editInput, { flex: 1, marginTop: 0, paddingVertical: 8 }]}
+                  />
+                  <TouchableOpacity onPress={handleAddMemory} disabled={memoryBusy} style={[styles.primaryBtn, { backgroundColor: '#10B981', paddingHorizontal: 14, paddingVertical: 9 }]}>
+                    <Text style={{ color: '#fff', fontWeight: '800', fontSize: 12 }}>Save</Text>
+                  </TouchableOpacity>
+                </View>
+                <ScrollView style={{ maxHeight: 380 }} showsVerticalScrollIndicator={false}>
+                  {memories.length === 0 ? (
+                    <Text style={{ color: '#8AA99B', textAlign: 'center', marginVertical: 24 }}>No saved memories yet. Tell Agent "remember ..." or add one above.</Text>
+                  ) : (
+                    memories.map((m) => (
+                      <View key={m.id} style={{ backgroundColor: '#1E3A30', borderRadius: 10, padding: 12, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E', flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ color: '#F59E0B', fontSize: 10, fontWeight: '800', textTransform: 'uppercase' }}>{m.scope} • {m.category}</Text>
+                          <Text style={{ color: '#FDF6E9', fontSize: 13, marginTop: 3 }}>{m.content}</Text>
+                        </View>
+                        <TouchableOpacity onPress={() => handleDeleteMemory(m.id)} style={{ padding: 6 }}>
+                          <Ionicons name="trash-outline" size={16} color="#FCA5A5" />
+                        </TouchableOpacity>
+                      </View>
+                    ))
+                  )}
+                </ScrollView>
+              </>
+            )}
+          </View>
         </View>
       </Modal>
     </KeyboardAvoidingView>

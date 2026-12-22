@@ -15,7 +15,28 @@ export function getSpeechRecognitionModule(): any | null {
     return cachedSpeechRecognitionModule;
   }
   try {
-    // Lazy-load so Expo Go (where native ExpoSpeechRecognition is absent) never crashes on module load.
+    // In Expo Go (storeClient), custom native modules like ExpoSpeechRecognition are not bundled.
+    // Skip requiring expo-speech-recognition so requireNativeModule never throws an uncaught RedBox error.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const Constants = require('expo-constants')?.default;
+      if (Constants?.executionEnvironment === 'storeClient' || Constants?.appOwnership === 'expo') {
+        cachedSpeechRecognitionModule = null;
+        return null;
+      }
+    } catch {}
+    // Also check expo-modules-core's optional native module lookup before loading the package entry point.
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const core = require('expo-modules-core');
+      if (typeof core?.requireOptionalNativeModule === 'function') {
+        const nativeMod = core.requireOptionalNativeModule('ExpoSpeechRecognition');
+        if (!nativeMod) {
+          cachedSpeechRecognitionModule = null;
+          return null;
+        }
+      }
+    } catch {}
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const mod = require('expo-speech-recognition');
     cachedSpeechRecognitionModule = mod?.ExpoSpeechRecognitionModule ?? null;

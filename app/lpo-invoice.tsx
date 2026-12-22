@@ -5,11 +5,10 @@
 import React, { useState, useEffect } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, TextInput, Share } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
-import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { getLpoById, changeLpoStatus, Lpo } from '../services/lpoService';
+import { createVerifiedPdfFromHtml } from '../services/lpoExportService';
 import ShareDocumentModal from '../components/ShareDocumentModal';
 
 export default function LpoInvoiceScreen() {
@@ -85,14 +84,10 @@ export default function LpoInvoiceScreen() {
     }
     setPdfBusy(true);
     try {
-      const { uri } = await Print.printToFileAsync({ html: buildInvoiceHtml() });
-      const safeName = `${String(invoiceNumber || lpo.lpoNumber || 'document').replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
-      const targetUri = `${FileSystem.cacheDirectory}${safeName}`;
-      if (uri.startsWith('http://') || uri.startsWith('https://')) {
-        await FileSystem.downloadAsync(uri, targetUri);
-      } else {
-        await FileSystem.copyAsync({ from: uri, to: targetUri });
-      }
+      const { uri: targetUri } = await createVerifiedPdfFromHtml(
+        buildInvoiceHtml(),
+        `${String(invoiceNumber || lpo.lpoNumber || 'document')}.pdf`
+      );
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(targetUri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `${isReceipt ? 'Receipt' : 'Invoice'} ${invoiceNumber}` });
       } else {
@@ -248,8 +243,8 @@ export default function LpoInvoiceScreen() {
         defaultNote={invoiceNote || `${isReceipt ? 'Receipt' : 'Invoice'} ${invoiceNumber} for ${lpo.lpoNumber}`}
         generatedPdfLabel={`Use ${isReceipt ? 'Receipt' : 'Invoice'} PDF (${invoiceNumber})`}
         onGeneratePdfUri={async () => {
-          const { uri } = await Print.printToFileAsync({ html: buildInvoiceHtml() });
-          return { uri, fileName: `${invoiceNumber || lpo.lpoNumber}.pdf` };
+          const res = await createVerifiedPdfFromHtml(buildInvoiceHtml(), `${invoiceNumber || lpo.lpoNumber}.pdf`);
+          return { uri: res.uri, fileName: res.filename };
         }}
       />
     </View>

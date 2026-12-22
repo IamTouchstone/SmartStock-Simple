@@ -10,3 +10,17 @@ store_assets_v1.0.1/
 temp/
 t/
 *.apkrwq    2+
+node_modules
+.expo
+backend/node_modules
+backend
+.git
+*.apk
+*.aab
+*.keystore
+*.jks
+.env
+.env.*
+dist
+web-build
+coverage

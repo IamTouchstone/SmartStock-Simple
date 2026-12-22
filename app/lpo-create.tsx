@@ -3,14 +3,17 @@
 // Totals ALWAYS recalculated. Approval name REQUIRED.
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Modal, TextInput } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createLpo, calcTotals, makeLpoItem, LpoItem } from '../services/lpoService';
 import { getCompanyProfile, CompanyProfile } from '../services/companyService';
 import { getAuthSession, getInventory } from '../services/inventoryService';
+import { lpoDraftKeyFor, MakeListItem } from './make-list';
 
 export default function LpoCreateScreen() {
   const router = useRouter();
+  const params = useLocalSearchParams<{ fromMakeList?: string }>();
   const [orgId, setOrgId] = useState('');
   const [currencySymbol, setCurrencySymbol] = useState('₦');
   const [company, setCompany] = useState<CompanyProfile | null>(null);
@@ -62,6 +65,35 @@ export default function LpoCreateScreen() {
           const d = new Date();
           d.setDate(d.getDate() + 3);
           setDeliveryDate(d.toISOString().slice(0, 10));
+
+          if (params?.fromMakeList === '1') {
+            const draftRaw = await AsyncStorage.getItem(lpoDraftKeyFor(org.toUpperCase())).catch(() => null);
+            if (draftRaw) {
+              const draft = JSON.parse(draftRaw);
+              const listItems: MakeListItem[] = Array.isArray(draft?.items) ? draft.items : [];
+              if (listItems.length > 0) {
+                const mapped = listItems.map((ml) =>
+                  makeLpoItem({
+                    productId: ml.productId || '',
+                    name: ml.productName || ml.title,
+                    size: [ml.size, ml.unit].filter(Boolean).join(' '),
+                    sku: ml.sku || '',
+                    barcode: ml.barcode || '',
+                    quantity: Number(ml.quantity) > 0 ? Number(ml.quantity) : 1,
+                    unitPrice: Number(ml.estimatedUnitPrice) > 0 ? Number(ml.estimatedUnitPrice) : 0,
+                  })
+                );
+                setItems(mapped);
+                const missingPriceCount = mapped.filter((it) => !it.unitPrice || it.unitPrice <= 0).length;
+                const estCount = listItems.filter((ml) => ml.priceIsEstimated).length;
+                const notesParts: string[] = [];
+                if (estCount > 0) notesParts.push(`${estCount} item(s) use estimated prices from shopping list — confirm before sending.`);
+                if (missingPriceCount > 0) notesParts.push(`${missingPriceCount} item(s) need unit prices.`);
+                notesParts.push('Enter supplier details and your approval name.');
+                Alert.alert('Imported from Shopping List', notesParts.join('\n'));
+              }
+            }
+          }
         }
       } catch (e) {
         console.log('lpo-create load error', e);

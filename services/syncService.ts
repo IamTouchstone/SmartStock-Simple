@@ -13,6 +13,41 @@ import {
 const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 const MAX_RETRY_ATTEMPTS = 10;
 
+export type SyncState = 'idle' | 'offline' | 'syncing' | 'synced' | 'error';
+export type SyncStatus = {
+  state: SyncState;
+  pendingCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+};
+
+let currentSyncStatus: SyncStatus = {
+  state: 'idle',
+  pendingCount: 0,
+  lastSyncedAt: null,
+  lastError: null,
+};
+const syncStatusListeners = new Set<(status: SyncStatus) => void>();
+
+function emitSyncStatus(patch: Partial<SyncStatus>) {
+  currentSyncStatus = { ...currentSyncStatus, ...patch };
+  syncStatusListeners.forEach((fn) => {
+    try { fn(currentSyncStatus); } catch {}
+  });
+}
+
+export function getSyncStatus(): SyncStatus {
+  return currentSyncStatus;
+}
+
+export function subscribeSyncStatus(listener: (status: SyncStatus) => void): () => void {
+  syncStatusListeners.add(listener);
+  try { listener(currentSyncStatus); } catch {}
+  return () => {
+    syncStatusListeners.delete(listener);
+  };
+}
+
 let activeSyncPromise: Promise<{ success: boolean; offline?: boolean; pushed?: number; failed?: number; pulled?: number; error?: string }> | null = null;
 let stopListeners: (() => void) | null = null;
 
@@ -114,14 +149,36 @@ export async function syncAll(): Promise<{ success: boolean; offline?: boolean; 
   activeSyncPromise = (async () => {
     try {
       const online = await isOnline();
-      if (!online) return { success: false, offline: true, error: 'Offline - saved locally, will sync when online.' };
+      if (!online) {
+        const pending = await getPendingOutbox().catch(() => []);
+        emitSyncStatus({ state: 'offline', pendingCount: pending.length, lastError: null });
+        return { success: false, offline: true, error: 'Offline - saved locally, will sync when online.' };
+      }
       const { user } = await getAuthSession();
       const orgId = user?.org_id || '';
       if (!orgId) return { success: false, error: 'Not logged in.' };
+      emitSyncStatus({ state: 'syncing', lastError: null });
       const push = await pushOutbox(orgId);
       const pull = await pullDelta(orgId);
+      const remaining = await getPendingOutbox().catch(() => []);
+      if (push.failed > 0 && remaining.length > 0) {
+        emitSyncStatus({
+          state: 'error',
+          pendingCount: remaining.length,
+          lastError: `${push.failed} pending item(s) failed to sync`,
+        });
+      } else {
+        emitSyncStatus({
+          state: 'synced',
+          pendingCount: remaining.length,
+          lastSyncedAt: new Date().toISOString(),
+          lastError: null,
+        });
+      }
       return { success: true, pushed: push.pushed, failed: push.failed, pulled: pull.pulled };
     } catch (e: any) {
+      const pending = await getPendingOutbox().catch(() => []);
+      emitSyncStatus({ state: 'error', pendingCount: pending.length, lastError: e?.message || 'Sync failed.' });
       return { success: false, error: e?.message || 'Sync failed.' };
     } finally {
       activeSyncPromise = null;
@@ -165,7 +222,9 @@ export function startAutoSync(onSynced?: (res: { pushed?: number; pulled?: numbe
 
   const unsubNet = NetInfo.addEventListener((state) => {
     const connected = !!state.isConnected && state.isInternetReachable !== false;
-    if (connected && !wasConnected) {
+    if (!connected) {
+      emitSyncStatus({ state: 'offline' });
+    } else if (!wasConnected) {
       trigger();
     }
     wasConnected = connected;

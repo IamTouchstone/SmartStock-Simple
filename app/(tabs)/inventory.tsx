@@ -5,7 +5,7 @@ import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
-import { getAuthSession, getInventory, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku, uploadProductImagesToStorage } from '../../services/inventoryService';
+import { getAuthSession, getInventory, getInventoryLocalOnly, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { getSupplierForSku, recordExpiry, getExpiryHistory } from '../../services/expiryHistoryService';
 import { getProductHistory } from '../../services/historyService';
 import ShareDocumentModal from '../../components/ShareDocumentModal';
@@ -118,6 +118,19 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       const orgId = user.org_id || '';
       setUserOrgId(orgId);
       setCurrencySymbol(user.currency_symbol || '₦');
+
+      // Instant local-first load from SQLite
+      const localItems = await getInventoryLocalOnly(orgId);
+      if (localItems.length > 0) {
+        setProducts(localItems);
+        const fromLocalProducts: string[] = [];
+        localItems.forEach((p: any) => { (p.branches || []).forEach((br: any) => { if (br?.branch) fromLocalProducts.push(String(br.branch)); }); });
+        const mergedLocal = Array.from(new Set(fromLocalProducts));
+        if (mergedLocal.length > 0) setBranches(mergedLocal);
+        setLoading(false);
+      }
+
+      // Background refresh from server
       const [items, bList] = await Promise.all([getInventory(orgId), getBranches(orgId)]);
       setProducts(items);
       const fromApi: string[] = (bList || []).map((b: any) => typeof b === 'string' ? String(b).trim() : String(b?.branch || b?.name || '').trim()).filter(Boolean);
@@ -643,12 +656,14 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       </View>
     );
   };
-    if (loading) return <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#FDF6E9" /><Text style={styles.loadingText}>Loading inventory...</Text></View>;
   return (
     <View style={styles.container}>
       <StatusBar style="light" />
       <View style={styles.header}>
-        <Text style={styles.title}>Inventory Catalog ({products.length} total)</Text>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+          <Text style={styles.title}>Inventory Catalog ({products.length} total)</Text>
+          {(loading || refreshing) && <ActivityIndicator size="small" color="#FDF6E9" />}
+        </View>
 
         {/* BATCH 2 - ADD MOVED INTO STOCK */}
         <TouchableOpacity style={styles.addItemBtn} onPress={() => router.push('/add-item' as any)} activeOpacity={0.85}>
