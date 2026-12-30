@@ -4,6 +4,12 @@ const crypto = require('crypto');
 const { normalizeE164Phone: defaultNormalizePhone } = require('./notifications');
 const { recordActivity, assertCleanString, validateUploadUrlOrData } = require('./activity');
 const { validateCloudinaryMediaUrl, queueOrDeleteCloudinaryAsset } = require('./uploads');
+const {
+  PAYSTACK_COUNTRIES,
+  normalizeCurrencyCode,
+  toSubunits,
+  isPaystackCurrencySupported,
+} = require('./currency');
 
 const STORE_CATEGORIES = new Set([
   'Supermarket',
@@ -171,14 +177,26 @@ function sanitizePublicListingOutput(doc, { stripInternalIds = false } = {}) {
     ownerId,
     ...rest
   } = doc;
+  const imageUrls = Array.isArray(rest.imageUrls) && rest.imageUrls.length > 0
+    ? rest.imageUrls.filter(Boolean).slice(0, 6)
+    : (rest.photoUrl ? [rest.photoUrl] : (rest.imageUrl ? [rest.imageUrl] : []));
+  const cover = imageUrls[0] || rest.imageUrl || rest.photoUrl || null;
+  const normalized = {
+    ...rest,
+    currency: normalizeCurrencyCode(rest.currency || 'NGN'),
+    photoUrl: cover,
+    imageUrl: cover,
+    imageUrls,
+  };
   if (!stripInternalIds) {
-    return { ...rest, org_id, ownerId };
+    return { ...normalized, org_id, ownerId };
   }
-  return rest;
+  return normalized;
 }
 
 function sanitizePublicStoreOutput(store) {
   if (!store) return null;
+  const currency = normalizeCurrencyCode(store.currency || 'NGN');
   return {
     id: store.id,
     name: store.name,
@@ -189,10 +207,29 @@ function sanitizePublicStoreOutput(store) {
     deliveryOption: store.deliveryOption,
     deliveryFee: Number(store.deliveryFee) || 0,
     hasDeliveryFeeSet: store.deliveryFee !== undefined && store.deliveryFee !== null && Number.isFinite(Number(store.deliveryFee)),
+    currency,
+    settlementCurrency: normalizeCurrencyCode(store.settlementCurrency || currency),
     logoUrl: store.logoUrl || null,
     isSuspended: Boolean(store.isSuspended),
     paymentSetupComplete: Boolean(store.paymentSetupComplete && store.paystackSubaccountCode),
   };
+}
+
+function validateListingImageUrls(rawUrls, fallbackSingleUrl) {
+  const inputList = Array.isArray(rawUrls)
+    ? rawUrls
+    : (fallbackSingleUrl ? [fallbackSingleUrl] : []);
+  if (inputList.length > 6) {
+    return { ok: false, code: 'VALIDATION_MAX_6_PHOTOS', error: 'Maximum 6 photos allowed per listing.' };
+  }
+  const cleanUrls = [];
+  for (const u of inputList) {
+    if (!u) continue;
+    const chk = validateCloudinaryMediaUrl(u, { allowPdf: false });
+    if (!chk.ok) return chk;
+    if (chk.url) cleanUrls.push(chk.url);
+  }
+  return { ok: true, imageUrls: cleanUrls, coverUrl: cleanUrls[0] || null };
 }
 
 function sendErr(res, status, code, message) {
@@ -296,7 +333,8 @@ function createMarketplaceRouter({
       if (!psRef || psRef !== order.reference) {
         return { deduped: false, verified: false, reason: 'REFERENCE_MISMATCH', order };
       }
-      if (psCurrency !== 'NGN') {
+      const orderCurrency = normalizeCurrencyCode(order.currency || 'NGN');
+      if (psCurrency !== orderCurrency) {
         t.set(orderRef, { status: 'PAYMENT_MISMATCH', paymentError: 'CURRENCY_MISMATCH', updatedAt: now }, { merge: true });
         return { deduped: false, verified: false, reason: 'CURRENCY_MISMATCH', order: { ...order, status: 'PAYMENT_MISMATCH' }, oldStatus: order.status, isMismatch: true };
       }
@@ -311,7 +349,8 @@ function createMarketplaceRouter({
           return { deduped: false, verified: false, reason: 'METADATA_STORE_MISMATCH', order, isMismatch: true };
         }
       }
-      if (!Number.isFinite(psAmount) || psAmount !== Number(order.amountKobo)) {
+      const expectedSubunits = Number(order.amountSubunits ?? order.amountKobo);
+      if (!Number.isFinite(psAmount) || psAmount !== expectedSubunits) {
         console.warn(`[Marketplace Payment Alert] PAYMENT_MISMATCH order=${order.id} expected=${order.amountKobo} got=${psAmount}`);
         t.set(orderRef, { status: 'PAYMENT_MISMATCH', paymentError: 'AMOUNT_MISMATCH', paidAmountKobo: Number.isFinite(psAmount) ? psAmount : 0, updatedAt: now }, { merge: true });
         return { deduped: false, verified: false, reason: 'AMOUNT_MISMATCH', order: { ...order, status: 'PAYMENT_MISMATCH' }, oldStatus: order.status, isMismatch: true };
@@ -602,6 +641,7 @@ function createMarketplaceRouter({
           area,
           whatsapp: normalizedWhatsapp,
           deliveryOption,
+          currency: normalizeCurrencyCode(b.currency || existing.currency || 'NGN'),
           ...(deliveryFee !== undefined ? { deliveryFee } : (existing.deliveryFee !== undefined ? { deliveryFee: existing.deliveryFee } : {})),
           logoUrl: rawLogo !== null ? logoUrl : (existing.logoUrl && !isQrImageUri(existing.logoUrl) ? existing.logoUrl : null),
           createdAt: existing.createdAt || now,
@@ -629,14 +669,19 @@ function createMarketplaceRouter({
     }
   });
 
-  // Fetch Nigerian banks from Paystack
+  // Fetch banks from Paystack for supported settlement country/currency
   router.post('/banks', async (req, res) => {
     try {
       await verifyUser(req);
-      const data = await callPaystack('GET', '/bank?country=nigeria');
-      const banks = (Array.isArray(data?.data) ? data.data : []).map((b) => ({
-        name: String(b.name || ''),
-        code: String(b.code || ''),
+      const b = req.body || {};
+      const curr = normalizeCurrencyCode(b.currency || b.settlementCurrency || 'NGN');
+      const countryCfg = PAYSTACK_COUNTRIES[curr];
+      const countryParam = String(b.country || countryCfg?.country || 'nigeria').trim().toLowerCase();
+      const data = await callPaystack('GET', `/bank?country=${encodeURIComponent(countryParam)}`);
+      const banks = (Array.isArray(data?.data) ? data.data : []).map((bk) => ({
+        name: String(bk.name || ''),
+        code: String(bk.code || ''),
+        currency: String(bk.currency || curr),
       }));
       return res.json({ ok: true, success: true, banks });
     } catch (e) {
@@ -647,7 +692,7 @@ function createMarketplaceRouter({
     }
   });
 
-  // Seller Payment Setup: verify bank account via Paystack & create/update subaccount
+  // Seller Payment Setup: verify bank account via Paystack & create/update live subaccount
   router.post('/store/payment-setup', async (req, res) => {
     try {
       const db = getDb();
@@ -666,20 +711,25 @@ function createMarketplaceRouter({
         return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
       }
 
+      const settlementCurrency = normalizeCurrencyCode(b.settlementCurrency || b.currency || store.currency || 'NGN');
+      if (!isPaystackCurrencySupported(settlementCurrency)) {
+        return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online payout via Paystack is not supported for ${settlementCurrency} yet.`);
+      }
+      const settlementCountry = String(b.country || PAYSTACK_COUNTRIES[settlementCurrency]?.code || 'NG').trim().toUpperCase();
       const bankCode = String(b.bankCode || '').trim();
       const bankName = String(b.bankName || '').trim();
       const accountNumber = String(b.accountNumber || '').replace(/\s+/g, '');
       const accountNameInput = String(b.accountName || '').trim();
 
       if (!bankCode || !bankName) return sendErr(res, 400, 'VALIDATION_BANK_REQUIRED', 'Select a bank.');
-      if (!/^\d{10}$/.test(accountNumber)) return sendErr(res, 400, 'VALIDATION_ACCOUNT_NUMBER_INVALID', 'Enter a valid 10-digit account number.');
+      if (!/^\d{6,16}$/.test(accountNumber)) return sendErr(res, 400, 'VALIDATION_ACCOUNT_NUMBER_INVALID', 'Enter a valid account number.');
 
       const commissionPercent = getCommissionPercent();
       if (commissionPercent === null) {
         return sendErr(res, 503, 'PAYMENT_NOT_CONFIGURED', 'MARKETPLACE_COMMISSION_PERCENT is not configured on the server.');
       }
 
-      // 1. Verify bank account via Paystack
+      // 1. Verify bank account via Paystack bank resolve (when supported)
       const resolved = await callPaystack(
         'GET',
         `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`
@@ -689,7 +739,7 @@ function createMarketplaceRouter({
         return sendErr(res, 400, 'BANK_RESOLVE_FAILED', 'Could not verify bank account name.');
       }
 
-      // 2. Create Paystack subaccount (or update existing)
+      // 2. LIVE PAYSTACK SUBACCOUNT CALL (creates or updates real Paystack subaccount when live keys are configured)
       let subaccountCode = String(store.paystackSubaccountCode || '').trim();
       if (subaccountCode) {
         await callPaystack('PUT', `/subaccount/${encodeURIComponent(subaccountCode)}`, {
@@ -704,6 +754,7 @@ function createMarketplaceRouter({
           settlement_bank: bankCode,
           account_number: accountNumber,
           percentage_charge: commissionPercent,
+          ...(store.ownerEmail || user.email ? { primary_contact_email: store.ownerEmail || user.email } : {}),
         });
         subaccountCode = String(createdSub?.data?.subaccount_code || '').trim();
       }
@@ -730,6 +781,8 @@ function createMarketplaceRouter({
       const now = new Date().toISOString();
       const paymentPatch = {
         paystackSubaccountCode: subaccountCode,
+        settlementCurrency,
+        settlementCountry,
         bankName,
         bankCode,
         accountLast4: accountNumber.slice(-4),
@@ -802,6 +855,10 @@ function createMarketplaceRouter({
         const snap = await t.get(listingRef);
         const existing = snap.exists ? (snap.data() || {}) : {};
         if (snap.exists && !canAccessStoreOrListing(user, existing)) throw new Error('WRONG_ORG');
+        const invUrls = Array.isArray(b.imageUrls) && b.imageUrls.length
+          ? b.imageUrls.filter(Boolean).slice(0, 6)
+          : (photoUrl ? [photoUrl] : (Array.isArray(existing.imageUrls) ? existing.imageUrls : (existing.photoUrl ? [existing.photoUrl] : [])));
+        const invCover = invUrls[0] || null;
         const nextListing = {
           id: docId,
           storeId: store.id,
@@ -809,7 +866,10 @@ function createMarketplaceRouter({
           ownerId: existing.ownerId || user.uid,
           inventoryItemId,
           title,
-          photoUrl: photoUrl !== null ? photoUrl : (existing.photoUrl || null),
+          photoUrl: invCover,
+          imageUrl: invCover,
+          imageUrls: invUrls,
+          currency: existing.currency || normalizeCurrencyCode(b.currency || store.currency || 'NGN'),
           publicPrice: Number.isFinite(publicPrice) && publicPrice >= 0 ? publicPrice : (Number(existing.publicPrice) || 0),
           priceOnRequest: false,
           category,
@@ -869,6 +929,10 @@ function createMarketplaceRouter({
           const saved = await db.runTransaction(async (t) => {
             const snap = await t.get(listingRef);
             const existing = snap.exists ? (snap.data() || {}) : {};
+            const bUrls = Array.isArray(item?.imageUrls) && item.imageUrls.length
+              ? item.imageUrls.filter(Boolean).slice(0, 6)
+              : (item?.photoUrl ? [item.photoUrl] : (Array.isArray(existing.imageUrls) ? existing.imageUrls : (existing.photoUrl ? [existing.photoUrl] : [])));
+            const bCover = bUrls[0] || null;
             const nextListing = {
               id: docId,
               storeId: store.id,
@@ -876,7 +940,10 @@ function createMarketplaceRouter({
               ownerId: existing.ownerId || user.uid,
               inventoryItemId,
               title,
-              photoUrl: item?.photoUrl || existing.photoUrl || null,
+              photoUrl: bCover,
+              imageUrl: bCover,
+              imageUrls: bUrls,
+              currency: existing.currency || normalizeCurrencyCode(item?.currency || store.currency || 'NGN'),
               publicPrice,
               priceOnRequest: false,
               category: String(item?.category || store.category || 'Other').trim(),
@@ -927,12 +994,9 @@ function createMarketplaceRouter({
       const description = String(b.description || '').trim().slice(0, 500);
       const city = String(b.city || store.city || '').trim();
       const area = String(b.area || store.area || '').trim();
-      const photoUrl = b.photoUrl ? String(b.photoUrl).trim() : null;
-      if (photoUrl) {
-        const photoCheck = validateCloudinaryMediaUrl(photoUrl, { allowPdf: false });
-        if (!photoCheck.ok) return sendErr(res, 400, photoCheck.code, photoCheck.error);
-      }
-      const photoPublicId = b.photoPublicId ? String(b.photoPublicId).trim().slice(0, 200) : null;
+      const imgCheck = validateListingImageUrls(b.imageUrls, b.imageUrl || b.photoUrl);
+      if (!imgCheck.ok) return sendErr(res, 400, imgCheck.code, imgCheck.error);
+      const listingCurrency = normalizeCurrencyCode(b.currency || store.currency || 'NGN');
       const isPublished = b.isPublished !== false;
 
       if (!type) return sendErr(res, 400, 'VALIDATION_TYPE_REQUIRED', 'Type (Product or Service) is required.');
@@ -954,6 +1018,8 @@ function createMarketplaceRouter({
         const snap = await t.get(listingRef);
         const existing = snap.exists ? (snap.data() || {}) : {};
         if (snap.exists && !canAccessStoreOrListing(user, existing)) throw new Error('WRONG_ORG');
+        const finalUrls = imgCheck.imageUrls.length > 0 ? imgCheck.imageUrls : (Array.isArray(existing.imageUrls) ? existing.imageUrls : (existing.photoUrl ? [existing.photoUrl] : []));
+        const finalCover = finalUrls[0] || null;
         const nextListing = {
           id: docId,
           storeId: store.id,
@@ -961,7 +1027,10 @@ function createMarketplaceRouter({
           ownerId: existing.ownerId || user.uid,
           inventoryItemId: null,
           title,
-          photoUrl: photoUrl !== null ? photoUrl : (existing.photoUrl || null),
+          photoUrl: finalCover,
+          imageUrl: finalCover,
+          imageUrls: finalUrls,
+          currency: existing.currency || listingCurrency,
           publicPrice: priceOnRequest ? 0 : publicPrice,
           priceOnRequest,
           category,
@@ -1026,11 +1095,24 @@ function createMarketplaceRouter({
       }
 
       let nextPhotoUrl = existing.photoUrl || null;
+      let nextImageUrls = Array.isArray(existing.imageUrls) && existing.imageUrls.length
+        ? existing.imageUrls
+        : (existing.photoUrl ? [existing.photoUrl] : []);
       let nextPhotoPublicId = existing.photoPublicId || null;
       let oldPhotoPublicIdToDelete = null;
-      if (b.removePhoto === true || b.photoUrl === null) {
+
+      if (Array.isArray(b.imageUrls)) {
+        const multiCheck = validateListingImageUrls(b.imageUrls);
+        if (!multiCheck.ok) return sendErr(res, 400, multiCheck.code, multiCheck.error);
+        nextImageUrls = multiCheck.imageUrls;
+        nextPhotoUrl = multiCheck.coverUrl;
+        if (existing.photoPublicId && nextPhotoUrl !== existing.photoUrl) {
+          oldPhotoPublicIdToDelete = existing.photoPublicId;
+        }
+      } else if (b.removePhoto === true || b.photoUrl === null) {
         if (existing.photoPublicId) oldPhotoPublicIdToDelete = existing.photoPublicId;
         nextPhotoUrl = null;
+        nextImageUrls = [];
         nextPhotoPublicId = null;
       } else if (b.photoUrl !== undefined && b.photoUrl !== '') {
         const uploadCheck = validateCloudinaryMediaUrl(b.photoUrl, { allowPdf: false });
@@ -1039,6 +1121,7 @@ function createMarketplaceRouter({
           oldPhotoPublicIdToDelete = existing.photoPublicId;
         }
         nextPhotoUrl = uploadCheck.url;
+        nextImageUrls = [uploadCheck.url, ...nextImageUrls.filter((u) => u !== uploadCheck.url)].slice(0, 6);
         nextPhotoPublicId = b.photoPublicId ? String(b.photoPublicId).trim().slice(0, 200) : existing.photoPublicId || null;
       }
 
@@ -1048,8 +1131,11 @@ function createMarketplaceRouter({
         category,
         description,
         publicPrice,
+        ...(b.currency ? { currency: normalizeCurrencyCode(b.currency) } : {}),
         priceOnRequest: existing.inventoryItemId ? false : priceOnRequest,
         photoUrl: nextPhotoUrl,
+        imageUrl: nextPhotoUrl,
+        imageUrls: nextImageUrls,
         ...(nextPhotoPublicId ? { photoPublicId: nextPhotoPublicId } : { photoPublicId: null }),
         updatedAt: now,
       };
@@ -1216,9 +1302,10 @@ function createMarketplaceRouter({
       const reqItems = Array.isArray(b.items) ? b.items : [];
       if (reqItems.length === 0) return sendErr(res, 400, 'VALIDATION_CART_EMPTY', 'Cart is empty.');
 
-      // Reload listings from DB & verify single store, published, price, and stock
+      // Reload listings from DB & verify single store, single currency, published, price, and stock
       const resolvedItems = [];
       let storeId = null;
+      let orderCurrency = null;
       let totalQuantity = 0;
 
       for (const reqIt of reqItems) {
@@ -1247,6 +1334,11 @@ function createMarketplaceRouter({
         if (!storeId) storeId = lData.storeId;
         if (storeId !== lData.storeId) {
           return sendErr(res, 400, 'MULTI_STORE_CART_NOT_ALLOWED', 'Cart can only contain items from one store.');
+        }
+        const itemCurrency = normalizeCurrencyCode(lData.currency || 'NGN');
+        if (!orderCurrency) orderCurrency = itemCurrency;
+        if (orderCurrency !== itemCurrency) {
+          return sendErr(res, 400, 'MULTI_CURRENCY_CART_NOT_ALLOWED', 'Cart items must use the same currency.');
         }
         const unitPrice = round2(Number(lData.publicPrice) || 0);
         if (unitPrice <= 0) {
@@ -1325,8 +1417,17 @@ function createMarketplaceRouter({
         return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'You cannot purchase from your own store.');
       }
 
+      if (!isPaystackCurrencySupported(orderCurrency)) {
+        return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online checkout is not available for ${orderCurrency} yet.`);
+      }
+
       if (!store.paymentSetupComplete || !store.paystackSubaccountCode) {
         return sendErr(res, 400, 'SELLER_PAYMENT_NOT_CONFIGURED', 'Seller has not enabled online payment yet.');
+      }
+
+      const sellerSettlementCurrency = normalizeCurrencyCode(store.settlementCurrency || store.currency || 'NGN');
+      if (sellerSettlementCurrency !== orderCurrency) {
+        return sendErr(res, 400, 'SELLER_CURRENCY_MISMATCH', `Seller payout currency (${sellerSettlementCurrency}) does not match listing currency (${orderCurrency}).`);
       }
 
       let deliveryFee = 0;
@@ -1351,8 +1452,11 @@ function createMarketplaceRouter({
         return sendErr(res, 400, 'TOTAL_MISMATCH', 'Order total changed. Please review your cart and try again.');
       }
 
-      const amountKobo = Math.round(total * 100);
+      const amountSubunits = toSubunits(total, orderCurrency);
       const commissionPercent = getCommissionPercent() ?? 0;
+      const commissionAmount = round2((total * commissionPercent) / 100);
+      const sellerAmount = round2(Math.max(0, total - commissionAmount));
+      const commissionSubunits = toSubunits(commissionAmount, orderCurrency);
 
       // Suspicious pattern flags (for review only)
       const suspiciousFlags = [];
@@ -1385,11 +1489,15 @@ function createMarketplaceRouter({
         branch: 'Main Warehouse',
         paystackSubaccountCode: store.paystackSubaccountCode,
         commissionPercent,
+        commissionAmount,
+        sellerAmount,
+        currency: orderCurrency,
         items: resolvedItems,
         subtotal,
         deliveryFee,
         total,
-        amountKobo,
+        amountSubunits,
+        amountKobo: amountSubunits,
         deliveryOption,
         buyerName,
         buyerPhone,
@@ -1428,17 +1536,22 @@ function createMarketplaceRouter({
       });
 
       const callbackUrl = String(b.callbackUrl || process.env.APP_BASE_URL || 'https://smartstock-simple-backend.vercel.app').trim();
+      // LIVE PAYSTACK CHECKOUT INITIALIZATION (charges real card/bank when production keys are active)
       const psInit = await callPaystack('POST', '/transaction/initialize', {
         email: buyerEmail,
-        amount: amountKobo,
+        amount: amountSubunits,
+        currency: orderCurrency,
         reference,
         subaccount: store.paystackSubaccountCode,
+        ...(commissionSubunits > 0 ? { transaction_charge: commissionSubunits } : {}),
+        bearer: 'account',
         callback_url: callbackUrl,
         metadata: {
           orderId,
           reference,
           storeId: store.id,
           buyerId: user.uid,
+          currency: orderCurrency,
         },
       });
 

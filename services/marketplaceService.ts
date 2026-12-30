@@ -36,6 +36,9 @@ export interface MarketplaceStore {
   deliveryOption: string;
   deliveryFee?: number | null;
   hasDeliveryFeeSet?: boolean;
+  currency?: string;
+  settlementCurrency?: string;
+  settlementCountry?: string;
   logoUrl: string | null;
   paymentSetupComplete?: boolean;
   bankName?: string;
@@ -60,6 +63,7 @@ export interface CartItem {
   listingId: string;
   storeId: string;
   storeName: string;
+  currency: string;
   title: string;
   photoUrl: string | null;
   publicPrice: number;
@@ -75,6 +79,7 @@ export interface CartItem {
 export interface MarketplaceCart {
   storeId: string | null;
   storeName: string;
+  currency: string;
   storeDeliveryOption: string;
   storeDeliveryFee: number;
   hasDeliveryFeeSet: boolean;
@@ -123,6 +128,9 @@ export interface MarketplaceOrder {
   storeId: string;
   storeName: string;
   items: MarketplaceOrderItem[];
+  currency?: string;
+  commissionAmount?: number;
+  sellerAmount?: number;
   subtotal: number;
   deliveryFee: number;
   total: number;
@@ -150,6 +158,9 @@ export interface MarketplaceListing {
   inventoryItemId: string | null;
   title: string;
   photoUrl: string | null;
+  imageUrl?: string | null;
+  imageUrls?: string[];
+  currency?: string;
   publicPrice: number;
   priceOnRequest: boolean;
   category: string;
@@ -310,6 +321,42 @@ export async function getMyStoreAndListings(): Promise<{
   }
 }
 
+export async function uploadMarketplacePhotosBatch(
+  orgId: string,
+  prefix: string,
+  uris: string[]
+): Promise<{ uploadedUrls: string[]; failedUris: string[] }> {
+  const uploadedUrls: string[] = [];
+  const failedUris: string[] = [];
+  for (let i = 0; i < (uris || []).length; i++) {
+    const uri = String(uris[i] || '').trim();
+    if (!uri) continue;
+    if (uri.startsWith('https://')) {
+      uploadedUrls.push(uri);
+      continue;
+    }
+    try {
+      let targetUri = uri;
+      try {
+        const ImageManipulator = await import('expo-image-manipulator');
+        const manipulated = await ImageManipulator.manipulateAsync(
+          uri,
+          [{ resize: { width: 1200 } }],
+          { compress: 0.75, format: ImageManipulator.SaveFormat.JPEG }
+        );
+        if (manipulated?.uri) targetUri = manipulated.uri;
+      } catch {}
+      const res = await uploadProductImagesToStorage(orgId || 'marketplace', `${prefix}_${i}`, [targetUri]);
+      const url = res?.[0] || '';
+      if (url.startsWith('https://')) uploadedUrls.push(url);
+      else failedUris.push(uri);
+    } catch {
+      failedUris.push(uri);
+    }
+  }
+  return { uploadedUrls, failedUris };
+}
+
 export async function saveMyStore(input: {
   name: string;
   category: string;
@@ -318,6 +365,7 @@ export async function saveMyStore(input: {
   whatsapp: string;
   deliveryOption: string;
   deliveryFee?: number | null;
+  currency?: string;
   logoUrl?: string | null;
 }): Promise<{ success: boolean; store?: MarketplaceStore; isValidation?: boolean; error?: string }> {
   const { token, user } = await getAuthSession();
@@ -356,6 +404,7 @@ export async function saveMyStore(input: {
         whatsapp: normalizedWa,
         deliveryOption: input.deliveryOption.trim(),
         deliveryFee: input.deliveryFee === undefined ? undefined : input.deliveryFee,
+        ...(input.currency ? { currency: input.currency.trim().toUpperCase() } : {}),
         logoUrl: uploadedLogo,
       }),
     });
@@ -471,6 +520,8 @@ export async function saveManualListing(input: {
   type: ListingType;
   title: string;
   photoUrl?: string | null;
+  imageUrls?: string[];
+  currency?: string;
   publicPrice?: number;
   priceOnRequest: boolean;
   category: string;
@@ -479,7 +530,7 @@ export async function saveManualListing(input: {
   area: string;
   isPublished: boolean;
   clientId?: string;
-}): Promise<{ success: boolean; listing?: MarketplaceListing; error?: string }> {
+}): Promise<{ success: boolean; listing?: MarketplaceListing; failedPhotoUris?: string[]; error?: string }> {
   const { token, user } = await getAuthSession();
   if (!token) return { success: false, error: 'Please log in again.' };
 
@@ -490,9 +541,23 @@ export async function saveManualListing(input: {
   if (!input.category?.trim()) return { success: false, error: 'Category is required.' };
   if (!input.city?.trim() || !input.area?.trim()) return { success: false, error: 'City and Area are required.' };
 
-  const uploadedPhoto = input.photoUrl
-    ? await uploadMarketplacePhoto(user?.org_id || 'manual', `listing_${Date.now()}`, input.photoUrl)
-    : null;
+  const rawPhotoList = Array.isArray(input.imageUrls) && input.imageUrls.length > 0
+    ? input.imageUrls.slice(0, 6)
+    : (input.photoUrl ? [input.photoUrl] : []);
+
+  let uploadedUrls: string[] = [];
+  if (rawPhotoList.length > 0) {
+    const batch = await uploadMarketplacePhotosBatch(user?.org_id || 'manual', `listing_${Date.now()}`, rawPhotoList);
+    if (batch.failedUris.length > 0) {
+      return {
+        success: false,
+        failedPhotoUris: batch.failedUris,
+        error: `${batch.failedUris.length} photo(s) failed to upload. Remove or retry failed photos.`,
+      };
+    }
+    uploadedUrls = batch.uploadedUrls;
+  }
+  const uploadedPhoto = uploadedUrls[0] || null;
 
   try {
     const res = await fetch(`${BACKEND_URL}/api/marketplace/listings/save-manual`, {
@@ -503,6 +568,8 @@ export async function saveManualListing(input: {
         title: input.title.trim(),
         description: String(input.description || '').trim().slice(0, 500),
         photoUrl: uploadedPhoto,
+        imageUrl: uploadedPhoto,
+        imageUrls: uploadedUrls,
         clientId: input.clientId || `man-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
       }),
     });
@@ -554,15 +621,17 @@ export async function editMarketplaceListing(input: {
   id: string;
   title: string;
   photoUri?: string | null;
+  imageUrls?: string[];
   removePhoto?: boolean;
   publicPrice: number;
   priceOnRequest?: boolean;
+  currency?: string;
   category: string;
   description?: string;
   type?: ListingType;
   city?: string;
   area?: string;
-}): Promise<{ success: boolean; listing?: MarketplaceListing; error?: string }> {
+}): Promise<{ success: boolean; listing?: MarketplaceListing; failedPhotoUris?: string[]; error?: string }> {
   const { token, user } = await getAuthSession();
   if (!token) return { success: false, error: 'Session expired. Please log in again.' };
   if (!input.title.trim()) return { success: false, error: 'Title is required.' };
@@ -571,8 +640,22 @@ export async function editMarketplaceListing(input: {
   }
 
   let uploadedPhoto: string | null | undefined = undefined;
-  if (input.removePhoto) {
+  let uploadedImageUrls: string[] | undefined = undefined;
+
+  if (Array.isArray(input.imageUrls)) {
+    const batch = await uploadMarketplacePhotosBatch(user?.org_id || 'mkt', input.id, input.imageUrls.slice(0, 6));
+    if (batch.failedUris.length > 0) {
+      return {
+        success: false,
+        failedPhotoUris: batch.failedUris,
+        error: `${batch.failedUris.length} photo(s) failed to upload. Previous listing photos were preserved.`,
+      };
+    }
+    uploadedImageUrls = batch.uploadedUrls;
+    uploadedPhoto = uploadedImageUrls[0] || null;
+  } else if (input.removePhoto) {
     uploadedPhoto = null;
+    uploadedImageUrls = [];
   } else if (input.photoUri) {
     const resUrl = await uploadMarketplacePhoto(user?.org_id || 'mkt', input.id, input.photoUri);
     if (!resUrl) {
@@ -593,7 +676,8 @@ export async function editMarketplaceListing(input: {
         description: (input.description || '').trim().slice(0, 500),
         publicPrice: input.priceOnRequest ? 0 : Number(input.publicPrice),
         priceOnRequest: Boolean(input.priceOnRequest),
-        ...(input.removePhoto ? { removePhoto: true, photoUrl: null } : uploadedPhoto !== undefined ? { photoUrl: uploadedPhoto } : {}),
+        ...(input.currency ? { currency: input.currency.trim().toUpperCase() } : {}),
+        ...(uploadedImageUrls !== undefined ? { imageUrls: uploadedImageUrls, photoUrl: uploadedPhoto } : input.removePhoto ? { removePhoto: true, photoUrl: null } : uploadedPhoto !== undefined ? { photoUrl: uploadedPhoto } : {}),
         ...(input.type ? { type: input.type } : {}),
         ...(input.city !== undefined ? { city: input.city.trim() } : {}),
         ...(input.area !== undefined ? { area: input.area.trim() } : {}),
@@ -637,6 +721,7 @@ export async function consumePendingBulkPublishItems(): Promise<ProductItem[]> {
 const EMPTY_CART: MarketplaceCart = {
   storeId: null,
   storeName: '',
+  currency: 'NGN',
   storeDeliveryOption: 'Pickup only',
   storeDeliveryFee: 0,
   hasDeliveryFeeSet: false,
@@ -706,6 +791,7 @@ function toCartItem(listing: ShopListing, quantity: number): CartItem {
     listingId: listing.id,
     storeId: listing.storeId,
     storeName: listing.storeName,
+    currency: String(listing.currency || 'NGN').toUpperCase(),
     title: listing.title,
     photoUrl: listing.photoUrl,
     publicPrice: Number(listing.publicPrice) || 0,
@@ -730,6 +816,14 @@ export function evaluateCartAddition(
   if (listing.stockStatus === 'Out of Stock') {
     return { status: 'error', cart: currentCart, error: `${listing.title} is currently Out of Stock.` };
   }
+  const listingCurrency = String(listing.currency || 'NGN').toUpperCase();
+  if (currentCart.items.length > 0 && currentCart.currency && currentCart.currency !== listingCurrency) {
+    return {
+      status: 'error',
+      cart: currentCart,
+      error: `Your cart uses ${currentCart.currency}. You cannot mix ${listingCurrency} items in the same checkout.`,
+    };
+  }
   if (currentCart.items.length > 0 && currentCart.storeId && currentCart.storeId !== listing.storeId) {
     return {
       status: 'conflict',
@@ -748,6 +842,7 @@ export function evaluateCartAddition(
   const nextCart: MarketplaceCart = {
     storeId: listing.storeId,
     storeName: listing.storeName,
+    currency: listingCurrency,
     storeDeliveryOption: listing.storeDeliveryOption || 'Pickup only',
     storeDeliveryFee: Number(listing.storeDeliveryFee) || 0,
     hasDeliveryFeeSet: Boolean(listing.hasDeliveryFeeSet),
@@ -773,6 +868,7 @@ export async function replaceCartWithItem(listing: ShopListing, quantity = 1): P
   const nextCart: MarketplaceCart = {
     storeId: listing.storeId,
     storeName: listing.storeName,
+    currency: String(listing.currency || 'NGN').toUpperCase(),
     storeDeliveryOption: listing.storeDeliveryOption || 'Pickup only',
     storeDeliveryFee: Number(listing.storeDeliveryFee) || 0,
     hasDeliveryFeeSet: Boolean(listing.hasDeliveryFeeSet),
@@ -794,7 +890,10 @@ export async function updateCartItemQty(listingId: string, quantity: number): Pr
   return nextCart;
 }
 
-export async function fetchPaystackBanks(): Promise<{ success: boolean; banks: PaystackBank[]; error?: string }> {
+export async function fetchPaystackBanks(options?: {
+  country?: string;
+  currency?: string;
+}): Promise<{ success: boolean; banks: PaystackBank[]; error?: string }> {
   const { token } = await getAuthSession();
   if (!token) return { success: false, banks: [], error: 'Session expired. Please log in again.' };
   const path = '/api/marketplace/banks';
@@ -802,7 +901,7 @@ export async function fetchPaystackBanks(): Promise<{ success: boolean; banks: P
     const res = await fetch(`${BACKEND_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({}),
+      body: JSON.stringify(options || {}),
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && Array.isArray(data?.banks)) {
@@ -820,12 +919,14 @@ export async function saveSellerPaymentSetup(input: {
   bankName: string;
   accountNumber: string;
   accountName?: string;
+  country?: string;
+  settlementCurrency?: string;
 }): Promise<{ success: boolean; store?: MarketplaceStore; error?: string }> {
   const { token, user } = await getAuthSession();
   if (!token) return { success: false, error: 'Session expired. Please log in again.' };
   if (!input.bankCode || !input.bankName) return { success: false, error: 'Select a bank.' };
   const cleanAcct = String(input.accountNumber || '').replace(/\s+/g, '');
-  if (!/^\d{10}$/.test(cleanAcct)) return { success: false, error: 'Enter a valid 10-digit account number.' };
+  if (!/^\d{6,16}$/.test(cleanAcct)) return { success: false, error: 'Enter a valid account number.' };
 
   const path = '/api/marketplace/store/payment-setup';
   try {
@@ -837,6 +938,8 @@ export async function saveSellerPaymentSetup(input: {
         bankName: input.bankName,
         accountNumber: cleanAcct,
         accountName: String(input.accountName || '').trim(),
+        ...(input.country ? { country: input.country } : {}),
+        ...(input.settlementCurrency ? { settlementCurrency: input.settlementCurrency } : {}),
       }),
     });
     const data = await res.json().catch(() => ({}));

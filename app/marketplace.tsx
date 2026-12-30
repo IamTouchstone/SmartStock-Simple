@@ -11,6 +11,7 @@ import {
   Modal,
   Image,
   Linking,
+  Dimensions,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter, useFocusEffect } from 'expo-router';
@@ -18,6 +19,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
 import { getAuthSession } from '../services/inventoryService';
+import { formatMoney, isPaystackCurrencySupported } from '../services/currencyService';
 import {
   STORE_CATEGORIES,
   ShopListing,
@@ -71,6 +73,7 @@ export default function MarketplaceHubScreen() {
 
   // Listing Detail & Report Modal
   const [detailListing, setDetailListing] = useState<ShopListing | null>(null);
+  const [detailPhotoIndex, setDetailPhotoIndex] = useState(0);
   const [detailQty, setDetailQty] = useState(1);
   const [showReportBox, setShowReportBox] = useState(false);
   const [reportReason, setReportReason] = useState('');
@@ -80,6 +83,7 @@ export default function MarketplaceHubScreen() {
   const [cart, setCart] = useState<MarketplaceCart>({
     storeId: null,
     storeName: '',
+    currency: 'NGN',
     storeDeliveryOption: 'Pickup only',
     storeDeliveryFee: 0,
     hasDeliveryFeeSet: false,
@@ -444,25 +448,37 @@ export default function MarketplaceHubScreen() {
             <View style={{ marginTop: 14, gap: 10 }}>
               {filteredListings.map((item) => {
                 const isOwn = Boolean(myStoreId && item.storeId === myStoreId);
+                const itemPhotos = Array.isArray(item.imageUrls) && item.imageUrls.length > 0
+                  ? item.imageUrls
+                  : (item.photoUrl ? [item.photoUrl] : []);
+                const coverUrl = itemPhotos[0] || item.photoUrl || null;
                 return (
                 <TouchableOpacity
                   key={item.id}
                   activeOpacity={0.85}
                   onPress={() => {
                     setDetailListing(item);
+                    setDetailPhotoIndex(0);
                     setDetailQty(1);
                     setShowReportBox(false);
                     setReportReason('');
                   }}
                   style={styles.productCard}
                 >
-                  {item.photoUrl ? (
-                    <Image source={{ uri: item.photoUrl }} style={styles.productPhoto} />
-                  ) : (
-                    <View style={styles.productPhotoPlaceholder}>
-                      <Ionicons name={item.type === 'Service' ? 'briefcase-outline' : 'cube-outline'} size={24} color="#8AA99B" />
-                    </View>
-                  )}
+                  <View style={{ position: 'relative' }}>
+                    {coverUrl ? (
+                      <Image source={{ uri: coverUrl }} style={styles.productPhoto} />
+                    ) : (
+                      <View style={styles.productPhotoPlaceholder}>
+                        <Ionicons name={item.type === 'Service' ? 'briefcase-outline' : 'cube-outline'} size={24} color="#8AA99B" />
+                      </View>
+                    )}
+                    {itemPhotos.length > 1 ? (
+                      <View style={{ position: 'absolute', bottom: 4, right: 4, backgroundColor: 'rgba(0,0,0,0.7)', paddingHorizontal: 5, paddingVertical: 2, borderRadius: 6 }}>
+                        <Text style={{ color: '#FDF6E9', fontSize: 10, fontWeight: '800' }}>{itemPhotos.length} photos</Text>
+                      </View>
+                    ) : null}
+                  </View>
                   <View style={{ flex: 1 }}>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 6 }}>
                       <Text style={[styles.productTitle, { flex: 1 }]} numberOfLines={2}>{item.title}</Text>
@@ -475,7 +491,7 @@ export default function MarketplaceHubScreen() {
                     <Text style={styles.productPrice}>
                       {item.priceOnRequest
                         ? 'Price on Request'
-                        : `${currencySymbol}${Number(item.publicPrice || 0).toLocaleString('en-GB')}`}
+                        : formatMoney(item.publicPrice, item.currency || 'NGN')}
                     </Text>
                     <Text style={styles.productMeta} numberOfLines={1}>
                       {item.storeName} • {item.area || item.city}
@@ -562,7 +578,7 @@ export default function MarketplaceHubScreen() {
                     {ordersSubTab === 'purchases' ? ord.storeName : ord.buyerName} • {ord.items.length} item(s) • {ord.deliveryOption}
                   </Text>
                   <Text style={styles.orderTotal}>
-                    {currencySymbol}{Number(ord.total || 0).toLocaleString('en-GB')}
+                    {formatMoney(ord.total, ord.currency || 'NGN')}
                   </Text>
                 </TouchableOpacity>
               ))}
@@ -583,19 +599,60 @@ export default function MarketplaceHubScreen() {
               <View style={{ width: 36 }} />
             </View>
             <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
-              {detailListing.photoUrl ? (
-                <Image source={{ uri: detailListing.photoUrl }} style={styles.detailImage} />
-              ) : (
-                <View style={styles.detailImagePlaceholder}>
-                  <Ionicons name="cube-outline" size={48} color="#8AA99B" />
-                </View>
-              )}
+              {(() => {
+                const detailPhotos = Array.isArray(detailListing.imageUrls) && detailListing.imageUrls.length > 0
+                  ? detailListing.imageUrls
+                  : (detailListing.photoUrl ? [detailListing.photoUrl] : []);
+                const slideW = Math.max(260, Dimensions.get('window').width - 32);
+                if (detailPhotos.length === 0) {
+                  return (
+                    <View style={styles.detailImagePlaceholder}>
+                      <Ionicons name="cube-outline" size={48} color="#8AA99B" />
+                    </View>
+                  );
+                }
+                return (
+                  <View>
+                    <ScrollView
+                      horizontal
+                      pagingEnabled
+                      showsHorizontalScrollIndicator={false}
+                      onMomentumScrollEnd={(e) => {
+                        const idx = Math.round(e.nativeEvent.contentOffset.x / slideW);
+                        setDetailPhotoIndex(Math.max(0, Math.min(detailPhotos.length - 1, idx)));
+                      }}
+                    >
+                      {detailPhotos.map((u, idx) => (
+                        <Image key={`${u}-${idx}`} source={{ uri: u }} style={[styles.detailImage, { width: slideW }]} />
+                      ))}
+                    </ScrollView>
+                    {detailPhotos.length > 1 ? (
+                      <View style={{ flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6, marginTop: 8 }}>
+                        {detailPhotos.map((_, idx) => (
+                          <View
+                            key={idx}
+                            style={{
+                              width: idx === detailPhotoIndex ? 14 : 6,
+                              height: 6,
+                              borderRadius: 3,
+                              backgroundColor: idx === detailPhotoIndex ? '#F59E0B' : '#2A4A3E',
+                            }}
+                          />
+                        ))}
+                        <Text style={{ color: '#8AA99B', fontSize: 11, marginLeft: 6 }}>
+                          {detailPhotoIndex + 1} / {detailPhotos.length}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })()}
 
               <Text style={styles.detailTitle}>{detailListing.title}</Text>
               <Text style={styles.detailPrice}>
                 {detailListing.priceOnRequest
                   ? 'Price on Request'
-                  : `${currencySymbol}${Number(detailListing.publicPrice || 0).toLocaleString('en-GB')}`}
+                  : formatMoney(detailListing.publicPrice, detailListing.currency || 'NGN')}
               </Text>
               <Text style={styles.detailStore}>
                 {detailListing.storeName} • {detailListing.area || detailListing.city} • {detailListing.stockStatus}
@@ -838,19 +895,23 @@ export default function MarketplaceHubScreen() {
                 <View style={styles.totalBox}>
                   <View style={styles.totalRow}>
                     <Text style={styles.totalLabel}>Subtotal</Text>
-                    <Text style={styles.totalVal}>{currencySymbol}{cartSubtotal.toLocaleString('en-GB')}</Text>
+                    <Text style={styles.totalVal}>{formatMoney(cartSubtotal, cart.currency || 'NGN')}</Text>
                   </View>
                   <View style={styles.totalRow}>
                     <Text style={styles.totalLabel}>Delivery Fee</Text>
-                    <Text style={styles.totalVal}>{currencySymbol}{deliveryFee.toLocaleString('en-GB')}</Text>
+                    <Text style={styles.totalVal}>{formatMoney(deliveryFee, cart.currency || 'NGN')}</Text>
                   </View>
                   <View style={[styles.totalRow, { marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#2A4A3E' }]}>
                     <Text style={[styles.totalLabel, { color: '#FDF6E9', fontWeight: '800' }]}>Total</Text>
-                    <Text style={[styles.totalVal, { color: '#FBBF24', fontSize: 16 }]}>{currencySymbol}{cartTotal.toLocaleString('en-GB')}</Text>
+                    <Text style={[styles.totalVal, { color: '#FBBF24', fontSize: 16 }]}>{formatMoney(cartTotal, cart.currency || 'NGN')}</Text>
                   </View>
                 </View>
 
-                {!cart.storePaymentEnabled ? (
+                {!isPaystackCurrencySupported(cart.currency || 'NGN') ? (
+                  <View style={styles.warningBox}>
+                    <Text style={styles.warningText}>Online checkout is not available for {cart.currency} yet. Use Chat on WhatsApp with the seller.</Text>
+                  </View>
+                ) : !cart.storePaymentEnabled ? (
                   <View style={styles.warningBox}>
                     <Text style={styles.warningText}>Seller has not enabled online payment yet.</Text>
                   </View>
@@ -897,14 +958,14 @@ export default function MarketplaceHubScreen() {
               {selectedOrder.items.map((it, idx) => (
                 <View key={`${it.listingId}-${idx}`} style={styles.cartItemCard}>
                   <Text style={[styles.productTitle, { flex: 1 }]}>{it.quantity} x {it.title}</Text>
-                  <Text style={styles.productPrice}>{currencySymbol}{Number(it.lineTotal).toLocaleString('en-GB')}</Text>
+                  <Text style={styles.productPrice}>{formatMoney(it.lineTotal, selectedOrder.currency || 'NGN')}</Text>
                 </View>
               ))}
 
               <View style={styles.totalBox}>
                 <View style={styles.totalRow}>
                   <Text style={styles.totalLabel}>Total Paid</Text>
-                  <Text style={[styles.totalVal, { color: '#FBBF24' }]}>{currencySymbol}{Number(selectedOrder.total).toLocaleString('en-GB')}</Text>
+                  <Text style={[styles.totalVal, { color: '#FBBF24' }]}>{formatMoney(selectedOrder.total, selectedOrder.currency || 'NGN')}</Text>
                 </View>
               </View>
 

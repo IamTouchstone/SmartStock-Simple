@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, Image, Alert, ScrollView, ActivityIndicator } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Image, Alert, ScrollView, ActivityIndicator, Modal, FlatList } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { createUserWithEmailAndPassword, sendEmailVerification } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
 import { auth, db } from '../firebaseConfig';
 import { saveAuthSession, registerPushToken } from '../services/inventoryService';
+import { WORLD_CURRENCIES, CurrencyOption, detectDefaultCurrencyFromLocale } from '../services/currencyService';
 
 export default function RegisterScreen() {
   const router = useRouter();
@@ -15,6 +16,9 @@ export default function RegisterScreen() {
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
+  const [preferredCurrency, setPreferredCurrency] = useState<CurrencyOption>(() => detectDefaultCurrencyFromLocale());
+  const [showCurrencyModal, setShowCurrencyModal] = useState(false);
+  const [currencySearch, setCurrencySearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [showPass, setShowPass] = useState(false);
 
@@ -47,8 +51,9 @@ export default function RegisterScreen() {
         phoneNumber: cleanPhone,
         whatsapp: cleanPhone,
         role: 'Owner',
-        currency: 'NGN',
-        currency_symbol: '₦',
+        preferredCurrency: preferredCurrency.code,
+        currency: preferredCurrency.code,
+        currency_symbol: preferredCurrency.symbol,
         created_at: new Date().toISOString(),
       };
 
@@ -119,6 +124,14 @@ export default function RegisterScreen() {
       <TextInput value={phone} onChangeText={setPhone} placeholder="+234 801 234 5678" placeholderTextColor="#8AA99B" style={styles.input} keyboardType="phone-pad" />
       <Text style={styles.hint}>Required - used for WhatsApp alerts. This fixes the "No phone" popup.</Text>
 
+      <Text style={styles.label}>PREFERRED CURRENCY *</Text>
+      <TouchableOpacity onPress={() => setShowCurrencyModal(true)} style={[styles.input, styles.passRow]}>
+        <Text style={{ color: '#fff', fontSize: 14, fontWeight: '700' }}>
+          {preferredCurrency.symbol} • {preferredCurrency.code} — {preferredCurrency.name}
+        </Text>
+        <Ionicons name="chevron-down" size={18} color="#8AA99B" />
+      </TouchableOpacity>
+
       <Text style={styles.label}>PASSWORD *</Text>
       <View style={[styles.input, styles.passRow]}>
         <TextInput value={password} onChangeText={setPassword} placeholder="At least 6 characters" placeholderTextColor="#8AA99B" style={{ flex: 1, color: '#fff' }} secureTextEntry={!showPass} />
@@ -135,6 +148,46 @@ export default function RegisterScreen() {
       <TouchableOpacity onPress={() => router.push('/phone-login')} style={{ alignItems: 'center', marginTop: 18 }}>
         <Text style={{ color: '#8AA99B' }}>Already have an account? <Text style={{ color: '#FDF6E9', fontWeight: '700' }}>Log In</Text></Text>
       </TouchableOpacity>
+
+      <Modal visible={showCurrencyModal} animationType="slide" onRequestClose={() => setShowCurrencyModal(false)}>
+        <View style={[styles.container, { padding: 20, paddingTop: 48 }]}>
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+            <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Select Preferred Currency</Text>
+            <TouchableOpacity onPress={() => setShowCurrencyModal(false)}>
+              <Ionicons name="close" size={24} color="#FDF6E9" />
+            </TouchableOpacity>
+          </View>
+          <TextInput
+            value={currencySearch}
+            onChangeText={setCurrencySearch}
+            placeholder="Search code, currency, or country..."
+            placeholderTextColor="#8AA99B"
+            style={[styles.input, { marginBottom: 12 }]}
+          />
+          <FlatList
+            data={WORLD_CURRENCIES.filter((c) => {
+              const q = currencySearch.trim().toLowerCase();
+              return !q || c.code.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.country.toLowerCase().includes(q);
+            })}
+            keyExtractor={(item) => item.code}
+            renderItem={({ item }) => (
+              <TouchableOpacity
+                onPress={() => {
+                  setPreferredCurrency(item);
+                  setShowCurrencyModal(false);
+                }}
+                style={{ paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#1E3A30', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}
+              >
+                <View>
+                  <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700' }}>{item.code} — {item.name}</Text>
+                  <Text style={{ color: '#8AA99B', fontSize: 12 }}>{item.country}</Text>
+                </View>
+                <Text style={{ color: '#FBBF24', fontSize: 16, fontWeight: '800' }}>{item.symbol}</Text>
+              </TouchableOpacity>
+            )}
+          />
+        </View>
+      </Modal>
     </ScrollView>
   );
 }

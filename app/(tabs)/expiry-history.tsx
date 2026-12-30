@@ -4,8 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession } from '../../services/inventoryService';
 import { getExpiryHistory, calcTotals, actionLabel, ExpiryHistoryItem } from '../../services/expiryHistoryService';
-
-const fmtN = (n: number) => `₦${Number(n || 0).toLocaleString('en-NG')}`;
+import { formatMoney } from '../../services/currencyService';
 const fmtDate = (iso: string) => {
   if (!iso) return '-';
   try {
@@ -18,16 +17,20 @@ const fmtDate = (iso: string) => {
 export default function ExpiryHistoryScreen() {
   const router = useRouter();
   const [items, setItems] = useState<ExpiryHistoryItem[]>([]);
+  const [currencyCode, setCurrencyCode] = useState('NGN');
   const [loading, setLoading] = useState(true);
   const [period, setPeriod] = useState<'month' | 'year' | 'all'>('month');
   const [actionFilter, setActionFilter] = useState<'all' | 'exchanged' | 'replaced' | 'thrown_away'>('all');
   const [monthOffset, setMonthOffset] = useState(0);
   const [yearOffset, setYearOffset] = useState(0);
 
+  const fmtN = (n: number) => formatMoney(n, currencyCode);
+
   const load = useCallback(async () => {
     try {
       setLoading(true);
       const { user } = await getAuthSession();
+      if (user?.currency) setCurrencyCode(String(user.currency).toUpperCase());
       if (!user?.org_id) { setItems([]); return; }
       setItems(await getExpiryHistory(user.org_id));
     } catch { setItems([]); } finally { setLoading(false); }

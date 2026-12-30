@@ -569,7 +569,7 @@ export default function ScanScreen() {
                         <Text style={styles.lpoNum}>{l.lpoNumber}</Text>
                         <Text style={styles.lpoMeta}>{l.supplierName} • {l.status}</Text>
                       </View>
-                      <Text style={styles.lpoAmt}>₦{Number(l.grandTotal || 0).toLocaleString('en-GB')}</Text>
+                      <Text style={styles.lpoAmt}>{l.currencySymbol || '₦'}{Number(l.grandTotal || 0).toLocaleString('en-GB')}</Text>
                     </TouchableOpacity>
                   ))
                 )}
@@ -580,7 +580,7 @@ export default function ScanScreen() {
             ) : sendStep === 'lpo_confirm' && selectedLpo ? (
               <View>
                 <Text style={styles.confirmTitle}>
-                  Send LPO {selectedLpo.lpoNumber} ₦{Number(selectedLpo.grandTotal || 0).toLocaleString('en-GB')} to {receiver?.companyName}?
+                  Send LPO {selectedLpo.lpoNumber} {selectedLpo.currencySymbol || '₦'}{Number(selectedLpo.grandTotal || 0).toLocaleString('en-GB')} to {receiver?.companyName}?
                 </Text>
                 <Text style={styles.manualLabel}>APPROVAL NAME *</Text>
                 <TextInput

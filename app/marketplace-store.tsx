@@ -11,6 +11,8 @@ import {
   Modal,
   Image,
   Switch,
+  Linking,
+  FlatList,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter, useFocusEffect, useLocalSearchParams } from 'expo-router';
@@ -18,6 +20,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { getAuthSession, getCompanySettings } from '../services/inventoryService';
+import {
+  WORLD_CURRENCIES,
+  CurrencyOption,
+  formatMoney,
+  getCurrencyInfo,
+  isPaystackCurrencySupported,
+} from '../services/currencyService';
 import {
   STORE_CATEGORIES,
   DELIVERY_OPTIONS,
@@ -47,6 +56,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
   const [loading, setLoading] = useState(true);
   const [savingStore, setSavingStore] = useState(false);
   const [savingListing, setSavingListing] = useState(false);
+  const [currencyCode, setCurrencyCode] = useState('NGN');
   const [currencySymbol, setCurrencySymbol] = useState('₦');
 
   const [store, setStore] = useState<MarketplaceStore | null>(null);
@@ -61,10 +71,14 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
   const [storeWhatsapp, setStoreWhatsapp] = useState('');
   const [deliveryOption, setDeliveryOption] = useState<string>(DELIVERY_OPTIONS[0]);
   const [deliveryFeeInput, setDeliveryFeeInput] = useState('');
+  const [storeCurrency, setStoreCurrency] = useState<string>('NGN');
+  const [showStoreCurrencyPicker, setShowStoreCurrencyPicker] = useState(false);
+  const [storeCurrSearch, setStoreCurrSearch] = useState('');
   const [storeLogoUri, setStoreLogoUri] = useState<string | null>(null);
 
   // Seller Payment Setup State
   const [showPaymentForm, setShowPaymentForm] = useState(false);
+  const [settlementCurrency, setSettlementCurrency] = useState('NGN');
   const [banks, setBanks] = useState<PaystackBank[]>([]);
   const [loadingBanks, setLoadingBanks] = useState(false);
   const [showBankPicker, setShowBankPicker] = useState(false);
@@ -82,6 +96,8 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
   const [listingType, setListingType] = useState<ListingType>('Product');
   const [listingTitle, setListingTitle] = useState('');
   const [listingPhotoUri, setListingPhotoUri] = useState<string | null>(null);
+  const [listingPhotos, setListingPhotos] = useState<string[]>([]);
+  const [listingCurrency, setListingCurrency] = useState<string>('NGN');
   const [listingPrice, setListingPrice] = useState('');
   const [priceOnRequest, setPriceOnRequest] = useState(false);
   const [listingCategory, setListingCategory] = useState<string>(STORE_CATEGORIES[0]);
@@ -109,11 +125,16 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         getMyStoreAndListings(),
         user.org_id ? getCompanySettings(user.org_id).catch(() => null) : Promise.resolve(null),
       ]);
+      const defaultCurr = String(cs?.currency || user.currency || user.preferredCurrency || 'NGN').toUpperCase();
+      setCurrencyCode(defaultCurr);
+      setCurrencySymbol(getCurrencyInfo(defaultCurr).symbol);
 
       if (res.store) {
         const cleanLogo = res.store.logoUrl && !isQrImageUri(res.store.logoUrl) ? res.store.logoUrl : null;
         setStore({ ...res.store, logoUrl: cleanLogo });
         setStoreLogoUri(cleanLogo);
+        setStoreCurrency(String(res.store.currency || defaultCurr).toUpperCase());
+        setSettlementCurrency(String(res.store.settlementCurrency || res.store.currency || defaultCurr).toUpperCase());
         setListings(res.listings);
         setIsEditingStore(false);
       } else {
@@ -126,6 +147,8 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         setStoreWhatsapp(cs?.phone || user.phone || '');
         setStoreCategory(STORE_CATEGORIES[0]);
         setDeliveryOption(DELIVERY_OPTIONS[0]);
+        setStoreCurrency(defaultCurr);
+        setSettlementCurrency(defaultCurr);
         setStoreLogoUri(null);
       }
     } finally {
@@ -143,7 +166,10 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Permission Needed', 'Allow photo library access to select an image.');
+        Alert.alert('Permission Needed', 'Allow photo library access to select an image.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) },
+        ]);
         return;
       }
       const res = await ImagePicker.launchImageLibraryAsync({
@@ -164,6 +190,64 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     }
   };
 
+  const openListingPhotoMenu = () => {
+    const remaining = Math.max(0, 6 - listingPhotos.length);
+    if (remaining <= 0) {
+      Alert.alert('Limit Reached', 'Maximum 6 photos allowed per listing. Remove a photo first.');
+      return;
+    }
+    Alert.alert('Add Listing Photo', `You can add up to ${remaining} more photo(s).`, [
+      {
+        text: 'Take Photo',
+        onPress: async () => {
+          const camPerm = await ImagePicker.requestCameraPermissionsAsync();
+          if (!camPerm.granted) {
+            Alert.alert('Camera Permission Needed', 'Allow camera access to take product photos.', [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) },
+            ]);
+            return;
+          }
+          const cap = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.75 });
+          if (!cap.canceled && cap.assets?.[0]?.uri) {
+            setRemoveListingPhoto(false);
+            setListingPhotos((prev) => [...prev, cap.assets[0].uri].slice(0, 6));
+            setListingPhotoUri((prev) => prev || cap.assets[0].uri);
+          }
+        },
+      },
+      {
+        text: 'Upload from Gallery',
+        onPress: async () => {
+          const libPerm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+          if (!libPerm.granted) {
+            Alert.alert('Gallery Permission Needed', 'Allow photo library access to select images.', [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) },
+            ]);
+            return;
+          }
+          const res = await ImagePicker.launchImageLibraryAsync({
+            mediaTypes: ['images'],
+            allowsMultipleSelection: true,
+            selectionLimit: remaining,
+            quality: 0.75,
+          });
+          if (!res.canceled && Array.isArray(res.assets) && res.assets.length > 0) {
+            const uris = res.assets.map((a) => a.uri).filter(Boolean);
+            setRemoveListingPhoto(false);
+            setListingPhotos((prev) => {
+              const merged = [...prev, ...uris].slice(0, 6);
+              setListingPhotoUri(merged[0] || null);
+              return merged;
+            });
+          }
+        },
+      },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+
   const openEditStore = () => {
     if (!store) return;
     setStoreName(store.name);
@@ -172,6 +256,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     setStoreArea(store.area);
     setStoreWhatsapp(store.whatsapp);
     setDeliveryOption(store.deliveryOption || DELIVERY_OPTIONS[0]);
+    setStoreCurrency(String(store.currency || currencyCode || 'NGN').toUpperCase());
     setDeliveryFeeInput(
       store.deliveryFee !== null && store.deliveryFee !== undefined && Number.isFinite(Number(store.deliveryFee))
         ? String(store.deliveryFee)
@@ -183,13 +268,15 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
   const openPaymentSetup = async () => {
     setShowPaymentForm((v) => !v);
+    const targetCurr = String(store?.settlementCurrency || store?.currency || currencyCode || 'NGN').toUpperCase();
+    setSettlementCurrency(targetCurr);
     if (store?.bankCode && store?.bankName) {
       setSelectedBank({ code: store.bankCode, name: store.bankName });
       setAccountNameInput(store.accountName || '');
     }
     if (banks.length === 0) {
       setLoadingBanks(true);
-      const res = await fetchPaystackBanks();
+      const res = await fetchPaystackBanks({ currency: targetCurr });
       setLoadingBanks(false);
       if (res.success) {
         setBanks(res.banks);
@@ -201,13 +288,17 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
   const handleSavePaymentSetup = async () => {
     if (savingPayment) return;
+    if (!isPaystackCurrencySupported(settlementCurrency)) {
+      Alert.alert('Unsupported Currency', `Paystack direct payout is not available for ${settlementCurrency} yet.`);
+      return;
+    }
     if (!selectedBank) {
       Alert.alert('Validation Error', 'Please select your bank.');
       return;
     }
     const cleanAcct = accountNumberInput.replace(/\s+/g, '');
-    if (!/^\d{10}$/.test(cleanAcct)) {
-      Alert.alert('Validation Error', 'Enter a valid 10-digit account number.');
+    if (!/^\d{6,16}$/.test(cleanAcct)) {
+      Alert.alert('Validation Error', 'Enter a valid account number.');
       return;
     }
     setSavingPayment(true);
@@ -217,6 +308,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         bankName: selectedBank.name,
         accountNumber: cleanAcct,
         accountName: accountNameInput,
+        settlementCurrency,
       });
       if (!res.success || !res.store) {
         Alert.alert('Payment Setup Failed', res.error || 'Could not save payment setup.');
@@ -225,7 +317,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
       setStore(res.store);
       setAccountNumberInput('');
       setShowPaymentForm(false);
-      Alert.alert('Payment Setup Saved', `Verified: ${res.store.bankName} • ****${res.store.accountLast4}`);
+      Alert.alert('Payment Setup Saved', `Verified: ${res.store.bankName} • ****${res.store.accountLast4} (${res.store.settlementCurrency || settlementCurrency})`);
     } finally {
       setSavingPayment(false);
     }
@@ -253,6 +345,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         whatsapp: storeWhatsapp,
         deliveryOption,
         deliveryFee: parsedDeliveryFee,
+        currency: storeCurrency,
         logoUrl: storeLogoUri,
       });
       if (!res.success || !res.store) {
@@ -290,6 +383,8 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     setListingType('Product');
     setListingTitle('');
     setListingPhotoUri(null);
+    setListingPhotos([]);
+    setListingCurrency(String(store.currency || currencyCode || 'NGN').toUpperCase());
     setListingPrice('');
     setPriceOnRequest(false);
     setListingCategory(store.category || STORE_CATEGORIES[0]);
@@ -306,7 +401,12 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     setRemoveListingPhoto(false);
     setListingType(item.type || 'Product');
     setListingTitle(item.title);
-    setListingPhotoUri(item.photoUrl || null);
+    const existingPhotos = Array.isArray(item.imageUrls) && item.imageUrls.length > 0
+      ? item.imageUrls
+      : (item.photoUrl ? [item.photoUrl] : []);
+    setListingPhotos(existingPhotos);
+    setListingPhotoUri(existingPhotos[0] || null);
+    setListingCurrency(String(item.currency || store?.currency || currencyCode || 'NGN').toUpperCase());
     setPriceOnRequest(Boolean(item.priceOnRequest));
     setListingPrice(item.priceOnRequest ? '' : String(item.publicPrice || 0));
     setListingCategory(item.category || store?.category || STORE_CATEGORIES[0]);
@@ -334,10 +434,12 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         ? await editMarketplaceListing({
             id: editingListingId,
             title: listingTitle,
-            photoUri: removeListingPhoto ? null : listingPhotoUri,
-            removePhoto: removeListingPhoto,
+            photoUri: removeListingPhoto ? null : (listingPhotos[0] || listingPhotoUri),
+            imageUrls: removeListingPhoto ? [] : listingPhotos,
+            removePhoto: removeListingPhoto || listingPhotos.length === 0,
             publicPrice: priceOnRequest ? 0 : Number(listingPrice),
             priceOnRequest: editingInventoryLinked ? false : priceOnRequest,
+            currency: listingCurrency,
             category: listingCategory,
             description: listingDesc,
             ...(editingInventoryLinked ? {} : { type: listingType, city: listingCity, area: listingArea }),
@@ -345,7 +447,9 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         : await saveManualListing({
             type: listingType,
             title: listingTitle,
-            photoUrl: listingPhotoUri,
+            photoUrl: listingPhotos[0] || listingPhotoUri,
+            imageUrls: listingPhotos,
+            currency: listingCurrency,
             publicPrice: priceOnRequest ? 0 : Number(listingPrice),
             priceOnRequest,
             category: listingCategory,
@@ -448,7 +552,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
           {deliveryOption !== 'Pickup only' ? (
             <>
-              <Text style={styles.label}>DELIVERY FEE ({currencySymbol}) (OPTIONAL)</Text>
+              <Text style={styles.label}>DELIVERY FEE ({getCurrencyInfo(storeCurrency).symbol} • {storeCurrency}) (OPTIONAL)</Text>
               <TextInput
                 style={styles.input}
                 value={deliveryFeeInput}
@@ -458,6 +562,18 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
                 placeholderTextColor="#8AA99B"
               />
             </>
+          ) : null}
+
+          <Text style={styles.label}>SHOP CURRENCY *</Text>
+          <TouchableOpacity onPress={() => setShowStoreCurrencyPicker(true)} style={styles.input}>
+            <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700' }}>
+              {getCurrencyInfo(storeCurrency).symbol} • {storeCurrency} — {getCurrencyInfo(storeCurrency).name}
+            </Text>
+          </TouchableOpacity>
+          {store && listings.length > 0 && storeCurrency !== (store.currency || 'NGN') ? (
+            <Text style={{ color: '#FBBF24', fontSize: 11, marginTop: 6 }}>
+              Note: Existing listings keep their saved currency. New listings will use {storeCurrency}. No auto-conversion is applied.
+            </Text>
           ) : null}
 
           <Text style={styles.label}>STORE LOGO / PHOTO (OPTIONAL)</Text>
@@ -543,6 +659,26 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
             {showPaymentForm ? (
               <View style={{ marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
+                <Text style={styles.label}>SETTLEMENT CURRENCY *</Text>
+                <View style={styles.chipRow}>
+                  {['NGN', 'GHS', 'KES', 'ZAR'].map((c) => (
+                    <TouchableOpacity
+                      key={c}
+                      onPress={async () => {
+                        setSettlementCurrency(c);
+                        setSelectedBank(null);
+                        setLoadingBanks(true);
+                        const r = await fetchPaystackBanks({ currency: c });
+                        setLoadingBanks(false);
+                        if (r.success) setBanks(r.banks);
+                      }}
+                      style={[styles.chip, settlementCurrency === c && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, settlementCurrency === c && styles.chipTextActive]}>{c}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
                 <Text style={styles.label}>BANK *</Text>
                 <TouchableOpacity onPress={() => setShowBankPicker(true)} style={styles.input}>
                   <Text style={{ color: selectedBank ? '#FDF6E9' : '#8AA99B', fontSize: 14 }}>
@@ -618,7 +754,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
                     </View>
                     <Text style={styles.listingMeta}>{item.type} • {item.category} • {item.stockStatus}</Text>
                     <Text style={styles.listingPrice}>
-                      {item.priceOnRequest ? 'Price on Request' : `${currencySymbol}${Number(item.publicPrice || 0).toLocaleString('en-GB')}`}
+                      {item.priceOnRequest ? 'Price on Request' : formatMoney(item.publicPrice, item.currency || store.currency || currencyCode)}
                     </Text>
                   </View>
                 </View>
@@ -683,15 +819,50 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
             <Text style={styles.label}>TITLE *</Text>
             <TextInput style={styles.input} value={listingTitle} onChangeText={setListingTitle} placeholder="e.g. Home AC Servicing or 50kg Rice" placeholderTextColor="#8AA99B" />
 
-            <Text style={styles.label}>PHOTO (OPTIONAL)</Text>
-            <TouchableOpacity onPress={() => pickImage((uri) => { setRemoveListingPhoto(false); setListingPhotoUri(uri); })} style={styles.photoPicker}>
-              {listingPhotoUri && !removeListingPhoto ? <Image source={{ uri: listingPhotoUri }} style={styles.logoPreview} /> : <Ionicons name="cube-outline" size={22} color="#F59E0B" />}
-              <Text style={styles.photoPickerText}>{listingPhotoUri && !removeListingPhoto ? 'Change Photo' : 'Add Photo'}</Text>
+            <Text style={styles.label}>PHOTOS (UP TO 6 — FIRST PHOTO IS COVER)</Text>
+            <TouchableOpacity onPress={openListingPhotoMenu} style={styles.photoPicker}>
+              <Ionicons name="camera-outline" size={22} color="#F59E0B" />
+              <Text style={styles.photoPickerText}>
+                {listingPhotos.length > 0 ? `Add Photo (${listingPhotos.length}/6)` : 'Add Photo'}
+              </Text>
             </TouchableOpacity>
-            {listingPhotoUri && !removeListingPhoto ? (
-              <TouchableOpacity onPress={() => { setRemoveListingPhoto(true); setListingPhotoUri(null); }} style={{ marginTop: 6 }}>
-                <Text style={{ color: '#F87171', fontSize: 12, fontWeight: '700' }}>Remove Photo</Text>
-              </TouchableOpacity>
+            {listingPhotos.length > 0 ? (
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 10 }}>
+                {listingPhotos.map((uri, idx) => (
+                  <View key={`${uri}-${idx}`} style={{ width: 92, backgroundColor: '#1E3A30', borderRadius: 10, padding: 6, borderWidth: 1, borderColor: idx === 0 ? '#F59E0B' : '#2A4A3E' }}>
+                    <Image source={{ uri }} style={{ width: '100%', height: 70, borderRadius: 6 }} />
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+                      {idx === 0 ? (
+                        <Text style={{ color: '#FBBF24', fontSize: 10, fontWeight: '800' }}>Cover</Text>
+                      ) : (
+                        <TouchableOpacity
+                          onPress={() => {
+                            setListingPhotos((prev) => {
+                              const next = [uri, ...prev.filter((_, i) => i !== idx)];
+                              setListingPhotoUri(next[0] || null);
+                              return next;
+                            });
+                          }}
+                        >
+                          <Text style={{ color: '#8AA99B', fontSize: 10, fontWeight: '700' }}>Make Cover</Text>
+                        </TouchableOpacity>
+                      )}
+                      <TouchableOpacity
+                        onPress={() => {
+                          setListingPhotos((prev) => {
+                            const next = prev.filter((_, i) => i !== idx);
+                            setListingPhotoUri(next[0] || null);
+                            if (next.length === 0) setRemoveListingPhoto(true);
+                            return next;
+                          });
+                        }}
+                      >
+                        <Text style={{ color: '#F87171', fontSize: 12, fontWeight: '800' }}>X</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))}
+              </View>
             ) : null}
 
             {!editingInventoryLinked ? (
@@ -703,7 +874,7 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
             {!priceOnRequest ? (
               <>
-                <Text style={styles.label}>PRICE ({currencySymbol}) *</Text>
+                <Text style={styles.label}>PRICE ({getCurrencyInfo(listingCurrency).symbol} • {listingCurrency}) *</Text>
                 <TextInput style={styles.input} value={listingPrice} onChangeText={setListingPrice} keyboardType="numeric" placeholder="0" placeholderTextColor="#8AA99B" />
               </>
             ) : null}
@@ -854,6 +1025,50 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
             </ScrollView>
           </View>
         ) : null}
+      </Modal>
+      {/* Store Currency Picker Modal */}
+      <Modal visible={showStoreCurrencyPicker} animationType="slide" onRequestClose={() => setShowStoreCurrencyPicker(false)}>
+        <View style={[styles.container, { paddingTop: Math.max(insets.top, 14) }]}>
+          <View style={styles.header}>
+            <TouchableOpacity onPress={() => setShowStoreCurrencyPicker(false)} style={styles.iconBtn}>
+              <Ionicons name="close" size={20} color="#FDF6E9" />
+            </TouchableOpacity>
+            <Text style={styles.headerTitle}>Select Shop Currency</Text>
+            <View style={{ width: 36 }} />
+          </View>
+          <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
+            <TextInput
+              style={styles.input}
+              value={storeCurrSearch}
+              onChangeText={setStoreCurrSearch}
+              placeholder="Search currency code, name, or country..."
+              placeholderTextColor="#8AA99B"
+            />
+          </View>
+          <FlatList
+            data={WORLD_CURRENCIES.filter((c) => {
+              const q = storeCurrSearch.trim().toLowerCase();
+              return !q || c.code.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.country.toLowerCase().includes(q);
+            })}
+            keyExtractor={(item: CurrencyOption) => item.code}
+            contentContainerStyle={{ padding: 16 }}
+            renderItem={({ item }) => (
+              <TouchableOpacity
+                onPress={() => {
+                  setStoreCurrency(item.code);
+                  setShowStoreCurrencyPicker(false);
+                }}
+                style={[styles.listingCard, { marginBottom: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }]}
+              >
+                <View>
+                  <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700' }}>{item.code} — {item.name}</Text>
+                  <Text style={{ color: '#8AA99B', fontSize: 12 }}>{item.country}</Text>
+                </View>
+                <Text style={{ color: '#FBBF24', fontSize: 15, fontWeight: '800' }}>{item.symbol}</Text>
+              </TouchableOpacity>
+            )}
+          />
+        </View>
       </Modal>
     </View>
   );

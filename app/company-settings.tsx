@@ -3,50 +3,8 @@ import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Modal,
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession, getCompanySettings, saveCompanySettings } from '../services/inventoryService';
-
-type Currency = { code: string; name: string; symbol: string; country: string };
-
-export const WORLD_CURRENCIES: Currency[] = [
-  { code: 'NGN', name: 'Nigerian Naira', symbol: '₦', country: 'Nigeria' },
-  { code: 'USD', name: 'US Dollar', symbol: '$', country: 'United States' },
-  { code: 'EUR', name: 'Euro', symbol: '€', country: 'Europe' },
-  { code: 'GBP', name: 'British Pound', symbol: '£', country: 'United Kingdom' },
-  { code: 'KES', name: 'Kenyan Shilling', symbol: 'KSh', country: 'Kenya' },
-  { code: 'GHS', name: 'Ghana Cedi', symbol: 'GH₵', country: 'Ghana' },
-  { code: 'ZAR', name: 'South African Rand', symbol: 'R', country: 'South Africa' },
-  { code: 'INR', name: 'Indian Rupee', symbol: '₹', country: 'India' },
-  { code: 'AED', name: 'UAE Dirham', symbol: 'د.إ', country: 'UAE' },
-  { code: 'SAR', name: 'Saudi Riyal', symbol: '﷼', country: 'Saudi Arabia' },
-  { code: 'CAD', name: 'Canadian Dollar', symbol: 'CA$', country: 'Canada' },
-  { code: 'AUD', name: 'Australian Dollar', symbol: 'A$', country: 'Australia' },
-  { code: 'JPY', name: 'Japanese Yen', symbol: '¥', country: 'Japan' },
-  { code: 'CNY', name: 'Chinese Yuan', symbol: '¥', country: 'China' },
-  { code: 'BRL', name: 'Brazilian Real', symbol: 'R$', country: 'Brazil' },
-  { code: 'UGX', name: 'Ugandan Shilling', symbol: 'USh', country: 'Uganda' },
-  { code: 'TZS', name: 'Tanzanian Shilling', symbol: 'TSh', country: 'Tanzania' },
-  { code: 'XOF', name: 'West African CFA', symbol: 'CFA', country: 'West Africa' },
-  { code: 'XAF', name: 'Central African CFA', symbol: 'FCFA', country: 'Central Africa' },
-  { code: 'EGP', name: 'Egyptian Pound', symbol: 'E£', country: 'Egypt' },
-  { code: 'MAD', name: 'Moroccan Dirham', symbol: 'DH', country: 'Morocco' },
-  { code: 'ETB', name: 'Ethiopian Birr', symbol: 'Br', country: 'Ethiopia' },
-  { code: 'RWF', name: 'Rwandan Franc', symbol: 'RF', country: 'Rwanda' },
-  { code: 'ZMW', name: 'Zambian Kwacha', symbol: 'ZK', country: 'Zambia' },
-  { code: 'BWP', name: 'Botswana Pula', symbol: 'P', country: 'Botswana' },
-  { code: 'NAD', name: 'Namibian Dollar', symbol: 'N$', country: 'Namibia' },
-  { code: 'CHF', name: 'Swiss Franc', symbol: 'CHF', country: 'Switzerland' },
-  { code: 'SEK', name: 'Swedish Krona', symbol: 'kr', country: 'Sweden' },
-  { code: 'NOK', name: 'Norwegian Krone', symbol: 'kr', country: 'Norway' },
-  { code: 'DKK', name: 'Danish Krone', symbol: 'kr', country: 'Denmark' },
-  { code: 'SGD', name: 'Singapore Dollar', symbol: 'S$', country: 'Singapore' },
-  { code: 'MYR', name: 'Malaysian Ringgit', symbol: 'RM', country: 'Malaysia' },
-  { code: 'PKR', name: 'Pakistani Rupee', symbol: '₨', country: 'Pakistan' },
-  { code: 'BDT', name: 'Bangladeshi Taka', symbol: '৳', country: 'Bangladesh' },
-  { code: 'PHP', name: 'Philippine Peso', symbol: '₱', country: 'Philippines' },
-  { code: 'IDR', name: 'Indonesian Rupiah', symbol: 'Rp', country: 'Indonesia' },
-  { code: 'THB', name: 'Thai Baht', symbol: '฿', country: 'Thailand' },
-  { code: 'KRW', name: 'South Korean Won', symbol: '₩', country: 'South Korea' },
-  { code: 'MXN', name: 'Mexican Peso', symbol: 'MX$', country: 'Mexico' },
-];
+import { WORLD_CURRENCIES, CurrencyOption as Currency } from '../services/currencyService';
+export { WORLD_CURRENCIES };
 
 export default function CompanySettingsScreen() {
   const router = useRouter();

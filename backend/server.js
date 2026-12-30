@@ -9,6 +9,7 @@ const { createMarketplaceRouter } = require('./marketplace');
 const { createPosRouter } = require('./pos');
 const { createActivityRouter, recordActivity } = require('./activity');
 const { createUploadsRouter } = require('./uploads');
+const { getPaystackMode, normalizeCurrencyCode } = require('./currency');
 
 const app = express();
 app.use(cors());
@@ -435,7 +436,14 @@ function shareCodeRateLimited(ip) {
 
 // --- Routes ---
 app.get('/', (req, res) => res.json({ ok: true, service: 'smartstock-phase2', time: new Date().toISOString() }));
-app.get('/api/health', (req, res) => res.json({ ok: true, hasFirestore: !!db, hasGroq: !!process.env.GROQ_API_KEY, hasGemini: !!process.env.GEMINI_API_KEY, hasTavily: !!process.env.TAVILY_API_KEY }));
+app.get('/api/health', (req, res) => res.json({
+  ok: true,
+  hasFirestore: !!db,
+  hasGroq: !!process.env.GROQ_API_KEY,
+  hasGemini: !!process.env.GEMINI_API_KEY,
+  hasTavily: !!process.env.TAVILY_API_KEY,
+  paystackMode: getPaystackMode(),
+}));
 
 // --- Auth ---
 app.post('/api/auth/me', async (req, res) => {
@@ -443,19 +451,42 @@ app.post('/api/auth/me', async (req, res) => {
     if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
     const user = await verifyUser(req);
     const p = user.profile || {};
+    const prefCurr = normalizeCurrencyCode(p.preferredCurrency || p.currency || 'NGN');
     const out = {
       uid: user.uid, email: user.email,
       name: p.fullName || p.name || '',
       role: user.role, org_id: String(user.org_id).toUpperCase(), org_name: p.org_name || '',
       phone: p.phone || p.phone_number || p.phoneNumber || '',
-      currency: p.currency || 'NGN', currency_symbol: p.currency_symbol || '₦',
+      preferredCurrency: prefCurr,
+      currency: p.currency || prefCurr, currency_symbol: p.currency_symbol || '₦',
       emailVerified: p.emailVerified || false,
     };
     return res.json({ ok: true, user: out });
   } catch (e) {
-    if (e.message === 'NO_TOKEN') return res.status(401).json({ ok: false, error: 'NO_TOKEN' });
-    if (e.message === 'NO_PROFILE' || e.message === 'NO_ORG') return res.status(403).json({ ok: false, error: e.message });
-    return res.status(500).json({ ok: false, error: 'AUTH_ME_FAILED' });
+    return handleRouteError(res, e, 'AUTH_ME_FAILED');
+  }
+});
+
+app.post('/api/auth/preferred-currency', async (req, res) => {
+  try {
+    if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
+    const user = await verifyUser(req);
+    const b = req.body || {};
+    const preferredCurrency = normalizeCurrencyCode(b.preferredCurrency || b.currency, '');
+    if (!preferredCurrency) {
+      return res.status(400).json({ ok: false, code: 'VALIDATION_CURRENCY_INVALID', error: 'Valid ISO 4217 currency code is required.' });
+    }
+    const currencySymbol = String(b.currencySymbol || b.currency_symbol || '').trim().slice(0, 8);
+    const now = new Date().toISOString();
+    // Update user preference only; never rewrite historical sales, orders, expenses, or listings
+    await db.collection('users').doc(user.uid).set({
+      preferredCurrency,
+      ...(currencySymbol ? { preferredCurrencySymbol: currencySymbol } : {}),
+      updated_at: now,
+    }, { merge: true });
+    return res.json({ ok: true, success: true, preferredCurrency });
+  } catch (e) {
+    return handleRouteError(res, e, 'PREFERRED_CURRENCY_FAILED');
   }
 });
 

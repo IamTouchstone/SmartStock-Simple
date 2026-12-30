@@ -1,14 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  StyleSheet, 
-  Text, 
-  View, 
-  TouchableOpacity, 
-  Alert,
-  ScrollView,
-  ActivityIndicator,
-  Image
-} from 'react-native';
+import { StyleSheet, Text, View, TouchableOpacity, Alert, ScrollView, ActivityIndicator, Image, Modal, TextInput, FlatList } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -16,7 +7,8 @@ import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { signOut, sendEmailVerification, sendPasswordResetEmail } from 'firebase/auth';
 import { auth } from '../../firebaseConfig';
-import { getAuthSession, clearAuthSession, getCompanySettings, CompanySettingsData } from '../../services/inventoryService';
+import { BACKEND_URL, getAuthSession, saveAuthSession, clearAuthSession, getCompanySettings, CompanySettingsData } from '../../services/inventoryService';
+import { WORLD_CURRENCIES, getCurrencyInfo, CurrencyOption } from '../../services/currencyService';
 import { getCompanyProfile } from '../../services/companyService';
 import { replayOnboardingTour } from '../../components/OnboardingWalkthrough';
 
@@ -27,6 +19,28 @@ export default function ProfileScreen() {
   const [companySettings, setCompanySettings] = useState<CompanySettingsData | null>(null);
   const [companyLogoUri, setCompanyLogoUri] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState(false);
+  const [showPrefCurrency, setShowPrefCurrency] = useState(false);
+  const [prefSearch, setPrefSearch] = useState('');
+
+  const handleSelectPreferredCurrency = async (curr: CurrencyOption) => {
+    setShowPrefCurrency(false);
+    try {
+      const { token, user: curUser } = await getAuthSession();
+      if (token) {
+        await fetch(`${BACKEND_URL}/api/auth/preferred-currency`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ preferredCurrency: curr.code, currencySymbol: curr.symbol }),
+        }).catch(() => {});
+      }
+      if (curUser) {
+        const updated = { ...curUser, preferredCurrency: curr.code, preferredCurrencySymbol: curr.symbol };
+        await saveAuthSession(token || '', updated).catch(() => {});
+        setUser(updated);
+      }
+      Alert.alert('Preferred Currency Updated', `Display preference set to ${curr.code} (${curr.symbol}). Existing historical records keep their saved currency.`);
+    } catch {}
+  };
 
   const loadProfile = useCallback(async () => {
     try {
@@ -222,7 +236,7 @@ export default function ProfileScreen() {
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Version</Text>
-            <Text style={styles.infoValue}>{Constants.expoConfig?.version ?? "1.2.0"} (Production Release)</Text>
+            <Text style={styles.infoValue}>{Constants.expoConfig?.version ?? "1.2.1"} (Production Release)</Text>
           </View>
           <View style={styles.infoRow}>
             <Text style={styles.infoLabel}>Database</Text>
@@ -240,6 +254,12 @@ export default function ProfileScreen() {
             <Text style={styles.infoLabel}>Base Currency</Text>
             <Text style={styles.infoValue}>{currencyDisplay}</Text>
           </View>
+          <TouchableOpacity style={styles.infoRow} onPress={() => setShowPrefCurrency(true)}>
+            <Text style={styles.infoLabel}>Preferred Currency</Text>
+            <Text style={[styles.infoValue, { color: '#FBBF24' }]}>
+              {getCurrencyInfo(user?.preferredCurrency || currencyCode).code} ({getCurrencyInfo(user?.preferredCurrency || currencyCode).symbol}) ›
+            </Text>
+          </TouchableOpacity>
         </View>
 
         {/* Logout Button */}
@@ -250,7 +270,41 @@ export default function ProfileScreen() {
         >
           <Text style={styles.logoutBtnText}>Sign Out</Text>
         </TouchableOpacity>
-        <Text style={styles.versionFooter}>SmartStock v{Constants.expoConfig?.version ?? "1.2.0"}</Text>
+        <Text style={styles.versionFooter}>SmartStock v{Constants.expoConfig?.version ?? "1.2.1"}</Text>
+
+        <Modal visible={showPrefCurrency} animationType="slide" onRequestClose={() => setShowPrefCurrency(false)}>
+          <View style={[styles.container, { padding: 20, paddingTop: 48 }]}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Preferred Currency</Text>
+              <TouchableOpacity onPress={() => setShowPrefCurrency(false)}>
+                <Text style={{ color: '#FBBF24', fontWeight: '700' }}>Close</Text>
+              </TouchableOpacity>
+            </View>
+            <TextInput
+              value={prefSearch}
+              onChangeText={setPrefSearch}
+              placeholder="Search code, name, or country..."
+              placeholderTextColor="#8AA99B"
+              style={{ backgroundColor: '#1E3A30', color: '#fff', padding: 12, borderRadius: 10, marginBottom: 10 }}
+            />
+            <FlatList
+              data={WORLD_CURRENCIES.filter((c) => {
+                const q = prefSearch.trim().toLowerCase();
+                return !q || c.code.toLowerCase().includes(q) || c.name.toLowerCase().includes(q) || c.country.toLowerCase().includes(q);
+              })}
+              keyExtractor={(it) => it.code}
+              renderItem={({ item }) => (
+                <TouchableOpacity
+                  onPress={() => handleSelectPreferredCurrency(item)}
+                  style={{ paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#1E3A30', flexDirection: 'row', justifyContent: 'space-between' }}
+                >
+                  <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700' }}>{item.code} — {item.name}</Text>
+                  <Text style={{ color: '#FBBF24', fontWeight: '800' }}>{item.symbol}</Text>
+                </TouchableOpacity>
+              )}
+            />
+          </View>
+        </Modal>
       </ScrollView>
     </View>
   );
