@@ -50,7 +50,7 @@ export const WORLD_CURRENCIES: CurrencyOption[] = [
   { code: 'MXN', name: 'Mexican Peso', symbol: 'MX$', country: 'Mexico', decimals: 2 },
 ];
 
-export const PAYSTACK_ONLINE_CURRENCIES = new Set(['NGN', 'GHS', 'KES', 'ZAR', 'USD']);
+export const PAYSTACK_ONLINE_CURRENCIES = new Set(['NGN', 'GHS', 'KES', 'ZAR']);
 export const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW', 'UGX', 'XOF', 'XAF', 'RWF']);
 
 const SYMBOL_MAP: Record<string, string> = WORLD_CURRENCIES.reduce((acc, c) => {

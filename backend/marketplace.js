@@ -1544,7 +1544,7 @@ function createMarketplaceRouter({
         reference,
         subaccount: store.paystackSubaccountCode,
         ...(commissionSubunits > 0 ? { transaction_charge: commissionSubunits } : {}),
-        bearer: 'account',
+        bearer: 'subaccount',
         callback_url: callbackUrl,
         metadata: {
           orderId,

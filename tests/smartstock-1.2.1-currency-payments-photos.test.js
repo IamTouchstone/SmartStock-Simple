@@ -252,6 +252,7 @@ test('SmartStock 1.2.1 Global Currency, Direct Seller Split & Multi-Photo (11 ch
     assert.equal(toSubunits(15000, 'JPY'), 15000);
     assert.equal(fromSubunits(15000, 'JPY'), 15000);
     assert.equal(isPaystackCurrencySupported('GHS'), true);
+    assert.equal(isPaystackCurrencySupported('USD'), false);
     assert.equal(isPaystackCurrencySupported('JPY'), false);
 
     // 2. preferredCurrency saved/changed without altering historical orders
@@ -341,6 +342,26 @@ test('SmartStock 1.2.1 Global Currency, Direct Seller Split & Multi-Photo (11 ch
     assert.equal(initCall.body.currency, 'GHS');
     assert.equal(initCall.body.amount, 10000);
     assert.equal(initCall.body.transaction_charge, 500);
+    assert.equal(initCall.body.bearer, 'subaccount');
+
+    // Backward compatibility: old 1.2.0 single-photo listing payload still accepted
+    const oldListingCreate = await callApi(app, '/api/marketplace/listings/save-manual', {
+      type: 'Product',
+      title: 'Old 1.2.0 Listing',
+      publicPrice: 40,
+      priceOnRequest: false,
+      category: 'Beauty',
+      city: 'Accra',
+      area: 'Osu',
+      photoUrl: 'https://res.cloudinary.com/rv1pz3by/image/upload/v1/old120.jpg',
+    }, 'tok-seller');
+    assert.equal(oldListingCreate.status, 200);
+    assert.equal(oldListingCreate.data.listing.photoUrl, 'https://res.cloudinary.com/rv1pz3by/image/upload/v1/old120.jpg');
+    assert.deepEqual(oldListingCreate.data.listing.imageUrls, ['https://res.cloudinary.com/rv1pz3by/image/upload/v1/old120.jpg']);
+
+    // Backward compatibility: expo-image-manipulator present in package.json
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
+    assert.ok(pkg.dependencies['expo-image-manipulator']);
 
     // 8. Webhook wrong currency/amount rejected; duplicate safe
     const badCurrHook = {

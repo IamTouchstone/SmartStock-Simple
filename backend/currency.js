@@ -2,7 +2,7 @@
 
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW', 'UGX', 'XOF', 'XAF', 'RWF']);
 
-const PAYSTACK_SUPPORTED_CURRENCIES = new Set(['NGN', 'GHS', 'KES', 'ZAR', 'USD']);
+const PAYSTACK_SUPPORTED_CURRENCIES = new Set(['NGN', 'GHS', 'KES', 'ZAR']);
 
 const PAYSTACK_COUNTRIES = {
   NGN: { country: 'nigeria', code: 'NG', name: 'Nigeria' },
