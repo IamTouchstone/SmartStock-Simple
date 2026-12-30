@@ -35,6 +35,15 @@ export function buildUserQrPayload(smartId: string, companyName: string): string
   });
 }
 
+export function isSmartStockAppDownloadQr(rawData: string): boolean {
+  const trimmed = String(rawData || '').trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('https://web.lwappstore.com/share/lW-APP-Y26-HI5752') ||
+    trimmed.toLowerCase().startsWith('smartstock://')
+  );
+}
+
 export function parseSmartStockQr(rawData: string): SmartStockQrPayload | null {
   try {
     const trimmed = String(rawData || '').trim();

@@ -497,6 +497,14 @@ export default function DashboardScreen() {
     <View style={[styles.opayGridIcon, { backgroundColor: '#14B8A6' }]}><Ionicons name="list-outline" size={22} color="#fff" /></View>
     <Text style={styles.opayGridText}>Make a List</Text>
   </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/documents' as any)}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#10B981' }]}><Ionicons name="receipt-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText}>Invoices</Text>
+  </TouchableOpacity>
+  <TouchableOpacity style={styles.opayGridBtn} onPress={() => router.push('/marketplace' as any)}>
+    <View style={[styles.opayGridIcon, { backgroundColor: '#E91E63' }]}><Ionicons name="storefront-outline" size={22} color="#fff" /></View>
+    <Text style={styles.opayGridText} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.8}>Marketplace</Text>
+  </TouchableOpacity>
 </View>
           <Text style={styles.sectionTitle}>OVERVIEW</Text>
           <TouchableOpacity onPress={() => router.push({ pathname: '/inventory', params: { filter: 'all' } } as any)} activeOpacity={0.7}>

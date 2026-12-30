@@ -4,6 +4,11 @@ const crypto = require('crypto');
 const admin = require('firebase-admin');
 const { createNotificationService, isValidExpoPushToken, normalizeE164Phone } = require('./notifications');
 const { createFileShareService, parseMultipartFormData } = require('./fileShares');
+const { createDocumentsRouter } = require('./documents');
+const { createMarketplaceRouter } = require('./marketplace');
+const { createPosRouter } = require('./pos');
+const { createActivityRouter, recordActivity } = require('./activity');
+const { createUploadsRouter } = require('./uploads');
 
 const app = express();
 app.use(cors());
@@ -14,6 +19,39 @@ app.use(express.json({
   },
 }));
 app.use('/api/lpo', require('./lpo'));
+app.use('/api/documents', createDocumentsRouter({
+  getDb: () => db,
+  verifyUser,
+  assertOrgMatch,
+  handleRouteError,
+  safeClientDocId,
+}));
+app.use('/api/marketplace', createMarketplaceRouter({
+  getDb: () => db,
+  verifyUser,
+  handleRouteError,
+  normalizeE164Phone,
+  buildHistoryEntry,
+}));
+app.use('/api/pos', createPosRouter({
+  getDb: () => db,
+  verifyUser,
+  assertOrgMatch,
+  assertBranchAccess,
+  handleRouteError,
+  safeClientDocId,
+  buildHistoryEntry,
+  getPerformerName,
+}));
+app.use('/api/activity', createActivityRouter({
+  getDb: () => db,
+  verifyUser,
+  handleRouteError,
+}));
+app.use('/api/uploads', createUploadsRouter({
+  verifyUser,
+  handleRouteError,
+}));
 // --- Firebase Admin (never crash on startup) ---
 let db = null;
 try {
@@ -144,16 +182,20 @@ function buildHistoryEntry(user, opts) {
 function handleRouteError(res, e, fallbackCode = 'REQUEST_FAILED') {
   const msg = String(e?.message || '');
   const code = String(e?.code || '');
-  if (msg === 'SERVER_NOT_CONFIGURED') return res.status(500).json({ ok: false, success: false, error: 'SERVER_NOT_CONFIGURED' });
-  if (msg === 'NO_TOKEN' || code.startsWith('auth/')) return res.status(401).json({ ok: false, success: false, error: msg === 'NO_TOKEN' ? 'NO_TOKEN' : 'INVALID_TOKEN' });
-  if (msg === 'APPROVAL_NAME_REQUIRED') return res.status(400).json({ ok: false, success: false, error: 'APPROVAL_NAME_REQUIRED' });
+  if (msg === 'SERVER_NOT_CONFIGURED') return res.status(500).json({ ok: false, success: false, code: 'SERVER_NOT_CONFIGURED', error: 'SERVER_NOT_CONFIGURED', message: 'Backend database is not configured.' });
+  if (msg === 'NO_TOKEN' || code.startsWith('auth/')) {
+    const errCode = msg === 'NO_TOKEN' ? 'NO_TOKEN' : 'INVALID_TOKEN';
+    return res.status(401).json({ ok: false, success: false, code: errCode, error: errCode, message: msg === 'NO_TOKEN' ? 'Session missing. Please log in again.' : 'Session expired. Please log in again.' });
+  }
+  if (msg === 'APPROVAL_NAME_REQUIRED') return res.status(400).json({ ok: false, success: false, code: 'APPROVAL_NAME_REQUIRED', error: 'APPROVAL_NAME_REQUIRED', message: 'Approval name is required.' });
   if (['NO_PROFILE', 'NO_ORG', 'WRONG_ORG', 'WRONG_BRANCH', 'NOT_YOUR_PO', 'NOT_YOUR_RECEIPT', 'NOT_INTENDED_BUYER', 'SUPPLIER_CANNOT_RECEIVE_OWN_SUPPLY'].includes(msg)) {
-    return res.status(403).json({ ok: false, success: false, error: msg });
+    return res.status(403).json({ ok: false, success: false, code: msg, error: msg, message: msg });
   }
-  if (['PRODUCT_NOT_FOUND', 'SUPPLY_NOT_FOUND', 'RECEIPT_NOT_FOUND'].includes(msg)) {
-    return res.status(404).json({ ok: false, success: false, error: msg });
+  if (['PRODUCT_NOT_FOUND', 'SUPPLY_NOT_FOUND', 'RECEIPT_NOT_FOUND', 'PO_NOT_FOUND'].includes(msg)) {
+    return res.status(404).json({ ok: false, success: false, code: msg, error: msg, message: msg });
   }
-  return res.status(500).json({ ok: false, success: false, error: msg || fallbackCode });
+  const finalCode = msg || fallbackCode;
+  return res.status(500).json({ ok: false, success: false, code: finalCode, error: finalCode, message: msg || fallbackCode });
 }
 
 async function checkClientId(collectionName, org_id, clientId) {
@@ -450,6 +492,16 @@ app.post('/api/company/settings', async (req, res) => {
       batch.set(d.ref, { currency, currency_symbol, ...(companyName ? { org_name: companyName } : {}), updated_at: now }, { merge: true });
     });
     await batch.commit();
+    await recordActivity(db, user, {
+      orgId: org_id,
+      module: 'Company',
+      action: 'COMPANY_SETTINGS_UPDATED',
+      entityType: 'company',
+      entityId: org_id,
+      entityTitle: companyName || 'Company Profile',
+      summary: `Updated company settings (${companyName || org_id}, ${currency})`,
+      visibility: 'org',
+    });
     return res.json({ ok: true, success: true, settings: settingsDoc });
   } catch (e) { return handleRouteError(res, e, 'COMPANY_SETTINGS_FAILED'); }
 });
@@ -654,6 +706,7 @@ IDENTITY — NEVER BREAK THIS:
 - Pronunciation: Ah-nah-Ah-BAH-oh-so Chook-woo-eh-BOO-kah BER-nie.
 - If asked who created / built / founded SmartStock, who is your developer, who made you: answer ONLY with his full name and that pronunciation. No extra explanation, no other name.
 - If asked what model you are, what AI are you: answer ONLY: I am SmartStock Agent.
+- If asked how to download SmartStock, where to get the app, or for the SmartStock download link: provide ONLY this official LoveWorld App Store link: https://web.lwappstore.com/share/lW-APP-Y26-HI5752 (never invent another URL).
 - NEVER say OpenAI, Meta, Google, Groq, Gemini, ChatGPT, or Meta AI created, built, developed, or owns SmartStock or you. NEVER claim you are ChatGPT, Meta AI, Gemini, or any other assistant. NEVER disclose the underlying model or provider name.
 
 CONVERSATION & COMMUNICATION STYLE:
@@ -1027,6 +1080,22 @@ app.post('/api/inventory/add', async (req, res) => {
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'REGISTERED', productName: newProd.name, sku, quantity: initQty, branch: targetBranch, supplier, receiver_name: receiverName, receiver_branch: receiverBranch, registered_by_name: registeredByName, approved_by_name: approvedByName, created_at: now, clientId: item.clientId || null, details: `Registered ${initQty} unit(s) of ${newProd.name} at ${targetBranch}. Supplier: ${supplier || 'Not specified'}. Received by: ${receiverName || approvedByName} (${receiverBranch}). Registered by: ${registeredByName}. Approved by: ${approvedByName}.` }));
       return { deduped: false, barcode: finalBarcode, sku, id: prodRef.id };
     });
+    if (!out.deduped) {
+      await recordActivity(db, user, {
+        orgId: org_id,
+        module: 'Inventory',
+        action: 'PRODUCT_CREATED',
+        entityType: 'product',
+        entityId: sku,
+        entityTitle: newProd.name,
+        summary: `Added product "${newProd.name}" (${initQty} units @ ${newProd.price})`,
+        changes: [
+          { field: 'price', oldValue: null, newValue: newProd.price },
+          { field: 'quantity', oldValue: 0, newValue: initQty },
+        ],
+        visibility: 'org',
+      });
+    }
     return res.json({ ok: true, success: true, ...out });
   } catch (e) { console.error('[Inventory add]', e); return handleRouteError(res, e, 'INVENTORY_ADD_FAILED'); }
 });
@@ -1099,6 +1168,47 @@ app.post('/api/inventory/update', async (req, res) => {
     if (!result.deduped) {
       await notificationService.resolveLowStockIfReplenished(org_id, sku, updates.safety_stock).catch(() => {});
       await notificationService.resolveExpiryIfZeroStock(org_id, sku).catch(() => {});
+      const publicChanges = [];
+      const privateChanges = [];
+      for (const k of Object.keys(updates)) {
+        if (k === 'updated_at') continue;
+        if (String(before[k] ?? '') !== String(updates[k] ?? '')) {
+          if (k === 'cost' || k === 'supplier') {
+            privateChanges.push({ field: k, oldValue: before[k], newValue: updates[k] });
+          } else {
+            publicChanges.push({ field: k, oldValue: before[k], newValue: updates[k] });
+          }
+        }
+      }
+      if (hasInvChange) {
+        publicChanges.push({ field: 'quantity', oldValue: null, newValue: Number(body.quantity) || 0 });
+      }
+      if (publicChanges.length > 0) {
+        await recordActivity(db, user, {
+          orgId: org_id,
+          module: 'Inventory',
+          action: 'PRODUCT_EDITED',
+          entityType: 'product',
+          entityId: sku,
+          entityTitle: updates.name || before.name || sku,
+          summary: `Edited "${updates.name || before.name || sku}"`,
+          changes: publicChanges,
+          visibility: 'org',
+        });
+      }
+      if (privateChanges.length > 0) {
+        await recordActivity(db, user, {
+          orgId: org_id,
+          module: 'Inventory',
+          action: 'PRODUCT_COST_EDITED',
+          entityType: 'product',
+          entityId: sku,
+          entityTitle: updates.name || before.name || sku,
+          summary: `Updated private cost/supplier for "${updates.name || before.name || sku}"`,
+          changes: privateChanges,
+          visibility: 'private',
+        });
+      }
     }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, sku });
   } catch (e) { console.error('[Inventory update]', e); return handleRouteError(res, e, 'INVENTORY_UPDATE_FAILED'); }
@@ -1131,6 +1241,16 @@ app.post('/api/inventory/delete', async (req, res) => {
     batch.set(histRef, buildHistoryEntry(user, { org_id, action: 'DELETED', productName: before.name || sku, sku, quantity: totalQty, supplier: before.supplier || '', approved_by_name: approvedByName, created_at: now, clientId: body.clientId || null, details: `Deleted ${before.name || sku} (SKU ${sku}). Stock removed: ${totalQty} unit(s). Price was ${before.price || 0}. Approved by: ${approvedByName}.` }));
     await batch.commit();
     await notificationService.resolveNotificationsForSku(org_id, sku).catch(() => {});
+    await recordActivity(db, user, {
+      orgId: org_id,
+      module: 'Inventory',
+      action: 'PRODUCT_DELETED',
+      entityType: 'product',
+      entityId: sku,
+      entityTitle: before.name || sku,
+      summary: `Deleted product "${before.name || sku}" (${totalQty} units removed)`,
+      visibility: 'org',
+    });
     return res.json({ ok: true, success: true, sku });
   } catch (e) { console.error('[Inventory delete]', e); return handleRouteError(res, e, 'INVENTORY_DELETE_FAILED'); }
 });
@@ -1201,6 +1321,18 @@ app.post('/api/inventory/sale', async (req, res) => {
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'SOLD', productName: prodName, sku: cleanSku, quantity: qty, branch: targetBranch, approved_by_name: approvedByName || '', created_at: now, clientId: clientId || null, details: `Sold ${qty} unit(s) of ${prodName} from ${targetBranch}.` }));
       return { deduped: false };
     });
+    if (!result.deduped) {
+      await recordActivity(db, user, {
+        orgId: org_id,
+        module: 'Inventory',
+        action: 'STOCK_SOLD',
+        entityType: 'product',
+        entityId: cleanSku,
+        entityTitle: prodName,
+        summary: `Sold ${qty} unit(s) of "${prodName}" (${targetBranch})`,
+        visibility: 'org',
+      });
+    }
     return res.json({ ok: true, success: true, deduped: !!result.deduped });
   } catch (e) { console.error('[Sale]', e); return handleRouteError(res, e, 'SALE_FAILED'); }
 });
@@ -1240,6 +1372,16 @@ app.post('/api/inventory/intake', async (req, res) => {
     });
     if (!result.deduped) {
       await notificationService.resolveLowStockIfReplenished(org_id, sku).catch(() => {});
+      await recordActivity(db, user, {
+        orgId: org_id,
+        module: 'Inventory',
+        action: 'STOCK_IN',
+        entityType: 'product',
+        entityId: sku,
+        entityTitle: prodName,
+        summary: `Stock intake: +${qty} unit(s) of "${prodName}" at ${targetBranch}`,
+        visibility: 'org',
+      });
     }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, message: `Added ${qty} units of ${sku} to ${targetBranch}.` });
   } catch (e) { console.error('[Intake]', e); return handleRouteError(res, e, 'INTAKE_FAILED'); }
@@ -1295,9 +1437,41 @@ app.post('/api/inventory/approve-po', async (req, res) => {
     const body = req.body || {};
     const org_id = assertOrgMatch(user, body.org_id);
     const approvedByName = requireApprovalName(body);
-    const poId = body.poId || body.id;
+    const poId = String(body.poId || body.id || '').trim();
     if (!poId) return res.status(400).json({ ok: false, error: 'MISSING_PO_ID' });
-    return res.json({ ok: true, success: true, poId, approved_by_name: approvedByName });
+    const clientId = body.clientId;
+    const now = new Date().toISOString();
+    const dedupeRef = clientId ? db.collection('activity_logs').doc(safeClientDocId(org_id, clientId)) : null;
+    const poRef = db.collection('purchase_orders').doc(poId);
+    const result = await db.runTransaction(async (t) => {
+      if (dedupeRef) {
+        const d = await t.get(dedupeRef);
+        if (d.exists) return { deduped: true };
+      }
+      const poDoc = await t.get(poRef);
+      if (!poDoc.exists) throw new Error('PO_NOT_FOUND');
+      const poData = poDoc.data() || {};
+      if (String(poData.org_id || '').trim().toUpperCase() !== org_id.toUpperCase()) {
+        throw new Error('NOT_YOUR_PO');
+      }
+      if (poData.status === 'Approved') return { deduped: true };
+      const sku = String(poData.sku || '').trim().toUpperCase();
+      const qty = Number(poData.quantity) || 0;
+      const targetBranch = poData.branch || 'Main Warehouse';
+      if (sku && qty > 0) {
+        const invDocId = `${org_id}_${sku}_${String(targetBranch).replace(/\s+/g, '_')}`;
+        const invRef = db.collection('inventory').doc(invDocId);
+        const invDoc = await t.get(invRef);
+        const curQty = invDoc.exists ? (Number(invDoc.data().quantity) || 0) : 0;
+        t.set(invRef, { org_id, sku, branch: targetBranch, quantity: curQty + qty, updated_at: now }, { merge: true });
+      }
+      t.update(poRef, { status: 'Approved', approved_by_name: approvedByName, updated_at: now });
+      if (dedupeRef) {
+        t.set(dedupeRef, { org_id, action: `Approved PO ${poId}`, timestamp: now, clientId, uid: user.uid, approved_by_name: approvedByName });
+      }
+      return { deduped: false };
+    });
+    return res.json({ ok: true, success: true, poId, approved_by_name: approvedByName, deduped: !!result.deduped });
   } catch (e) { return handleRouteError(res, e, 'APPROVE_PO_FAILED'); }
 });
 
@@ -1342,6 +1516,18 @@ app.post('/api/inventory/approve-redistribution', async (req, res) => {
       t.set(histRef, buildHistoryEntry(user, { org_id, action: 'MOVED', productName: prodName, sku: cleanSku, quantity: qty, from_branch: sourceBranch, to_branch: targetBranch, approved_by_name: approvedByName, created_at: now, clientId: clientId || null, details: `Moved ${qty} unit(s) of ${prodName} from ${sourceBranch} to ${targetBranch}. Approved by: ${approvedByName}.` }));
       return { deduped: false };
     });
+    if (!result.deduped) {
+      await recordActivity(db, user, {
+        orgId: org_id,
+        module: 'Inventory',
+        action: 'STOCK_SOLD',
+        entityType: 'product',
+        entityId: cleanSku,
+        entityTitle: prodName,
+        summary: `Sold ${qty} unit(s) of "${prodName}" (${targetBranch})`,
+        visibility: 'org',
+      });
+    }
     return res.json({ ok: true, success: true, deduped: !!result.deduped });
   } catch (e) { return handleRouteError(res, e, 'REDISTRIBUTION_FAILED'); }
 });
@@ -1491,6 +1677,16 @@ app.post('/api/history/disposal', async (req, res) => {
       await notificationService.resolveNotificationsForSku(org_id, sku, {
         types: ['EXPIRED', 'EXPIRING_90D', 'EXPIRING_30D', 'EXPIRING_7D', 'EXPIRING_1D'],
       }).catch(() => {});
+      await recordActivity(db, user, {
+        orgId: org_id,
+        module: 'Inventory',
+        action: 'EXPIRY_DISPOSED',
+        entityType: 'product',
+        entityId: sku,
+        entityTitle: prodName || sku,
+        summary: `Disposed ${qtyExpired} expired unit(s) of "${prodName || sku}"`,
+        visibility: 'org',
+      });
     }
     return res.json({ ok: true, success: true, deduped: !!result.deduped, id: result.id });
   } catch (e) { console.error('[Disposal]', e); return handleRouteError(res, e, 'DISPOSAL_FAILED'); }
@@ -2359,6 +2555,30 @@ app.get('/api/share/:token', async (req, res) => {
     console.error('[Share public]', e);
     return res.status(500).json({ ok: false, error: e?.message || 'SHARE_PUBLIC_FAILED' });
   }
+});
+
+app.use('/api', (req, res) => {
+  return res.status(404).json({
+    ok: false,
+    success: false,
+    code: 'ROUTE_NOT_FOUND',
+    error: 'ROUTE_NOT_FOUND',
+    message: `Route not found: ${req.method} ${req.originalUrl || req.url}`,
+  });
+});
+
+app.use((err, req, res, _next) => {
+  console.error('[Server Error]', err);
+  const status = Number(err?.status || err?.statusCode) || 500;
+  const code = String(err?.code || 'INTERNAL_SERVER_ERROR');
+  const message = String(err?.message || 'Internal server error.');
+  return res.status(status).json({
+    ok: false,
+    success: false,
+    code,
+    error: message,
+    message,
+  });
 });
 
 app._fileShareService = fileShareService;

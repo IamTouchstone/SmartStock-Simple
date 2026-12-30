@@ -385,7 +385,7 @@ function writeU32(arr: number[], v: number) {
   arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
 }
 
-function buildZipBase64(files: Array<{ name: string; content: string }>): string {
+export function buildZipBase64(files: Array<{ name: string; content: string }>): string {
   const localParts: number[] = [];
   const centralParts: number[] = [];
   let offset = 0;

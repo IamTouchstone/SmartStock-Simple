@@ -1,0 +1,1913 @@
+// backend/marketplace.js - SmartStock Marketplace (Buyer + Seller + Paystack TEST MODE)
+const express = require('express');
+const crypto = require('crypto');
+const { normalizeE164Phone: defaultNormalizePhone } = require('./notifications');
+const { recordActivity, assertCleanString, validateUploadUrlOrData } = require('./activity');
+const { validateCloudinaryMediaUrl, queueOrDeleteCloudinaryAsset } = require('./uploads');
+
+const STORE_CATEGORIES = new Set([
+  'Supermarket',
+  'Pharmacy',
+  'Fashion',
+  'Gadgets',
+  'Beauty',
+  'Food',
+  'Services',
+  'Other',
+]);
+
+const DELIVERY_OPTIONS = new Set(['Pickup only', 'I deliver', 'Both']);
+
+const ORDER_TRANSITIONS = {
+  PAID: ['PREPARING'],
+  PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'],
+  READY_FOR_PICKUP: [], // Requires buyer delivery code or buyer confirm receipt
+  OUT_FOR_DELIVERY: [], // Requires buyer delivery code or buyer confirm receipt
+  DELIVERED: ['COMPLETED'],
+};
+
+const ORDER_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_DELIVERY_CODE_ATTEMPTS = 5;
+
+function getDeliveryCodeSecret() {
+  return String(
+    process.env.DELIVERY_CODE_SECRET ||
+    process.env.PAYSTACK_SECRET_KEY ||
+    'smartstock-marketplace-delivery-secret'
+  );
+}
+
+function deriveDeliveryCode(orderId, nonce, version = 1) {
+  const digest = crypto
+    .createHmac('sha256', getDeliveryCodeSecret())
+    .update(`${orderId}:${nonce}:${version}`)
+    .digest();
+  const num = digest.readUInt32BE(0) % 1000000;
+  return String(num).padStart(6, '0');
+}
+
+function hashDeliveryCode(code, nonce) {
+  return crypto
+    .createHash('sha256')
+    .update(`${String(code || '').trim()}:${String(nonce || '')}`)
+    .digest('hex');
+}
+
+function sanitizeOrderForSeller(order) {
+  if (!order) return null;
+  const { deliveryCodeHash, deliveryCodeNonce, ...rest } = order;
+  const paidOrBeyond = new Set([
+    'PAID',
+    'PREPARING',
+    'READY_FOR_PICKUP',
+    'OUT_FOR_DELIVERY',
+    'DELIVERED',
+    'COMPLETED',
+    'REFUND_REQUIRED',
+    'REFUNDED',
+    'CHARGEBACK',
+  ]);
+  if (!paidOrBeyond.has(order.status)) {
+    rest.buyerAddress = '';
+    rest.buyerPhone = '';
+    rest.buyerEmail = '';
+  }
+  return rest;
+}
+
+function decorateOrderForBuyer(order) {
+  if (!order) return null;
+  const { deliveryCodeHash, deliveryCodeNonce, ...rest } = order;
+  const activeStatuses = new Set(['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY']);
+  if (activeStatuses.has(order.status) && deliveryCodeNonce) {
+    rest.deliveryCode = deriveDeliveryCode(order.id, deliveryCodeNonce, order.deliveryCodeVersion || 1);
+  }
+  return rest;
+}
+
+// Simple in-memory sliding-window rate limiter (per user & per IP; note: per-instance on serverless)
+function createRateLimiter(maxRequests = 15, windowMs = 60 * 1000) {
+  const buckets = new Map();
+  return function checkLimit(key) {
+    if (!key) return true;
+    const now = Date.now();
+    const list = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    if (list.length >= maxRequests) {
+      buckets.set(key, list);
+      return false;
+    }
+    list.push(now);
+    buckets.set(key, list);
+    return true;
+  };
+}
+
+async function writeAuditLog(db, entry) {
+  try {
+    await db.collection('marketplace_audit_logs').doc().set({
+      actorUid: String(entry.actorUid || ''),
+      orderId: String(entry.orderId || ''),
+      action: String(entry.action || ''),
+      oldStatus: entry.oldStatus || null,
+      newStatus: entry.newStatus || null,
+      note: entry.note ? String(entry.note).slice(0, 300) : '',
+      timestamp: new Date().toISOString(),
+    });
+  } catch {
+    // Non-fatal audit write
+  }
+}
+
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function getCommissionPercent() {
+  const raw = process.env.MARKETPLACE_COMMISSION_PERCENT;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 50 ? n : null;
+}
+
+function computeStockStatus(quantity, lowStockThreshold) {
+  const qty = Number(quantity) || 0;
+  if (qty <= 0) return 'Out of Stock';
+  const threshold = Number(lowStockThreshold);
+  if (Number.isFinite(threshold) && threshold > 0 && qty <= threshold) {
+    return 'Low Stock';
+  }
+  return 'In Stock';
+}
+
+function safeDocSegment(raw) {
+  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+}
+
+function isQrImageUri(uri) {
+  const s = String(uri || '').trim().toLowerCase();
+  if (!s) return false;
+  return (
+    s.includes('smartstock-qr') ||
+    s.includes('qrcode') ||
+    s.includes('qr-code') ||
+    s.includes('qr_code') ||
+    s.startsWith('data:image/svg')
+  );
+}
+
+// Strict privacy sanitizer: never expose cost, profit, supplier, purchase history, private notes, exact quantity, or private owner/bank secrets
+function sanitizePublicListingOutput(doc, { stripInternalIds = false } = {}) {
+  if (!doc) return null;
+  const {
+    cost,
+    profit,
+    supplier,
+    purchaseHistory,
+    privateNotes,
+    quantity,
+    total_stock,
+    safety_stock,
+    org_id,
+    ownerId,
+    ...rest
+  } = doc;
+  if (!stripInternalIds) {
+    return { ...rest, org_id, ownerId };
+  }
+  return rest;
+}
+
+function sanitizePublicStoreOutput(store) {
+  if (!store) return null;
+  return {
+    id: store.id,
+    name: store.name,
+    category: store.category,
+    city: store.city,
+    area: store.area,
+    whatsapp: store.whatsapp,
+    deliveryOption: store.deliveryOption,
+    deliveryFee: Number(store.deliveryFee) || 0,
+    hasDeliveryFeeSet: store.deliveryFee !== undefined && store.deliveryFee !== null && Number.isFinite(Number(store.deliveryFee)),
+    logoUrl: store.logoUrl || null,
+    isSuspended: Boolean(store.isSuspended),
+    paymentSetupComplete: Boolean(store.paymentSetupComplete && store.paystackSubaccountCode),
+  };
+}
+
+function sendErr(res, status, code, message) {
+  return res.status(status).json({
+    ok: false,
+    success: false,
+    code,
+    error: message,
+    message,
+  });
+}
+
+function getStoreKeyForUser(user) {
+  const org = String(user?.org_id || '').trim();
+  if (org) return safeDocSegment(org);
+  return safeDocSegment(user?.uid || '');
+}
+
+function canAccessStoreOrListing(user, doc) {
+  if (!doc) return false;
+  const userOrg = String(user?.org_id || '').trim().toUpperCase();
+  const docOrg = String(doc.org_id || '').trim().toUpperCase();
+  if (userOrg && docOrg) return userOrg === docOrg;
+  return String(doc.ownerId || '') === String(user?.uid || '');
+}
+
+function createMarketplaceRouter({
+  getDb,
+  verifyUser,
+  handleRouteError,
+  normalizeE164Phone,
+  buildHistoryEntry,
+  paystackFetchImpl,
+}) {
+  const router = express.Router();
+  const normalizePhone = typeof normalizeE164Phone === 'function' ? normalizeE164Phone : defaultNormalizePhone;
+  const doFetch = (...args) => (typeof paystackFetchImpl === 'function' ? paystackFetchImpl(...args) : fetch(...args));
+  const checkOrderRateLimit = createRateLimiter(15, 60 * 1000);
+
+  async function callPaystack(method, path, body) {
+    const secret = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
+    if (!secret) {
+      const err = new Error('Online payment is not configured on the server yet.');
+      err.code = 'PAYMENT_NOT_CONFIGURED';
+      err.statusCode = 503;
+      throw err;
+    }
+    const res = await doFetch(`https://api.paystack.co${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${secret}`,
+        'Content-Type': 'application/json',
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.status === false) {
+      const err = new Error(data?.message || `Paystack error (${res.status})`);
+      err.code = 'PAYSTACK_ERROR';
+      err.statusCode = res.status >= 400 && res.status < 500 ? 400 : 502;
+      throw err;
+    }
+    return data;
+  }
+
+  // Finalize a verified Paystack payment atomically and idempotently
+  async function finalizeVerifiedOrder(db, orderRef, paystackData, actorUid = 'system') {
+    const now = new Date().toISOString();
+    const psStatus = String(paystackData?.status || '').toLowerCase();
+    const psRef = String(paystackData?.reference || '').trim();
+    const psAmount = Number(paystackData?.amount);
+    const psCurrency = String(paystackData?.currency || 'NGN').trim().toUpperCase();
+    const psSubaccount = String(
+      (typeof paystackData?.subaccount === 'string'
+        ? paystackData.subaccount
+        : paystackData?.subaccount?.subaccount_code) || ''
+    ).trim();
+    const psMeta = paystackData?.metadata && typeof paystackData.metadata === 'object' ? paystackData.metadata : null;
+
+    const txResult = await db.runTransaction(async (t) => {
+      const orderSnap = await t.get(orderRef);
+      if (!orderSnap.exists) {
+        const err = new Error('Order not found.');
+        err.code = 'ORDER_NOT_FOUND';
+        err.statusCode = 404;
+        throw err;
+      }
+      const order = { id: orderSnap.id, ...orderSnap.data() };
+
+      // Idempotency: duplicate webhook or duplicate verify never deducts stock twice
+      if (order.status === 'PAID' || order.stockDeducted === true) {
+        return { deduped: true, verified: true, order };
+      }
+
+      if (psStatus !== 'success') {
+        const isExpired = order.expiresAt && Date.now() > Date.parse(order.expiresAt);
+        const failStatus = isExpired ? 'PAYMENT_EXPIRED' : 'PAYMENT_FAILED';
+        t.set(orderRef, { status: failStatus, updatedAt: now }, { merge: true });
+        return { deduped: false, verified: false, reason: isExpired ? 'PAYMENT_EXPIRED' : 'PAYMENT_NOT_SUCCESS', order: { ...order, status: failStatus }, oldStatus: order.status };
+      }
+      if (!psRef || psRef !== order.reference) {
+        return { deduped: false, verified: false, reason: 'REFERENCE_MISMATCH', order };
+      }
+      if (psCurrency !== 'NGN') {
+        t.set(orderRef, { status: 'PAYMENT_MISMATCH', paymentError: 'CURRENCY_MISMATCH', updatedAt: now }, { merge: true });
+        return { deduped: false, verified: false, reason: 'CURRENCY_MISMATCH', order: { ...order, status: 'PAYMENT_MISMATCH' }, oldStatus: order.status, isMismatch: true };
+      }
+      if (psMeta) {
+        if (psMeta.orderId && String(psMeta.orderId) !== order.id) {
+          return { deduped: false, verified: false, reason: 'METADATA_ORDER_MISMATCH', order, isMismatch: true };
+        }
+        if (psMeta.buyerId && String(psMeta.buyerId) !== order.buyerId) {
+          return { deduped: false, verified: false, reason: 'METADATA_BUYER_MISMATCH', order, isMismatch: true };
+        }
+        if (psMeta.storeId && String(psMeta.storeId) !== order.storeId) {
+          return { deduped: false, verified: false, reason: 'METADATA_STORE_MISMATCH', order, isMismatch: true };
+        }
+      }
+      if (!Number.isFinite(psAmount) || psAmount !== Number(order.amountKobo)) {
+        console.warn(`[Marketplace Payment Alert] PAYMENT_MISMATCH order=${order.id} expected=${order.amountKobo} got=${psAmount}`);
+        t.set(orderRef, { status: 'PAYMENT_MISMATCH', paymentError: 'AMOUNT_MISMATCH', paidAmountKobo: Number.isFinite(psAmount) ? psAmount : 0, updatedAt: now }, { merge: true });
+        return { deduped: false, verified: false, reason: 'AMOUNT_MISMATCH', order: { ...order, status: 'PAYMENT_MISMATCH' }, oldStatus: order.status, isMismatch: true };
+      }
+      if (psSubaccount && order.paystackSubaccountCode && psSubaccount !== order.paystackSubaccountCode) {
+        return { deduped: false, verified: false, reason: 'SUBACCOUNT_MISMATCH', order, isMismatch: true };
+      }
+
+      // Read all inventory & product docs before any writes
+      const invReads = [];
+      const orgId = String(order.sellerOrgId || '').trim();
+      const cleanBranch = String(order.branch || 'Main Warehouse').replace(/\s+/g, '_');
+
+      for (const it of Array.isArray(order.items) ? order.items : []) {
+        if (!it.inventoryItemId || !orgId) continue;
+        const sku = String(it.inventoryItemId).trim().toUpperCase();
+        const invRef = db.collection('inventory').doc(`${orgId}_${sku}_${cleanBranch}`);
+        const invSnap = await t.get(invRef);
+        const prodQuery = await db.collection('products').where('org_id', '==', orgId).where('sku', '==', sku).limit(1).get();
+        const prodRef = prodQuery.empty ? null : prodQuery.docs[0].ref;
+        const prodSnap = prodRef ? await t.get(prodRef) : null;
+        invReads.push({ item: it, sku, invRef, invSnap, prodRef, prodSnap });
+      }
+
+      for (const r of invReads) {
+        const qty = Number(r.item.quantity) || 0;
+        if (r.invSnap.exists) {
+          const curQty = Number(r.invSnap.data().quantity) || 0;
+          const nextQty = Math.max(0, curQty - qty);
+          t.update(r.invRef, { quantity: nextQty, updated_at: now });
+          // Keep listing stockStatus in sync if inventory listing exists
+          const listingRef = db.collection('listings').doc(`inv_${safeDocSegment(order.storeId)}_${safeDocSegment(r.sku)}`);
+          t.set(listingRef, { stockStatus: computeStockStatus(nextQty, 5), updatedAt: now }, { merge: true });
+        }
+        if (r.prodRef && r.prodSnap && r.prodSnap.exists) {
+          const curSales = Number(r.prodSnap.data().sales_count) || 0;
+          t.update(r.prodRef, { sales_count: curSales + qty, last_sold_date: now, updated_at: now });
+        }
+        if (typeof buildHistoryEntry === 'function') {
+          const histRef = db.collection('product_history').doc();
+          t.set(histRef, buildHistoryEntry({ uid: order.buyerId, email: order.buyerEmail, profile: { fullName: order.buyerName } }, {
+            org_id: orgId,
+            action: 'SOLD',
+            productName: r.item.title,
+            sku: r.sku,
+            quantity: qty,
+            branch: order.branch || 'Main Warehouse',
+            approved_by_name: 'Marketplace Checkout',
+            created_at: now,
+            details: `Marketplace Order ${order.reference}: Sold ${qty} x ${r.item.title}.`,
+          }));
+        }
+      }
+
+      const deliveryCodeNonce = crypto.randomBytes(16).toString('hex');
+      const deliveryCodeVersion = 1;
+      const plainDeliveryCode = deriveDeliveryCode(order.id, deliveryCodeNonce, deliveryCodeVersion);
+      const deliveryCodeHash = hashDeliveryCode(plainDeliveryCode, deliveryCodeNonce);
+
+      const paidOrder = {
+        ...order,
+        status: 'PAID',
+        stockDeducted: true,
+        deliveryCodeNonce,
+        deliveryCodeVersion,
+        deliveryCodeHash,
+        deliveryCodeAttempts: 0,
+        deliveryCodeLocked: false,
+        paidAt: now,
+        updatedAt: now,
+      };
+      t.set(orderRef, {
+        status: 'PAID',
+        stockDeducted: true,
+        deliveryCodeNonce,
+        deliveryCodeVersion,
+        deliveryCodeHash,
+        deliveryCodeAttempts: 0,
+        deliveryCodeLocked: false,
+        paidAt: now,
+        updatedAt: now,
+      }, { merge: true });
+
+      if (orgId) {
+        t.set(db.collection('activity_logs').doc(), {
+          org_id: orgId,
+          action: `Marketplace Sale ${order.reference}: ${order.total}`,
+          timestamp: now,
+          uid: order.sellerId || '',
+        });
+      }
+
+      return { deduped: false, verified: true, order: paidOrder, oldStatus: order.status };
+    });
+
+    if (!txResult.deduped) {
+      if (txResult.verified) {
+        await writeAuditLog(db, {
+          actorUid,
+          orderId: txResult.order.id,
+          action: 'payment_verified',
+          oldStatus: txResult.oldStatus,
+          newStatus: 'PAID',
+          note: `ref=${txResult.order.reference}`,
+        });
+        await recordActivity(db, { uid: actorUid, org_id: txResult.order.sellerOrgId || '' }, {
+          orgId: txResult.order.sellerOrgId || txResult.order.storeId || '',
+          buyerUid: txResult.order.buyerId,
+          sellerUid: txResult.order.sellerId,
+          module: 'Orders',
+          action: 'PAYMENT_VERIFIED',
+          entityType: 'order',
+          entityId: txResult.order.id,
+          entityTitle: txResult.order.reference,
+          summary: `Payment verified for order ${txResult.order.reference} (${txResult.order.total})`,
+          changes: [{ field: 'status', oldValue: txResult.oldStatus, newValue: 'PAID' }],
+          visibility: 'org',
+        });
+      } else if (txResult.isMismatch) {
+        await writeAuditLog(db, {
+          actorUid,
+          orderId: txResult.order.id,
+          action: 'payment_mismatch',
+          oldStatus: txResult.oldStatus || txResult.order.status,
+          newStatus: txResult.order.status,
+          note: txResult.reason,
+        });
+      }
+    }
+    return txResult;
+  }
+
+  // ==================== BUYER SHOP / DISCOVER ====================
+  async function handleShopListings(req, res) {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const b = req.method === 'GET' ? (req.query || {}) : (req.body || {});
+      const search = String(b.search || '').trim().toLowerCase();
+      const category = String(b.category || '').trim();
+      const city = String(b.city || '').trim().toLowerCase();
+      const area = String(b.area || '').trim().toLowerCase();
+      const storeIdFilter = String(b.storeId || '').trim();
+
+      const [listSnap, storeSnap] = await Promise.all([
+        db.collection('listings').where('isPublished', '==', true).limit(400).get(),
+        db.collection('stores').limit(300).get(),
+      ]);
+
+      const storeMap = new Map();
+      for (const s of storeSnap.docs) {
+        const sData = { id: s.id, ...s.data() };
+        storeMap.set(s.id, sanitizePublicStoreOutput(sData));
+      }
+
+      let listings = listSnap.docs
+        .map((d) => sanitizePublicListingOutput({ id: d.id, ...d.data() }, { stripInternalIds: true }))
+        .filter((l) => l && l.isPublished === true)
+        .filter((l) => {
+          const st = storeMap.get(l.storeId);
+          return !st || st.isSuspended !== true;
+        })
+        .map((l) => {
+          const st = storeMap.get(l.storeId) || null;
+          return {
+            ...l,
+            storeName: st?.name || 'SmartStock Store',
+            storeWhatsapp: st?.whatsapp || '',
+            storeDeliveryOption: st?.deliveryOption || 'Pickup only',
+            storeDeliveryFee: st?.deliveryFee || 0,
+            hasDeliveryFeeSet: Boolean(st?.hasDeliveryFeeSet),
+            storePaymentEnabled: Boolean(st?.paymentSetupComplete),
+            storeLogoUrl: st?.logoUrl || null,
+          };
+        })
+        .sort((a, b2) => String(b2.updatedAt || b2.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+
+      if (storeIdFilter) {
+        listings = listings.filter((l) => l.storeId === storeIdFilter);
+      }
+      if (category && category !== 'All') {
+        listings = listings.filter((l) => String(l.category || '').toLowerCase() === category.toLowerCase());
+      }
+      if (city) {
+        listings = listings.filter((l) => String(l.city || '').toLowerCase() === city);
+      }
+      if (area) {
+        listings = listings.filter((l) => String(l.area || '').toLowerCase() === area);
+      }
+      if (search) {
+        listings = listings.filter((l) =>
+          [l.title, l.category, l.storeName, l.area, l.city]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase()
+            .includes(search)
+        );
+      }
+
+      return res.json({ ok: true, success: true, listings });
+    } catch (e) {
+      return handleRouteError(res, e, 'SHOP_LISTINGS_FAILED');
+    }
+  }
+
+  router.post('/shop/listings', handleShopListings);
+  router.get('/shop/listings', handleShopListings);
+
+  // ==================== SELLER STORE & PAYMENT SETUP ====================
+  router.post('/store/me', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const storeKey = getStoreKeyForUser(user);
+
+      let storeSnap = await db.collection('stores').doc(storeKey).get();
+      if (!storeSnap.exists && user.uid && storeKey !== safeDocSegment(user.uid)) {
+        storeSnap = await db.collection('stores').doc(safeDocSegment(user.uid)).get();
+      }
+      if (!storeSnap.exists) {
+        return res.json({ ok: true, success: true, store: null, listings: [] });
+      }
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+      const listSnap = await db.collection('listings').where('storeId', '==', store.id).limit(300).get();
+      const listings = listSnap.docs
+        .map((d) => sanitizePublicListingOutput({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+      return res.json({ ok: true, success: true, store, listings });
+    } catch (e) {
+      return handleRouteError(res, e, 'STORE_FETCH_FAILED');
+    }
+  });
+
+  router.post('/store/save', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const name = assertCleanString(b.name, 'Store name', { required: true, maxLen: 120 });
+      const category = assertCleanString(b.category, 'Store category', { required: true, maxLen: 60 });
+      const city = assertCleanString(b.city, 'City', { required: true, maxLen: 80 });
+      const area = assertCleanString(b.area, 'Area', { required: true, maxLen: 80 });
+      const rawWhatsapp = assertCleanString(b.whatsapp, 'WhatsApp number', { required: true, maxLen: 30 });
+      const deliveryOption = assertCleanString(b.deliveryOption, 'Delivery option', { required: true, maxLen: 40 });
+      const uploadCheck = b.logoUrl ? validateCloudinaryMediaUrl(b.logoUrl, { allowPdf: false }) : { ok: true, url: null };
+      if (!uploadCheck.ok) return sendErr(res, 400, uploadCheck.code, uploadCheck.error);
+      const rawLogo = uploadCheck.url;
+      const logoPublicId = b.logoPublicId ? String(b.logoPublicId).trim().slice(0, 200) : null;
+      const logoUrl = rawLogo && !isQrImageUri(rawLogo) ? rawLogo : null;
+      const hasDeliveryFee = b.deliveryFee !== undefined && b.deliveryFee !== null && String(b.deliveryFee).trim() !== '';
+      const deliveryFee = hasDeliveryFee ? round2(Math.max(0, Number(b.deliveryFee) || 0)) : undefined;
+
+      if (!name) return sendErr(res, 400, 'VALIDATION_NAME_REQUIRED', 'Store name is required.');
+      if (!STORE_CATEGORIES.has(category)) return sendErr(res, 400, 'VALIDATION_CATEGORY_INVALID', 'Store category is required.');
+      if (!city) return sendErr(res, 400, 'VALIDATION_CITY_REQUIRED', 'City is required.');
+      if (!area) return sendErr(res, 400, 'VALIDATION_AREA_REQUIRED', 'Area is required.');
+      if (!rawWhatsapp) return sendErr(res, 400, 'VALIDATION_WHATSAPP_REQUIRED', 'WhatsApp number is required.');
+      const normalizedWhatsapp = normalizePhone(rawWhatsapp);
+      if (!normalizedWhatsapp) {
+        return sendErr(res, 400, 'VALIDATION_WHATSAPP_INVALID', 'WhatsApp number is invalid. Enter e.g. 08068850871 or +2348068850871.');
+      }
+      if (!DELIVERY_OPTIONS.has(deliveryOption)) {
+        return sendErr(res, 400, 'VALIDATION_DELIVERY_INVALID', 'Delivery option is required.');
+      }
+
+      const now = new Date().toISOString();
+      const storeKey = getStoreKeyForUser(user);
+      const storeRef = db.collection('stores').doc(storeKey);
+      const store = await db.runTransaction(async (t) => {
+        const snap = await t.get(storeRef);
+        const existing = snap.exists ? (snap.data() || {}) : {};
+        if (snap.exists && !canAccessStoreOrListing(user, existing)) {
+          throw new Error('WRONG_ORG');
+        }
+        const nextStore = {
+          id: storeKey,
+          ownerId: existing.ownerId || user.uid,
+          ownerEmail: String(user.email || existing.ownerEmail || '').trim().toLowerCase(),
+          updatedByUid: user.uid,
+          org_id: user.org_id || '',
+          isSuspended: Boolean(existing.isSuspended),
+          name,
+          category,
+          city,
+          area,
+          whatsapp: normalizedWhatsapp,
+          deliveryOption,
+          ...(deliveryFee !== undefined ? { deliveryFee } : (existing.deliveryFee !== undefined ? { deliveryFee: existing.deliveryFee } : {})),
+          logoUrl: rawLogo !== null ? logoUrl : (existing.logoUrl && !isQrImageUri(existing.logoUrl) ? existing.logoUrl : null),
+          createdAt: existing.createdAt || now,
+          updatedAt: now,
+        };
+        t.set(storeRef, nextStore, { merge: true });
+        return nextStore;
+      });
+
+      await recordActivity(db, user, {
+        orgId: store.org_id || store.id,
+        module: 'Marketplace',
+        action: store.createdAt === store.updatedAt ? 'STORE_CREATED' : 'STORE_EDITED',
+        entityType: 'store',
+        entityId: store.id,
+        entityTitle: store.name,
+        summary: `${store.createdAt === store.updatedAt ? 'Created' : 'Updated'} store "${store.name}"`,
+        visibility: 'org',
+      });
+
+      return res.json({ ok: true, success: true, store });
+    } catch (e) {
+      if (e?.statusCode) return sendErr(res, e.statusCode, e.code || 'VALIDATION_ERROR', e.message);
+      return handleRouteError(res, e, 'STORE_SAVE_FAILED');
+    }
+  });
+
+  // Fetch Nigerian banks from Paystack
+  router.post('/banks', async (req, res) => {
+    try {
+      await verifyUser(req);
+      const data = await callPaystack('GET', '/bank?country=nigeria');
+      const banks = (Array.isArray(data?.data) ? data.data : []).map((b) => ({
+        name: String(b.name || ''),
+        code: String(b.code || ''),
+      }));
+      return res.json({ ok: true, success: true, banks });
+    } catch (e) {
+      if (e?.code === 'PAYMENT_NOT_CONFIGURED' || e?.code === 'PAYSTACK_ERROR') {
+        return sendErr(res, e.statusCode || 400, e.code, e.message);
+      }
+      return handleRouteError(res, e, 'BANKS_FETCH_FAILED');
+    }
+  });
+
+  // Seller Payment Setup: verify bank account via Paystack & create/update subaccount
+  router.post('/store/payment-setup', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const storeKey = getStoreKeyForUser(user);
+      const storeRef = db.collection('stores').doc(storeKey);
+      const storeSnap = await storeRef.get();
+      if (!storeSnap.exists) {
+        return sendErr(res, 400, 'NO_STORE', 'Create your store first before setting up payment.');
+      }
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+      if (!canAccessStoreOrListing(user, store)) {
+        return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+      }
+
+      const bankCode = String(b.bankCode || '').trim();
+      const bankName = String(b.bankName || '').trim();
+      const accountNumber = String(b.accountNumber || '').replace(/\s+/g, '');
+      const accountNameInput = String(b.accountName || '').trim();
+
+      if (!bankCode || !bankName) return sendErr(res, 400, 'VALIDATION_BANK_REQUIRED', 'Select a bank.');
+      if (!/^\d{10}$/.test(accountNumber)) return sendErr(res, 400, 'VALIDATION_ACCOUNT_NUMBER_INVALID', 'Enter a valid 10-digit account number.');
+
+      const commissionPercent = getCommissionPercent();
+      if (commissionPercent === null) {
+        return sendErr(res, 503, 'PAYMENT_NOT_CONFIGURED', 'MARKETPLACE_COMMISSION_PERCENT is not configured on the server.');
+      }
+
+      // 1. Verify bank account via Paystack
+      const resolved = await callPaystack(
+        'GET',
+        `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`
+      );
+      const verifiedAccountName = String(resolved?.data?.account_name || accountNameInput || '').trim();
+      if (!verifiedAccountName) {
+        return sendErr(res, 400, 'BANK_RESOLVE_FAILED', 'Could not verify bank account name.');
+      }
+
+      // 2. Create Paystack subaccount (or update existing)
+      let subaccountCode = String(store.paystackSubaccountCode || '').trim();
+      if (subaccountCode) {
+        await callPaystack('PUT', `/subaccount/${encodeURIComponent(subaccountCode)}`, {
+          business_name: store.name,
+          settlement_bank: bankCode,
+          account_number: accountNumber,
+          percentage_charge: commissionPercent,
+        });
+      } else {
+        const createdSub = await callPaystack('POST', '/subaccount', {
+          business_name: store.name,
+          settlement_bank: bankCode,
+          account_number: accountNumber,
+          percentage_charge: commissionPercent,
+        });
+        subaccountCode = String(createdSub?.data?.subaccount_code || '').trim();
+      }
+
+      if (!subaccountCode) {
+        return sendErr(res, 502, 'PAYSTACK_SUBACCOUNT_FAILED', 'Paystack did not return a subaccount code.');
+      }
+
+      // Compare Paystack verified account name against store name or owner full name
+      const normalizeTokens = (s) =>
+        String(s || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .split(/\s+/)
+          .filter((t) => t.length >= 3);
+      const acctTokens = new Set(normalizeTokens(verifiedAccountName));
+      const refTokens = [
+        ...normalizeTokens(store.name),
+        ...normalizeTokens(user.profile?.fullName || ''),
+      ];
+      const hasNameMatch = refTokens.some((t) => acctTokens.has(t));
+      const paymentNameMismatch = !hasNameMatch;
+
+      const now = new Date().toISOString();
+      const paymentPatch = {
+        paystackSubaccountCode: subaccountCode,
+        bankName,
+        bankCode,
+        accountLast4: accountNumber.slice(-4),
+        accountName: verifiedAccountName,
+        paymentSetupComplete: true,
+        paymentNameMismatch,
+        commissionPercent,
+        updatedAt: now,
+      };
+      // Note: full account number is sent directly to Paystack and NEVER stored in Firestore or frontend cache
+      await storeRef.set(paymentPatch, { merge: true });
+
+      await recordActivity(db, user, {
+        orgId: store.org_id || store.id,
+        module: 'Marketplace',
+        action: 'PAYMENT_SETUP_UPDATED',
+        entityType: 'store',
+        entityId: store.id,
+        entityTitle: store.name,
+        summary: `Payment setup saved (${bankName} • ****${accountNumber.slice(-4)})`,
+        visibility: 'org',
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        store: { ...store, ...paymentPatch },
+      });
+    } catch (e) {
+      if (e?.code === 'PAYMENT_NOT_CONFIGURED' || e?.code === 'PAYSTACK_ERROR') {
+        return sendErr(res, e.statusCode || 400, e.code, e.message);
+      }
+      return handleRouteError(res, e, 'PAYMENT_SETUP_FAILED');
+    }
+  });
+
+  // ==================== LISTINGS MANAGEMENT ====================
+  router.post('/listings/publish-inventory', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const storeKey = getStoreKeyForUser(user);
+      const storeSnap = await db.collection('stores').doc(storeKey).get();
+      if (!storeSnap.exists) return sendErr(res, 400, 'NO_STORE', 'NO_STORE');
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+
+      const inventoryItemId = String(b.inventoryItemId || '').trim();
+      const title = String(b.title || '').trim();
+      if (!inventoryItemId) return sendErr(res, 400, 'VALIDATION_INVENTORY_ID_REQUIRED', 'Inventory item ID is required.');
+      if (!title) return sendErr(res, 400, 'VALIDATION_TITLE_REQUIRED', 'Product title is required.');
+
+      const isPublished = Boolean(b.isPublished);
+      const publicPrice = Number(b.publicPrice);
+      if (isPublished && (!Number.isFinite(publicPrice) || publicPrice < 0)) {
+        return sendErr(res, 400, 'VALIDATION_PRICE_INVALID', 'Valid public price is required.');
+      }
+
+      const category = String(b.category || store.category || 'Other').trim();
+      const photoUrl = b.photoUrl ? String(b.photoUrl).trim() : null;
+      const stockStatus = computeStockStatus(b.quantity, b.lowStockThreshold);
+
+      const docId = `inv_${safeDocSegment(store.id)}_${safeDocSegment(inventoryItemId)}`;
+      const listingRef = db.collection('listings').doc(docId);
+      const now = new Date().toISOString();
+
+      const listing = await db.runTransaction(async (t) => {
+        const snap = await t.get(listingRef);
+        const existing = snap.exists ? (snap.data() || {}) : {};
+        if (snap.exists && !canAccessStoreOrListing(user, existing)) throw new Error('WRONG_ORG');
+        const nextListing = {
+          id: docId,
+          storeId: store.id,
+          org_id: user.org_id || '',
+          ownerId: existing.ownerId || user.uid,
+          inventoryItemId,
+          title,
+          photoUrl: photoUrl !== null ? photoUrl : (existing.photoUrl || null),
+          publicPrice: Number.isFinite(publicPrice) && publicPrice >= 0 ? publicPrice : (Number(existing.publicPrice) || 0),
+          priceOnRequest: false,
+          category,
+          type: 'Product',
+          description: String(b.description || existing.description || '').trim().slice(0, 500),
+          city: store.city,
+          area: store.area,
+          stockStatus,
+          isPublished,
+          views: Number(existing.views) || 0,
+          whatsappClicks: Number(existing.whatsappClicks) || 0,
+          createdAt: existing.createdAt || now,
+          updatedAt: now,
+        };
+        t.set(listingRef, nextListing, { merge: true });
+        return nextListing;
+      });
+
+      return res.json({ ok: true, success: true, listing: sanitizePublicListingOutput(listing) });
+    } catch (e) {
+      return handleRouteError(res, e, 'PUBLISH_INVENTORY_FAILED');
+    }
+  });
+
+  router.post('/listings/bulk-publish', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const storeKey = getStoreKeyForUser(user);
+      const storeSnap = await db.collection('stores').doc(storeKey).get();
+      if (!storeSnap.exists) return sendErr(res, 400, 'NO_STORE', 'NO_STORE');
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+
+      const items = Array.isArray(b.items) ? b.items : [];
+      if (items.length === 0) return sendErr(res, 400, 'VALIDATION_ITEMS_REQUIRED', 'Select at least one inventory item.');
+
+      const now = new Date().toISOString();
+      let publishedCount = 0;
+      let failedCount = 0;
+      const publishedListings = [];
+
+      for (const item of items) {
+        try {
+          const inventoryItemId = String(item?.inventoryItemId || item?.sku || item?.id || '').trim();
+          const title = String(item?.title || item?.name || '').trim();
+          const publicPrice = Number(item?.publicPrice ?? item?.price);
+          if (!inventoryItemId || !title || !Number.isFinite(publicPrice) || publicPrice < 0) {
+            failedCount++;
+            continue;
+          }
+          const stockStatus = computeStockStatus(item?.quantity ?? item?.total_stock, item?.lowStockThreshold ?? item?.safety_stock);
+          const docId = `inv_${safeDocSegment(store.id)}_${safeDocSegment(inventoryItemId)}`;
+          const listingRef = db.collection('listings').doc(docId);
+          const saved = await db.runTransaction(async (t) => {
+            const snap = await t.get(listingRef);
+            const existing = snap.exists ? (snap.data() || {}) : {};
+            const nextListing = {
+              id: docId,
+              storeId: store.id,
+              org_id: user.org_id || '',
+              ownerId: existing.ownerId || user.uid,
+              inventoryItemId,
+              title,
+              photoUrl: item?.photoUrl || existing.photoUrl || null,
+              publicPrice,
+              priceOnRequest: false,
+              category: String(item?.category || store.category || 'Other').trim(),
+              type: 'Product',
+              description: String(existing.description || '').trim().slice(0, 500),
+              city: store.city,
+              area: store.area,
+              stockStatus,
+              isPublished: true,
+              views: Number(existing.views) || 0,
+              whatsappClicks: Number(existing.whatsappClicks) || 0,
+              createdAt: existing.createdAt || now,
+              updatedAt: now,
+            };
+            t.set(listingRef, nextListing, { merge: true });
+            return nextListing;
+          });
+          publishedCount++;
+          publishedListings.push(sanitizePublicListingOutput(saved));
+        } catch {
+          failedCount++;
+        }
+      }
+
+      return res.json({ ok: true, success: true, publishedCount, failedCount, listings: publishedListings });
+    } catch (e) {
+      return handleRouteError(res, e, 'BULK_PUBLISH_FAILED');
+    }
+  });
+
+  router.post('/listings/save-manual', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const storeKey = getStoreKeyForUser(user);
+      const storeSnap = await db.collection('stores').doc(storeKey).get();
+      if (!storeSnap.exists) return sendErr(res, 400, 'NO_STORE', 'NO_STORE');
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+
+      const type = b.type === 'Service' ? 'Service' : (b.type === 'Product' ? 'Product' : '');
+      const title = String(b.title || '').trim();
+      const priceOnRequest = Boolean(b.priceOnRequest);
+      const publicPrice = priceOnRequest ? 0 : Number(b.publicPrice);
+      const category = String(b.category || store.category || '').trim();
+      const description = String(b.description || '').trim().slice(0, 500);
+      const city = String(b.city || store.city || '').trim();
+      const area = String(b.area || store.area || '').trim();
+      const photoUrl = b.photoUrl ? String(b.photoUrl).trim() : null;
+      if (photoUrl) {
+        const photoCheck = validateCloudinaryMediaUrl(photoUrl, { allowPdf: false });
+        if (!photoCheck.ok) return sendErr(res, 400, photoCheck.code, photoCheck.error);
+      }
+      const photoPublicId = b.photoPublicId ? String(b.photoPublicId).trim().slice(0, 200) : null;
+      const isPublished = b.isPublished !== false;
+
+      if (!type) return sendErr(res, 400, 'VALIDATION_TYPE_REQUIRED', 'Type (Product or Service) is required.');
+      if (!title) return sendErr(res, 400, 'VALIDATION_TITLE_REQUIRED', 'Title is required.');
+      if (!priceOnRequest && (!Number.isFinite(publicPrice) || publicPrice < 0)) {
+        return sendErr(res, 400, 'VALIDATION_PRICE_INVALID', 'Price is required unless Price on Request is selected.');
+      }
+      if (!category) return sendErr(res, 400, 'VALIDATION_CATEGORY_REQUIRED', 'Category is required.');
+      if (!city) return sendErr(res, 400, 'VALIDATION_CITY_REQUIRED', 'City is required.');
+      if (!area) return sendErr(res, 400, 'VALIDATION_AREA_REQUIRED', 'Area is required.');
+
+      const now = new Date().toISOString();
+      const requestedId = b.id ? String(b.id).trim() : null;
+      const clientId = b.clientId ? String(b.clientId).trim() : null;
+      const docId = requestedId || (clientId ? `man_${safeDocSegment(store.id)}_${safeDocSegment(clientId)}` : db.collection('listings').doc().id);
+      const listingRef = db.collection('listings').doc(docId);
+
+      const listing = await db.runTransaction(async (t) => {
+        const snap = await t.get(listingRef);
+        const existing = snap.exists ? (snap.data() || {}) : {};
+        if (snap.exists && !canAccessStoreOrListing(user, existing)) throw new Error('WRONG_ORG');
+        const nextListing = {
+          id: docId,
+          storeId: store.id,
+          org_id: user.org_id || '',
+          ownerId: existing.ownerId || user.uid,
+          inventoryItemId: null,
+          title,
+          photoUrl: photoUrl !== null ? photoUrl : (existing.photoUrl || null),
+          publicPrice: priceOnRequest ? 0 : publicPrice,
+          priceOnRequest,
+          category,
+          type,
+          description,
+          city,
+          area,
+          stockStatus: type === 'Service' ? 'Available' : 'In Stock',
+          isPublished,
+          views: Number(existing.views) || 0,
+          whatsappClicks: Number(existing.whatsappClicks) || 0,
+          createdAt: existing.createdAt || now,
+          updatedAt: now,
+        };
+        t.set(listingRef, nextListing, { merge: true });
+        return nextListing;
+      });
+
+      await recordActivity(db, user, {
+        orgId: listing.org_id || store.id,
+        module: 'Marketplace',
+        action: listing.createdAt === listing.updatedAt ? 'LISTING_CREATED' : 'LISTING_EDITED',
+        entityType: 'listing',
+        entityId: listing.id,
+        entityTitle: listing.title,
+        summary: `${listing.createdAt === listing.updatedAt ? 'Created' : 'Edited'} listing "${listing.title}"`,
+        visibility: 'org',
+      });
+
+      return res.json({ ok: true, success: true, listing: sanitizePublicListingOutput(listing) });
+    } catch (e) {
+      return handleRouteError(res, e, 'SAVE_MANUAL_LISTING_FAILED');
+    }
+  });
+
+  // Dedicated Edit Listing route (supports both Manual and Inventory-linked listings)
+  // Syncs title, photoUrl, and publicPrice back to inventory product when linked, NEVER touches cost/quantity/supplier/expiry
+  router.post('/listings/edit', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      const listingId = assertCleanString(b.id || b.listingId, 'Listing ID', { required: true, maxLen: 140 });
+      const title = assertCleanString(b.title, 'Title', { required: true, maxLen: 140 });
+      const category = assertCleanString(b.category, 'Category', { required: true, maxLen: 60 });
+      const description = assertCleanString(b.description, 'Description', { maxLen: 500 });
+
+      const listingRef = db.collection('listings').doc(listingId);
+      const snap = await listingRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'LISTING_NOT_FOUND', 'Listing not found.');
+      const existing = { id: listingId, ...snap.data() };
+      if (!canAccessStoreOrListing(user, existing)) {
+        return sendErr(res, 403, 'WRONG_ORG', 'Access denied for this listing.');
+      }
+
+      const priceOnRequest = Boolean(b.priceOnRequest);
+      const publicPrice = priceOnRequest ? 0 : round2(Number(b.publicPrice));
+      if (!priceOnRequest && (!Number.isFinite(publicPrice) || publicPrice <= 0)) {
+        return sendErr(res, 400, 'VALIDATION_PRICE_INVALID', 'Public price must be greater than 0.');
+      }
+
+      let nextPhotoUrl = existing.photoUrl || null;
+      let nextPhotoPublicId = existing.photoPublicId || null;
+      let oldPhotoPublicIdToDelete = null;
+      if (b.removePhoto === true || b.photoUrl === null) {
+        if (existing.photoPublicId) oldPhotoPublicIdToDelete = existing.photoPublicId;
+        nextPhotoUrl = null;
+        nextPhotoPublicId = null;
+      } else if (b.photoUrl !== undefined && b.photoUrl !== '') {
+        const uploadCheck = validateCloudinaryMediaUrl(b.photoUrl, { allowPdf: false });
+        if (!uploadCheck.ok) return sendErr(res, 400, uploadCheck.code, uploadCheck.error);
+        if (existing.photoPublicId && uploadCheck.url !== existing.photoUrl) {
+          oldPhotoPublicIdToDelete = existing.photoPublicId;
+        }
+        nextPhotoUrl = uploadCheck.url;
+        nextPhotoPublicId = b.photoPublicId ? String(b.photoPublicId).trim().slice(0, 200) : existing.photoPublicId || null;
+      }
+
+      const now = new Date().toISOString();
+      const patch = {
+        title,
+        category,
+        description,
+        publicPrice,
+        priceOnRequest: existing.inventoryItemId ? false : priceOnRequest,
+        photoUrl: nextPhotoUrl,
+        ...(nextPhotoPublicId ? { photoPublicId: nextPhotoPublicId } : { photoPublicId: null }),
+        updatedAt: now,
+      };
+
+      if (!existing.inventoryItemId) {
+        if (b.type === 'Product' || b.type === 'Service') patch.type = b.type;
+        if (b.city !== undefined) patch.city = assertCleanString(b.city, 'City', { maxLen: 80 });
+        if (b.area !== undefined) patch.area = assertCleanString(b.area, 'Area', { maxLen: 80 });
+      }
+
+      await listingRef.set(patch, { merge: true });
+      if (oldPhotoPublicIdToDelete) {
+        await queueOrDeleteCloudinaryAsset(db, oldPhotoPublicIdToDelete);
+      }
+
+      // Sync title, photoUrl, and selling price back to inventory product (never cost/quantity/supplier/expiry)
+      if (existing.inventoryItemId && existing.org_id) {
+        const sku = String(existing.inventoryItemId).trim().toUpperCase();
+        const prodQ = await db.collection('products').where('org_id', '==', existing.org_id).where('sku', '==', sku).limit(1).get();
+        if (!prodQ.empty) {
+          await prodQ.docs[0].ref.set({
+            name: title,
+            price: publicPrice,
+            ...(nextPhotoUrl !== undefined ? { image_url: nextPhotoUrl || '' } : {}),
+            updated_at: now,
+          }, { merge: true });
+        }
+      }
+
+      const changes = [];
+      if (existing.title !== title) changes.push({ field: 'title', oldValue: existing.title, newValue: title });
+      if (Number(existing.publicPrice) !== publicPrice) changes.push({ field: 'publicPrice', oldValue: existing.publicPrice, newValue: publicPrice });
+      if (existing.category !== category) changes.push({ field: 'category', oldValue: existing.category, newValue: category });
+      if ((existing.description || '') !== description) changes.push({ field: 'description', oldValue: existing.description || '', newValue: description });
+      if ((existing.photoUrl || null) !== nextPhotoUrl) changes.push({ field: 'photoUrl', oldValue: existing.photoUrl ? 'set' : 'none', newValue: nextPhotoUrl ? 'set' : 'none' });
+
+      await recordActivity(db, user, {
+        orgId: existing.org_id || existing.storeId,
+        module: 'Marketplace',
+        action: 'LISTING_EDITED',
+        entityType: 'listing',
+        entityId: listingId,
+        entityTitle: title,
+        summary: `Edited listing "${title}"${existing.inventoryItemId ? ' (synced to inventory)' : ''}`,
+        changes,
+        visibility: 'org',
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        listing: sanitizePublicListingOutput({ ...existing, ...patch }),
+      });
+    } catch (e) {
+      if (e?.statusCode) return sendErr(res, e.statusCode, e.code || 'VALIDATION_ERROR', e.message);
+      return handleRouteError(res, e, 'EDIT_LISTING_FAILED');
+    }
+  });
+
+  router.post('/listings/toggle-publish', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const listingId = String(req.body?.id || '').trim();
+      if (!listingId) return sendErr(res, 400, 'VALIDATION_ID_REQUIRED', 'Listing ID is required.');
+
+      const listingRef = db.collection('listings').doc(listingId);
+      const snap = await listingRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'LISTING_NOT_FOUND', 'Listing not found.');
+      const existing = snap.data() || {};
+      if (!canAccessStoreOrListing(user, existing)) return sendErr(res, 403, 'WRONG_ORG', 'Access denied for this listing.');
+
+      const isPublished = Boolean(req.body?.isPublished);
+      const updatedAt = new Date().toISOString();
+      await listingRef.set({ isPublished, updatedAt }, { merge: true });
+
+      await recordActivity(db, user, {
+        orgId: existing.org_id || existing.storeId,
+        module: 'Marketplace',
+        action: isPublished ? 'LISTING_PUBLISHED' : 'LISTING_UNPUBLISHED',
+        entityType: 'listing',
+        entityId: listingId,
+        entityTitle: existing.title || listingId,
+        summary: `${isPublished ? 'Published' : 'Unpublished'} listing "${existing.title || listingId}"`,
+        changes: [{ field: 'isPublished', oldValue: Boolean(existing.isPublished), newValue: isPublished }],
+        visibility: 'org',
+      });
+
+      return res.json({ ok: true, success: true, listing: sanitizePublicListingOutput({ ...existing, id: listingId, isPublished, updatedAt }) });
+    } catch (e) {
+      return handleRouteError(res, e, 'TOGGLE_PUBLISH_FAILED');
+    }
+  });
+
+  router.post('/listings/delete', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const listingId = String(req.body?.id || '').trim();
+      if (!listingId) return sendErr(res, 400, 'VALIDATION_ID_REQUIRED', 'Listing ID is required.');
+
+      const listingRef = db.collection('listings').doc(listingId);
+      const snap = await listingRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'LISTING_NOT_FOUND', 'Listing not found.');
+      const existing = snap.data() || {};
+      if (!canAccessStoreOrListing(user, existing)) return sendErr(res, 403, 'WRONG_ORG', 'Access denied for this listing.');
+      if (existing.inventoryItemId) return sendErr(res, 400, 'USE_UNPUBLISH_FOR_INVENTORY_LISTING', 'Use Unpublish for inventory-linked listings.');
+      await listingRef.delete();
+      return res.json({ ok: true, success: true, deletedId: listingId });
+    } catch (e) {
+      return handleRouteError(res, e, 'DELETE_LISTING_FAILED');
+    }
+  });
+
+  // ==================== ORDERS & PAYSTACK CHECKOUT ====================
+  router.post('/orders/create', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+
+      // Rate limit per user and per IP
+      const clientIp = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+      if (!checkOrderRateLimit(`uid:${user.uid}`) || !checkOrderRateLimit(`ip:${clientIp}`)) {
+        return sendErr(res, 429, 'RATE_LIMITED', 'Too many checkout attempts. Please wait a minute and try again.');
+      }
+
+      // Checkout Idempotency Key
+      const idempotencyKey = String(b.idempotencyKey || '').trim().slice(0, 120);
+      if (idempotencyKey) {
+        const existingIdem = await db.collection('marketplace_orders').where('idempotencyKey', '==', `${user.uid}:${idempotencyKey}`).limit(1).get();
+        if (!existingIdem.empty) {
+          const existingOrder = { id: existingIdem.docs[0].id, ...existingIdem.docs[0].data() };
+          return res.json({
+            ok: true,
+            success: true,
+            deduped: true,
+            order: decorateOrderForBuyer(existingOrder),
+            authorizationUrl: existingOrder.authorizationUrl || '',
+            reference: existingOrder.reference,
+          });
+        }
+      }
+
+      const buyerName = String(b.buyerName || '').trim();
+      const buyerPhone = String(b.buyerPhone || '').trim();
+      const buyerEmail = String(b.buyerEmail || '').trim();
+      const deliveryOption = b.deliveryOption === 'Delivery' ? 'Delivery' : (b.deliveryOption === 'Pickup' ? 'Pickup' : '');
+      const buyerAddress = String(b.buyerAddress || '').trim();
+      const buyerArea = String(b.buyerArea || '').trim();
+      const buyerCity = String(b.buyerCity || '').trim();
+
+      if (!buyerName) return sendErr(res, 400, 'VALIDATION_BUYER_NAME_REQUIRED', 'Full name is required.');
+      if (!buyerPhone) return sendErr(res, 400, 'VALIDATION_BUYER_PHONE_REQUIRED', 'Phone number is required.');
+      if (!buyerEmail || !buyerEmail.includes('@')) return sendErr(res, 400, 'VALIDATION_BUYER_EMAIL_REQUIRED', 'Valid email is required for Paystack.');
+      if (!deliveryOption) return sendErr(res, 400, 'VALIDATION_DELIVERY_OPTION_REQUIRED', 'Select Pickup or Delivery.');
+      if (deliveryOption === 'Delivery' && !buyerAddress) {
+        return sendErr(res, 400, 'VALIDATION_ADDRESS_REQUIRED', 'Delivery address is required.');
+      }
+
+      const reqItems = Array.isArray(b.items) ? b.items : [];
+      if (reqItems.length === 0) return sendErr(res, 400, 'VALIDATION_CART_EMPTY', 'Cart is empty.');
+
+      // Reload listings from DB & verify single store, published, price, and stock
+      const resolvedItems = [];
+      let storeId = null;
+      let totalQuantity = 0;
+
+      for (const reqIt of reqItems) {
+        const listingId = String(reqIt?.listingId || reqIt?.id || '').trim();
+        const rawQty = Number(reqIt?.quantity);
+        if (!listingId || !Number.isInteger(rawQty) || rawQty < 1 || rawQty > 1000) {
+          return sendErr(res, 400, 'VALIDATION_ITEM_INVALID', 'Each cart item must have a valid listingId and integer quantity between 1 and 1000.');
+        }
+        const qty = rawQty;
+        totalQuantity += qty;
+
+        const lSnap = await db.collection('listings').doc(listingId).get();
+        if (!lSnap.exists) {
+          return sendErr(res, 404, 'LISTING_NOT_FOUND', 'One or more products are no longer available.');
+        }
+        const lData = lSnap.data() || {};
+        if (!lData.isPublished) {
+          return sendErr(res, 400, 'LISTING_UNPUBLISHED', `"${lData.title}" is no longer published.`);
+        }
+        if (lData.stockStatus === 'Out of Stock') {
+          return sendErr(res, 400, 'OUT_OF_STOCK', `"${lData.title}" is out of stock.`);
+        }
+        if (lData.priceOnRequest) {
+          return sendErr(res, 400, 'PRICE_ON_REQUEST_CHAT_ONLY', `"${lData.title}" is Price on Request. Chat with seller on WhatsApp.`);
+        }
+        if (!storeId) storeId = lData.storeId;
+        if (storeId !== lData.storeId) {
+          return sendErr(res, 400, 'MULTI_STORE_CART_NOT_ALLOWED', 'Cart can only contain items from one store.');
+        }
+        const unitPrice = round2(Number(lData.publicPrice) || 0);
+        if (unitPrice <= 0) {
+          return sendErr(res, 400, 'INVALID_LISTING_PRICE', `"${lData.title}" has an invalid price.`);
+        }
+
+        // Check backend exact stock if inventory-linked
+        if (lData.inventoryItemId && lData.org_id) {
+          const sku = String(lData.inventoryItemId).trim().toUpperCase();
+          const invSnap = await db.collection('inventory').doc(`${lData.org_id}_${sku}_Main_Warehouse`).get();
+          if (invSnap.exists) {
+            const avail = Number(invSnap.data()?.quantity) || 0;
+            if (qty > avail) {
+              return sendErr(res, 400, 'INSUFFICIENT_STOCK', `Only ${avail} unit(s) of "${lData.title}" available.`);
+            }
+          }
+        }
+
+        resolvedItems.push({
+          listingId,
+          inventoryItemId: lData.inventoryItemId || null,
+          title: lData.title,
+          photoUrl: lData.photoUrl || null,
+          unitPrice,
+          quantity: qty,
+          lineTotal: round2(unitPrice * qty),
+        });
+      }
+
+      const storeSnap = await db.collection('stores').doc(storeId).get();
+      if (!storeSnap.exists) return sendErr(res, 404, 'STORE_NOT_FOUND', 'Seller store not found.');
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+
+      if (store.isSuspended === true) {
+        return sendErr(res, 403, 'STORE_SUSPENDED', 'This store is currently suspended and cannot accept orders.');
+      }
+
+      // STRICT ANTI-SELF-PURCHASE CHECKS (backend enforced)
+      const sellerUid = String(store.ownerId || '').trim();
+      const sellerOrg = String(store.org_id || '').trim().toUpperCase();
+      const buyerOrg = String(user.org_id || '').trim().toUpperCase();
+      const buyerProfileOrg = String(user.profile?.org_id || '').trim().toUpperCase();
+
+      let buyerUserDocOrg = '';
+      try {
+        const buyerUserSnap = await db.collection('users').doc(user.uid).get();
+        if (buyerUserSnap.exists) {
+          buyerUserDocOrg = String(buyerUserSnap.data()?.org_id || '').trim().toUpperCase();
+        }
+      } catch {}
+
+      let sellerOwnerEmail = String(store.ownerEmail || '').trim().toLowerCase();
+      if (!sellerOwnerEmail && sellerUid) {
+        try {
+          const sellerUserSnap = await db.collection('users').doc(sellerUid).get();
+          if (sellerUserSnap.exists) {
+            sellerOwnerEmail = String(sellerUserSnap.data()?.email || '').trim().toLowerCase();
+          }
+        } catch {}
+      }
+
+      const authEmail = String(user.email || '').trim().toLowerCase();
+      const formEmail = buyerEmail.toLowerCase();
+      const sellerPhoneNorm = normalizePhone(store.whatsapp || '');
+      const buyerPhoneNorm = normalizePhone(buyerPhone);
+      const userProfilePhoneNorm = normalizePhone(user.profile?.phone || '');
+      const staffUids = Array.isArray(store.staffUids) ? store.staffUids.map(String) : [];
+
+      const isSelfByUid = Boolean(sellerUid && user.uid === sellerUid);
+      const isSelfByOrg = Boolean(sellerOrg && (buyerOrg === sellerOrg || buyerProfileOrg === sellerOrg || buyerUserDocOrg === sellerOrg));
+      const isSelfByStaff = staffUids.includes(user.uid);
+      const isSelfByEmail = Boolean(sellerOwnerEmail && (formEmail === sellerOwnerEmail || authEmail === sellerOwnerEmail));
+      const isSelfByPhone = Boolean(sellerPhoneNorm && ((buyerPhoneNorm && buyerPhoneNorm === sellerPhoneNorm) || (userProfilePhoneNorm && userProfilePhoneNorm === sellerPhoneNorm)));
+
+      if (isSelfByUid || isSelfByOrg || isSelfByStaff || isSelfByEmail || isSelfByPhone) {
+        return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'You cannot purchase from your own store.');
+      }
+
+      if (!store.paymentSetupComplete || !store.paystackSubaccountCode) {
+        return sendErr(res, 400, 'SELLER_PAYMENT_NOT_CONFIGURED', 'Seller has not enabled online payment yet.');
+      }
+
+      let deliveryFee = 0;
+      if (deliveryOption === 'Delivery') {
+        if (store.deliveryOption === 'Pickup only') {
+          return sendErr(res, 400, 'DELIVERY_NOT_SUPPORTED', 'This seller supports Pickup only.');
+        }
+        if (store.deliveryFee === undefined || store.deliveryFee === null || !Number.isFinite(Number(store.deliveryFee))) {
+          return sendErr(res, 400, 'DELIVERY_FEE_NOT_SET', 'Seller has not set a delivery fee yet. Choose Pickup or contact seller.');
+        }
+        deliveryFee = round2(Math.max(0, Number(store.deliveryFee)));
+      }
+
+      if (b.expectedDeliveryFee !== undefined && round2(Number(b.expectedDeliveryFee)) !== deliveryFee) {
+        return sendErr(res, 400, 'DELIVERY_FEE_MISMATCH', 'Delivery fee changed. Please refresh your cart.');
+      }
+
+      // Server-side authoritative total (ignores tampered frontend item prices/totals)
+      const subtotal = round2(resolvedItems.reduce((s, it) => s + it.lineTotal, 0));
+      const total = round2(subtotal + deliveryFee);
+      if (b.expectedTotal !== undefined && round2(Number(b.expectedTotal)) !== total) {
+        return sendErr(res, 400, 'TOTAL_MISMATCH', 'Order total changed. Please review your cart and try again.');
+      }
+
+      const amountKobo = Math.round(total * 100);
+      const commissionPercent = getCommissionPercent() ?? 0;
+
+      // Suspicious pattern flags (for review only)
+      const suspiciousFlags = [];
+      if (totalQuantity >= 20) suspiciousFlags.push('HIGH_QUANTITY_ORDER');
+      try {
+        const prevBuyerOrders = await db.collection('marketplace_orders').where('buyerId', '==', user.uid).limit(50).get();
+        const failedCount = prevBuyerOrders.docs.filter((d) => d.data()?.status === 'PAYMENT_FAILED').length;
+        const cancelledPaidCount = prevBuyerOrders.docs.filter((d) => d.data()?.status === 'REFUND_REQUIRED').length;
+        if (failedCount >= 3) suspiciousFlags.push('REPEATED_FAILED_PAYMENTS');
+        if (cancelledPaidCount >= 2) suspiciousFlags.push('REPEATED_CANCELLED_PAID_ORDERS');
+      } catch {}
+
+      const orderId = db.collection('marketplace_orders').doc().id;
+      const reference = `MKT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + ORDER_EXPIRY_MS).toISOString();
+
+      const orderDoc = {
+        id: orderId,
+        reference,
+        ...(idempotencyKey ? { idempotencyKey: `${user.uid}:${idempotencyKey}` } : {}),
+        status: 'PENDING_PAYMENT',
+        buyerId: user.uid,
+        buyerOrgId: user.org_id || '',
+        sellerId: store.ownerId || '',
+        sellerOrgId: store.org_id || '',
+        storeId: store.id,
+        storeName: store.name,
+        branch: 'Main Warehouse',
+        paystackSubaccountCode: store.paystackSubaccountCode,
+        commissionPercent,
+        items: resolvedItems,
+        subtotal,
+        deliveryFee,
+        total,
+        amountKobo,
+        deliveryOption,
+        buyerName,
+        buyerPhone,
+        buyerEmail,
+        buyerAddress,
+        buyerArea,
+        buyerCity,
+        stockDeducted: false,
+        suspiciousFlags,
+        expiresAt,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      await orderRef.set(orderDoc);
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'order_created',
+        oldStatus: null,
+        newStatus: 'PENDING_PAYMENT',
+        note: `total=${total},flags=${suspiciousFlags.join(',')}`,
+      });
+      await recordActivity(db, user, {
+        orgId: store.org_id || store.id,
+        buyerUid: user.uid,
+        sellerUid: store.ownerId || '',
+        module: 'Orders',
+        action: 'ORDER_CREATED',
+        entityType: 'order',
+        entityId: orderId,
+        entityTitle: reference,
+        summary: `Order ${reference} created (${total})`,
+        visibility: 'org',
+      });
+
+      const callbackUrl = String(b.callbackUrl || process.env.APP_BASE_URL || 'https://smartstock-simple-backend.vercel.app').trim();
+      const psInit = await callPaystack('POST', '/transaction/initialize', {
+        email: buyerEmail,
+        amount: amountKobo,
+        reference,
+        subaccount: store.paystackSubaccountCode,
+        callback_url: callbackUrl,
+        metadata: {
+          orderId,
+          reference,
+          storeId: store.id,
+          buyerId: user.uid,
+        },
+      });
+
+      const authorizationUrl = String(psInit?.data?.authorization_url || '').trim();
+      if (!authorizationUrl) {
+        return sendErr(res, 502, 'PAYSTACK_INIT_FAILED', 'Could not obtain Paystack checkout URL.');
+      }
+
+      await orderRef.set({ authorizationUrl, updatedAt: new Date().toISOString() }, { merge: true });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: { ...orderDoc, authorizationUrl },
+        authorizationUrl,
+        reference,
+      });
+    } catch (e) {
+      if (e?.code === 'PAYMENT_NOT_CONFIGURED' || e?.code === 'PAYSTACK_ERROR') {
+        return sendErr(res, e.statusCode || 400, e.code, e.message);
+      }
+      return handleRouteError(res, e, 'ORDER_CREATE_FAILED');
+    }
+  });
+
+  router.post('/orders/verify', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      const reference = String(req.body?.reference || '').trim();
+      if (!orderId && !reference) return sendErr(res, 400, 'ORDER_OR_REFERENCE_REQUIRED', 'orderId or reference is required.');
+
+      let orderSnap = orderId ? await db.collection('marketplace_orders').doc(orderId).get() : null;
+      if ((!orderSnap || !orderSnap.exists) && reference) {
+        const q = await db.collection('marketplace_orders').where('reference', '==', reference).limit(1).get();
+        orderSnap = q.empty ? null : q.docs[0];
+      }
+      if (!orderSnap || !orderSnap.exists) {
+        return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      }
+      const existing = orderSnap.data() || {};
+      const isBuyer = existing.buyerId === user.uid;
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isBuyer && !isSeller) {
+        return sendErr(res, 403, 'WRONG_ORG', 'Access denied for this order.');
+      }
+      if (reference && existing.reference && reference !== existing.reference) {
+        return sendErr(res, 400, 'REFERENCE_MISMATCH', 'Payment reference does not match this order.');
+      }
+
+      const refToVerify = existing.reference || reference;
+      const psVerify = await callPaystack('GET', `/transaction/verify/${encodeURIComponent(refToVerify)}`);
+      const result = await finalizeVerifiedOrder(db, db.collection('marketplace_orders').doc(orderSnap.id), psVerify?.data || {}, user.uid);
+
+      if (!result.verified) {
+        return sendErr(res, 400, result.reason || 'PAYMENT_NOT_VERIFIED', `Payment not verified (${result.reason || 'failed'}).`);
+      }
+      const safeOrder = isBuyer ? decorateOrderForBuyer(result.order) : sanitizeOrderForSeller(result.order);
+      return res.json({ ok: true, success: true, deduped: result.deduped, order: safeOrder });
+    } catch (e) {
+      if (e?.code === 'PAYMENT_NOT_CONFIGURED' || e?.code === 'PAYSTACK_ERROR') {
+        return sendErr(res, e.statusCode || 400, e.code, e.message);
+      }
+      return handleRouteError(res, e, 'ORDER_VERIFY_FAILED');
+    }
+  });
+
+  // Paystack Webhook (verifies x-paystack-signature HMAC SHA-512)
+  router.post('/paystack/webhook', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const secret = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
+      if (!secret) return sendErr(res, 503, 'PAYMENT_NOT_CONFIGURED', 'Paystack secret key not configured.');
+
+      const sig = String(req.headers['x-paystack-signature'] || '').trim();
+      const rawBuf = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from(JSON.stringify(req.body || {}));
+      const expectedSig = crypto.createHmac('sha512', secret).update(rawBuf).digest('hex');
+
+      if (!sig || sig.length !== expectedSig.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) {
+        return sendErr(res, 401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid Paystack signature.');
+      }
+
+      const event = req.body || {};
+      const eventName = String(event.event || '');
+      const ref = String(event.data?.reference || event.data?.transaction?.reference || '').trim();
+
+      if (eventName === 'charge.success' && ref) {
+        const q = await db.collection('marketplace_orders').where('reference', '==', ref).limit(1).get();
+        if (!q.empty) {
+          await finalizeVerifiedOrder(db, db.collection('marketplace_orders').doc(q.docs[0].id), event.data, 'paystack_webhook');
+        }
+      } else if ((eventName === 'refund.processed' || eventName === 'refund.pending') && ref) {
+        const q = await db.collection('marketplace_orders').where('reference', '==', ref).limit(1).get();
+        if (!q.empty) {
+          const ordDoc = q.docs[0];
+          const oldStatus = ordDoc.data()?.status || null;
+          await db.collection('marketplace_orders').doc(ordDoc.id).set({
+            status: 'REFUNDED',
+            paymentStatus: 'REFUNDED',
+            updatedAt: new Date().toISOString(),
+          }, { merge: true });
+          await writeAuditLog(db, { actorUid: 'paystack_webhook', orderId: ordDoc.id, action: 'payment_refunded', oldStatus, newStatus: 'REFUNDED', note: eventName });
+        }
+      } else if (eventName.startsWith('charge.dispute') && ref) {
+        const q = await db.collection('marketplace_orders').where('reference', '==', ref).limit(1).get();
+        if (!q.empty) {
+          const ordDoc = q.docs[0];
+          const oldStatus = ordDoc.data()?.status || null;
+          await db.collection('marketplace_orders').doc(ordDoc.id).set({
+            status: 'CHARGEBACK',
+            paymentStatus: 'CHARGEBACK',
+            updatedAt: new Date().toISOString(),
+          }, { merge: true });
+          await writeAuditLog(db, { actorUid: 'paystack_webhook', orderId: ordDoc.id, action: 'payment_chargeback', oldStatus, newStatus: 'CHARGEBACK', note: eventName });
+        }
+      }
+      return res.json({ ok: true, received: true });
+    } catch (e) {
+      return handleRouteError(res, e, 'WEBHOOK_FAILED');
+    }
+  });
+
+  router.post('/orders/buyer', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const snap = await db.collection('marketplace_orders').where('buyerId', '==', user.uid).limit(200).get();
+      const orders = snap.docs
+        .map((d) => decorateOrderForBuyer({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      return res.json({ ok: true, success: true, orders });
+    } catch (e) {
+      return handleRouteError(res, e, 'BUYER_ORDERS_FAILED');
+    }
+  });
+
+  router.post('/orders/seller', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const storeKey = getStoreKeyForUser(user);
+      const snap = await db.collection('marketplace_orders').where('storeId', '==', storeKey).limit(200).get();
+      const orders = snap.docs
+        .map((d) => sanitizeOrderForSeller({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      return res.json({ ok: true, success: true, orders });
+    } catch (e) {
+      return handleRouteError(res, e, 'SELLER_ORDERS_FAILED');
+    }
+  });
+
+  router.post('/orders/update-status', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      const nextStatus = String(req.body?.status || '').trim();
+      if (!orderId || !nextStatus) return sendErr(res, 400, 'VALIDATION_STATUS_REQUIRED', 'orderId and status are required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+      const isSeller = (user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isSeller) return sendErr(res, 403, 'WRONG_ORG', 'Only the seller can update this order.');
+
+      if (existing.status === 'REFUNDED' || existing.status === 'CHARGEBACK' || existing.status === 'REFUND_REQUIRED') {
+        return sendErr(res, 403, 'ORDER_FROZEN_REFUND_OR_DISPUTE', 'Order cannot be fulfilled after refund or dispute.');
+      }
+
+      if (nextStatus === 'DELIVERED') {
+        return sendErr(res, 403, 'DELIVERY_CONFIRMATION_REQUIRED', 'Delivery requires the buyer 6-digit delivery code or buyer receipt confirmation.');
+      }
+
+      const allowed = ORDER_TRANSITIONS[existing.status] || [];
+      if (!allowed.includes(nextStatus)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Cannot move order from ${existing.status} to ${nextStatus}.`);
+      }
+
+      const now = new Date().toISOString();
+      await orderRef.set({ status: nextStatus, updatedAt: now }, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'status_changed',
+        oldStatus: existing.status,
+        newStatus: nextStatus,
+      });
+      await recordActivity(db, user, {
+        orgId: existing.sellerOrgId || existing.storeId || '',
+        buyerUid: existing.buyerId,
+        sellerUid: existing.sellerId,
+        module: 'Orders',
+        action: 'ORDER_STATUS_CHANGED',
+        entityType: 'order',
+        entityId: orderId,
+        entityTitle: existing.reference || orderId,
+        summary: `Order ${existing.reference || orderId}: ${existing.status} -> ${nextStatus}`,
+        changes: [{ field: 'status', oldValue: existing.status, newValue: nextStatus }],
+        visibility: 'org',
+      });
+      return res.json({ ok: true, success: true, order: sanitizeOrderForSeller({ ...existing, status: nextStatus, updatedAt: now }) });
+    } catch (e) {
+      return handleRouteError(res, e, 'ORDER_STATUS_UPDATE_FAILED');
+    }
+  });
+
+  // Delivery Confirmation: Buyer confirms receipt OR Seller submits buyer's 6-digit delivery code
+  router.post('/orders/confirm-delivery', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      const deliveryCode = String(req.body?.deliveryCode || '').trim();
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      const isBuyer = existing.buyerId === user.uid;
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isBuyer && !isSeller) return sendErr(res, 403, 'WRONG_ORG', 'Access denied for this order.');
+
+      if (existing.status === 'REFUNDED' || existing.status === 'CHARGEBACK' || existing.status === 'REFUND_REQUIRED') {
+        return sendErr(res, 403, 'ORDER_FROZEN_REFUND_OR_DISPUTE', 'Order cannot be delivered after refund or dispute.');
+      }
+
+      const now = new Date().toISOString();
+
+      // Buyer self-confirm receipt
+      if (isBuyer && !deliveryCode) {
+        if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(existing.status)) {
+          return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order in status ${existing.status} cannot be confirmed as received yet.`);
+        }
+        const nextStatus = existing.status === 'DELIVERED' ? 'COMPLETED' : 'DELIVERED';
+        await orderRef.set({ status: nextStatus, deliveryConfirmedBy: 'BUYER', deliveredAt: existing.deliveredAt || now, updatedAt: now }, { merge: true });
+        await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'status_changed', oldStatus: existing.status, newStatus: nextStatus, note: 'buyer_confirm' });
+        return res.json({ ok: true, success: true, order: decorateOrderForBuyer({ ...existing, status: nextStatus, updatedAt: now }) });
+      }
+
+      // Seller entering 6-digit buyer delivery code
+      if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(existing.status)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order must be READY_FOR_PICKUP or OUT_FOR_DELIVERY before delivery code confirmation.`);
+      }
+      if (existing.deliveryCodeLocked) {
+        return sendErr(res, 429, 'DELIVERY_CODE_LOCKED', 'Delivery code locked after 5 failed attempts. Ask buyer to regenerate code.');
+      }
+      if (!/^\d{6}$/.test(deliveryCode)) {
+        return sendErr(res, 400, 'VALIDATION_DELIVERY_CODE_INVALID', 'Enter the 6-digit delivery code from the buyer.');
+      }
+
+      const submittedHash = hashDeliveryCode(deliveryCode, existing.deliveryCodeNonce);
+      if (!existing.deliveryCodeHash || submittedHash !== existing.deliveryCodeHash) {
+        const nextAttempts = (Number(existing.deliveryCodeAttempts) || 0) + 1;
+        const locked = nextAttempts >= MAX_DELIVERY_CODE_ATTEMPTS;
+        await orderRef.set({
+          deliveryCodeAttempts: nextAttempts,
+          deliveryCodeLocked: locked,
+          updatedAt: now,
+        }, { merge: true });
+        await writeAuditLog(db, {
+          actorUid: user.uid,
+          orderId,
+          action: 'delivery_code_attempt',
+          oldStatus: existing.status,
+          newStatus: existing.status,
+          note: `failed_attempt=${nextAttempts},locked=${locked}`,
+        });
+        if (locked) {
+          return sendErr(res, 429, 'DELIVERY_CODE_LOCKED', 'Too many wrong delivery code attempts. Code is now locked; buyer must regenerate.');
+        }
+        return sendErr(res, 400, 'INVALID_DELIVERY_CODE', `Incorrect delivery code. ${MAX_DELIVERY_CODE_ATTEMPTS - nextAttempts} attempt(s) remaining.`);
+      }
+
+      await orderRef.set({
+        status: 'DELIVERED',
+        deliveryConfirmedBy: 'DELIVERY_CODE',
+        deliveredAt: now,
+        updatedAt: now,
+      }, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'delivery_code_attempt',
+        oldStatus: existing.status,
+        newStatus: 'DELIVERED',
+        note: 'code_verified',
+      });
+      await recordActivity(db, user, {
+        orgId: existing.sellerOrgId || existing.storeId || '',
+        buyerUid: existing.buyerId,
+        sellerUid: existing.sellerId,
+        module: 'Orders',
+        action: 'DELIVERY_CONFIRMED',
+        entityType: 'order',
+        entityId: orderId,
+        entityTitle: existing.reference || orderId,
+        summary: `Delivery confirmed for ${existing.reference || orderId}`,
+        changes: [{ field: 'status', oldValue: existing.status, newValue: 'DELIVERED' }],
+        visibility: 'org',
+      });
+      return res.json({
+        ok: true,
+        success: true,
+        order: sanitizeOrderForSeller({ ...existing, status: 'DELIVERED', deliveryConfirmedBy: 'DELIVERY_CODE', deliveredAt: now, updatedAt: now }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'DELIVERY_CONFIRM_FAILED');
+    }
+  });
+
+  router.post('/orders/regenerate-delivery-code', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+      if (existing.buyerId !== user.uid) return sendErr(res, 403, 'WRONG_ORG', 'Only the buyer can regenerate the delivery code.');
+
+      const nextVersion = (Number(existing.deliveryCodeVersion) || 1) + 1;
+      const nonce = existing.deliveryCodeNonce || crypto.randomBytes(16).toString('hex');
+      const plainCode = deriveDeliveryCode(orderId, nonce, nextVersion);
+      const nextHash = hashDeliveryCode(plainCode, nonce);
+      const now = new Date().toISOString();
+
+      await orderRef.set({
+        deliveryCodeNonce: nonce,
+        deliveryCodeVersion: nextVersion,
+        deliveryCodeHash: nextHash,
+        deliveryCodeAttempts: 0,
+        deliveryCodeLocked: false,
+        updatedAt: now,
+      }, { merge: true });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: decorateOrderForBuyer({
+          ...existing,
+          deliveryCodeNonce: nonce,
+          deliveryCodeVersion: nextVersion,
+          deliveryCodeAttempts: 0,
+          deliveryCodeLocked: false,
+          updatedAt: now,
+        }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'REGENERATE_CODE_FAILED');
+    }
+  });
+
+  router.post('/orders/cancel', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      const isBuyer = existing.buyerId === user.uid;
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isBuyer && !isSeller) return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+
+      const now = new Date().toISOString();
+      if (isBuyer && !isSeller) {
+        if (!['PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_EXPIRED'].includes(existing.status)) {
+          return sendErr(res, 400, 'BUYER_CANCEL_NOT_ALLOWED', 'Paid orders cannot be cancelled directly by buyer. Contact seller or support.');
+        }
+        await orderRef.set({ status: 'CANCELLED', cancelReason: reason || 'Cancelled by buyer', cancelledBy: user.uid, updatedAt: now }, { merge: true });
+        await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'order_cancelled', oldStatus: existing.status, newStatus: 'CANCELLED', note: reason });
+        return res.json({ ok: true, success: true, order: decorateOrderForBuyer({ ...existing, status: 'CANCELLED', updatedAt: now }) });
+      }
+
+      // Seller cancelling an order
+      if (['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(existing.status)) {
+        if (!reason) {
+          return sendErr(res, 400, 'VALIDATION_CANCEL_REASON_REQUIRED', 'A cancellation reason is required to cancel a paid order.');
+        }
+        await orderRef.set({
+          status: 'REFUND_REQUIRED',
+          refundRequired: true,
+          cancelReason: reason,
+          cancelledBy: user.uid,
+          updatedAt: now,
+        }, { merge: true });
+        await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'refund_required', oldStatus: existing.status, newStatus: 'REFUND_REQUIRED', note: reason });
+        return res.json({
+          ok: true,
+          success: true,
+          order: sanitizeOrderForSeller({ ...existing, status: 'REFUND_REQUIRED', refundRequired: true, cancelReason: reason, updatedAt: now }),
+        });
+      }
+
+      return sendErr(res, 400, 'CANNOT_CANCEL_ORDER', `Order in status ${existing.status} cannot be cancelled.`);
+    } catch (e) {
+      return handleRouteError(res, e, 'ORDER_CANCEL_FAILED');
+    }
+  });
+
+  // Buyer Report Listing / Store (24h dedupe per reporter + listing)
+  router.post('/listings/report', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const listingId = String(req.body?.listingId || '').trim();
+      const reason = String(req.body?.reason || '').trim();
+      if (!listingId) return sendErr(res, 400, 'VALIDATION_LISTING_REQUIRED', 'listingId is required.');
+      if (!reason || reason.length < 3) return sendErr(res, 400, 'VALIDATION_REASON_REQUIRED', 'Please provide a reason for reporting.');
+
+      const lSnap = await db.collection('listings').doc(listingId).get();
+      if (!lSnap.exists) return sendErr(res, 404, 'LISTING_NOT_FOUND', 'Listing not found.');
+      const storeId = String(lSnap.data()?.storeId || '');
+
+      const prevReports = await db.collection('marketplace_reports').where('reporterUid', '==', user.uid).limit(100).get();
+      const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+      const dup = prevReports.docs.find((d) => {
+        const data = d.data() || {};
+        return data.listingId === listingId && Date.parse(data.createdAt || '') > cutoff;
+      });
+      if (dup) {
+        return sendErr(res, 429, 'REPORT_DUPLICATE_24H', 'You have already reported this listing within the last 24 hours.');
+      }
+
+      const now = new Date().toISOString();
+      const reportRef = db.collection('marketplace_reports').doc();
+      const report = {
+        id: reportRef.id,
+        reporterUid: user.uid,
+        listingId,
+        storeId,
+        reason: reason.slice(0, 500),
+        createdAt: now,
+      };
+      await reportRef.set(report);
+      return res.json({ ok: true, success: true, report });
+    } catch (e) {
+      return handleRouteError(res, e, 'REPORT_FAILED');
+    }
+  });
+
+  return router;
+}
+
+module.exports = {
+  createMarketplaceRouter,
+  computeStockStatus,
+  sanitizePublicListingOutput,
+  sanitizePublicStoreOutput,
+  isQrImageUri,
+};

@@ -82,3 +82,110 @@ export const getProductHistory = async (orgId: string): Promise<any[]> => {
     return [];
   }
 };
+
+export interface ActivityChange {
+  field: string;
+  oldValue: string | null;
+  newValue: string | null;
+}
+
+export interface ActivityRecord {
+  id: string;
+  orgId: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  module: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  entityTitle: string;
+  summary: string;
+  changes: ActivityChange[];
+  visibility: 'private' | 'org' | 'public';
+  createdAt: string;
+}
+
+export function formatActivityDateTime(iso?: string | null): string {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const formatted = d.toLocaleString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+  const diffMin = Math.floor((Date.now() - d.getTime()) / 60000);
+  if (diffMin >= 0 && diffMin < 1) return `${formatted} (Just now)`;
+  if (diffMin >= 1 && diffMin < 60) return `${formatted} (${diffMin}m ago)`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr >= 1 && diffHr < 24) return `${formatted} (${diffHr}h ago)`;
+  return formatted;
+}
+
+export async function fetchActivityHistory(params?: {
+  module?: string;
+  search?: string;
+  dateRange?: 'today' | 'week' | 'month' | 'all';
+  limit?: number;
+  cursorCreatedAt?: string | null;
+}): Promise<{ success: boolean; items: ActivityRecord[]; hasMore: boolean; nextCursor: string | null; error?: string }> {
+  try {
+    const { token } = await getAuthSession();
+    if (!token) return { success: false, items: [], hasMore: false, nextCursor: null, error: 'Session expired. Please log in again.' };
+    const res = await fetch(`${BACKEND_URL}/api/activity/list`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        module: params?.module || 'All',
+        search: params?.search || '',
+        dateRange: params?.dateRange || 'all',
+        limit: params?.limit || 50,
+        ...(params?.cursorCreatedAt ? { cursorCreatedAt: params.cursorCreatedAt } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && Array.isArray(data?.items)) {
+      return {
+        success: true,
+        items: data.items,
+        hasMore: Boolean(data.hasMore),
+        nextCursor: data.nextCursor || null,
+      };
+    }
+    return { success: false, items: [], hasMore: false, nextCursor: null, error: data?.error || 'Could not load activity.' };
+  } catch {
+    return { success: false, items: [], hasMore: false, nextCursor: null, error: 'Could not load activity.' };
+  }
+}
+
+export async function fetchEntityHistory(
+  entityType: string,
+  entityId: string
+): Promise<{ success: boolean; items: ActivityRecord[]; error?: string }> {
+  try {
+    const { token } = await getAuthSession();
+    if (!token) return { success: false, items: [], error: 'Session expired. Please log in again.' };
+    const res = await fetch(`${BACKEND_URL}/api/activity/entity`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ entityType, entityId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && Array.isArray(data?.items)) {
+      return { success: true, items: data.items };
+    }
+    return { success: false, items: [], error: data?.error || 'Could not load history.' };
+  } catch {
+    return { success: false, items: [], error: 'Could not load history.' };
+  }
+}

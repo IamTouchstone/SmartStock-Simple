@@ -12,7 +12,7 @@
 // - Share token: random, per LPO, for public link
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getAuthSession } from './inventoryService';
-import { APP_DOWNLOAD_URL } from '../constants/config';
+import { APP_DOWNLOAD_URL, SMARTSTOCK_DOWNLOAD_INVITE } from '../constants/config';
 
 export const BACKEND_URL = 'https://smartstock-simple-backend.vercel.app';
 export { APP_DOWNLOAD_URL };
@@ -141,7 +141,7 @@ function makeShareToken(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function buildShareText(lpo: Lpo): string {
+export function buildShareText(lpo: Lpo, opts?: { includeDownloadInvite?: boolean }): string {
   const sym = lpo.currencySymbol || '₦';
   const itemLines = (lpo.items || [])
     .map(
@@ -149,7 +149,7 @@ export function buildShareText(lpo: Lpo): string {
         `${i + 1}. ${it.name}${it.size ? ` (${it.size})` : ''} — Qty: ${it.quantity} x ${sym}${Number(it.unitPrice || 0).toLocaleString('en-GB')} = ${sym}${Number(it.total || 0).toLocaleString('en-GB')}`
     )
     .join('\n');
-  return (
+  const base = (
     `LOCAL PURCHASE ORDER\n` +
     `LPO Number: ${lpo.lpoNumber}\n` +
     `Buyer: ${lpo.buyerName}\n` +
@@ -161,6 +161,10 @@ export function buildShareText(lpo: Lpo): string {
     `Payment Terms: ${lpo.paymentTerms || '-'}\n` +
     `Approved By: ${lpo.approvedByName || '-'}`
   );
+  if (opts?.includeDownloadInvite) {
+    return `${base}\n\n${SMARTSTOCK_DOWNLOAD_INVITE}`;
+  }
+  return base;
 }
 
 async function readAll(orgId: string): Promise<Lpo[]> {

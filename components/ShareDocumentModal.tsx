@@ -9,9 +9,11 @@ import {
   ActivityIndicator,
   Alert,
   StyleSheet,
+  Switch,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
+import { SMARTSTOCK_DOWNLOAD_INVITE } from '../constants/config';
 import {
   getAuthSession,
   searchShareRecipients,
@@ -71,6 +73,7 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
   const [extChannel, setExtChannel] = useState<'whatsapp' | 'sms' | 'email'>('whatsapp');
 
   const [note, setNote] = useState(defaultNote);
+  const [includeDownloadInvite, setIncludeDownloadInvite] = useState(false);
   const [useGeneratedPdf, setUseGeneratedPdf] = useState(!!onGeneratePdfUri);
   const [pickedFile, setPickedFile] = useState<{
     uri: string;
@@ -86,6 +89,7 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
     setExtPhone(defaultRecipientPhone || '');
     setExtEmail(defaultRecipientEmail || '');
     setNote(defaultNote || '');
+    setIncludeDownloadInvite(false);
     setUseGeneratedPdf(!!onGeneratePdfUri);
     setPickedFile(null);
     setSelectedUser(null);
@@ -195,6 +199,11 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
         targetMime = 'application/pdf';
       }
 
+      const trimmedNote = note.trim();
+      const finalNote = includeDownloadInvite
+        ? (trimmedNote ? `${trimmedNote}\n\n${SMARTSTOCK_DOWNLOAD_INVITE}` : SMARTSTOCK_DOWNLOAD_INVITE)
+        : trimmedNote;
+
       const res = await sendFileShare({
         org_id: orgId,
         ...(mode === 'smartstock' && selectedUser
@@ -218,7 +227,7 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
         sku,
         amount,
         currency_symbol: currencySymbol,
-        note: note.trim(),
+        note: finalNote,
       });
 
       if (!res.success) {
@@ -420,6 +429,18 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
               style={[styles.input, { minHeight: 60, textAlignVertical: 'top' }]}
               multiline
             />
+
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 12, marginBottom: 4 }}>
+              <Text style={{ color: '#D1FAE5', fontSize: 12, flex: 1, paddingRight: 10 }}>
+                Include optional SmartStock download invitation
+              </Text>
+              <Switch
+                value={includeDownloadInvite}
+                onValueChange={setIncludeDownloadInvite}
+                trackColor={{ false: '#1E3A30', true: '#F59E0B' }}
+                thumbColor="#FDF6E9"
+              />
+            </View>
 
             <TouchableOpacity
               onPress={handleSend}

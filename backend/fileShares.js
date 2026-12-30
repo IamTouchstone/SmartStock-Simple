@@ -163,8 +163,10 @@ function buildPublicShareUrl(shareToken) {
   return base ? `${base}/share/${encodeURIComponent(shareToken)}` : `/share/${encodeURIComponent(shareToken)}`;
 }
 
+const DEFAULT_APP_DOWNLOAD_URL = 'https://web.lwappstore.com/share/lW-APP-Y26-HI5752';
+
 function getAppDownloadUrl() {
-  return String(process.env.SMARTSTOCK_APP_DOWNLOAD_URL || '').trim();
+  return String(process.env.SMARTSTOCK_APP_DOWNLOAD_URL || DEFAULT_APP_DOWNLOAD_URL).trim();
 }
 
 function getShareExpiryDays() {

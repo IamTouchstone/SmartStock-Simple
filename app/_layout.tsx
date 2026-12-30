@@ -133,6 +133,9 @@ export default function RootLayout() {
         <Stack.Screen name="shared-files" />
         <Stack.Screen name="scan" />
         <Stack.Screen name="make-list" />
+        <Stack.Screen name="documents" />
+        <Stack.Screen name="marketplace" />
+        <Stack.Screen name="marketplace-store" />
         <Stack.Screen name="share/[token]" />
       </Stack>
       <OnboardingWalkthrough

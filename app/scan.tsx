@@ -34,11 +34,13 @@ import {
   getOrCreateSmartIdResult,
   resolveSmartId,
   parseSmartStockQr,
+  isSmartStockAppDownloadQr,
   buildUserQrPayload,
   saveScannedContact,
   sendLpoViaScan,
   SmartIdInfo,
 } from '../services/scanService';
+import { APP_DOWNLOAD_URL, SMARTSTOCK_DOWNLOAD_INVITE } from '../constants/config';
 
 type TopTab = 'scan' | 'myqr';
 type SendStep = 'menu' | 'lpo_list' | 'lpo_confirm' | 'file_confirm';
@@ -106,7 +108,18 @@ export default function ScanScreen() {
 
   const getShareMessage = () => {
     const sid = mySmartInfo?.smart_id || '';
-    return `Scan my SmartStock QR to send me LPO, invoice or files. SmartStock ID: ${sid}. Download SmartStock on the Loveworld App Store: search 'SmartStock'`;
+    return `Scan my SmartStock QR to send me LPO, invoice or files. SmartStock ID: ${sid}. Download SmartStock on the LoveWorld App Store: ${APP_DOWNLOAD_URL}`;
+  };
+
+  const handleShareAppInvite = async () => {
+    try {
+      await Share.share({ message: SMARTSTOCK_DOWNLOAD_INVITE });
+    } catch {}
+  };
+
+  const handleCopyDownloadUrl = async () => {
+    await Clipboard.setStringAsync(APP_DOWNLOAD_URL);
+    Alert.alert('Copied', 'Official SmartStock download link copied to clipboard.');
   };
 
   const handleShareQrText = async () => {
@@ -177,6 +190,24 @@ export default function ScanScreen() {
   const handleBarcodeScanned = async ({ data }: { data: string }) => {
     if (scanLockRef.current || receiver) return;
     scanLockRef.current = true;
+
+    if (isSmartStockAppDownloadQr(data)) {
+      Alert.alert(
+        'SmartStock App Download QR',
+        'This QR opens the official SmartStock page on the LoveWorld App Store.',
+        [
+          { text: 'Cancel', style: 'cancel', onPress: () => { scanLockRef.current = false; } },
+          {
+            text: 'Open Store Page',
+            onPress: () => {
+              Linking.openURL(APP_DOWNLOAD_URL).catch(() => {});
+              scanLockRef.current = false;
+            },
+          },
+        ]
+      );
+      return;
+    }
 
     const payload = parseSmartStockQr(data);
     if (!payload) {
@@ -446,6 +477,35 @@ export default function ScanScreen() {
               </TouchableOpacity>
             </View>
           )}
+
+          {/* Separate Official SmartStock App Download QR (never replaces My QR) */}
+          <View style={[styles.qrCard, { marginTop: 18 }]}>
+            <Text style={styles.companyName}>SmartStock App Download QR</Text>
+            <Text style={styles.ownerName}>LoveWorld App Store Official Link</Text>
+            <View style={styles.qrBox}>
+              <QRCode
+                value={APP_DOWNLOAD_URL}
+                size={180}
+                backgroundColor="#FFFFFF"
+                color="#0B3B2E"
+                logo={require('../assets/images/icon-72.png')}
+                logoSize={36}
+                logoBackgroundColor="#FFFFFF"
+                logoBorderRadius={8}
+              />
+            </View>
+            <View style={styles.qrActions}>
+              <TouchableOpacity onPress={handleShareAppInvite} style={styles.primaryBtn}>
+                <Ionicons name="share-social-outline" size={16} color="#0B3B2E" />
+                <Text style={styles.primaryBtnText}>Share Invite</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={handleCopyDownloadUrl} style={styles.secondaryBtn}>
+                <Ionicons name="copy-outline" size={16} color="#FDF6E9" />
+                <Text style={styles.secondaryBtnText}>Copy Link</Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={[styles.ownerName, { marginTop: 10, textAlign: 'center' }]}>{APP_DOWNLOAD_URL}</Text>
+          </View>
         </ScrollView>
       )}
 

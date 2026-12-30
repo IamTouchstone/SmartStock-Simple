@@ -56,7 +56,8 @@ test('Expiry disposal queues into Outbox and adjusts local inventory when offlin
       },
     });
 
-    const res = await expirySvc.recordExpiry({
+    // Missing approval name must fail cleanly without queuing
+    const noApproval = await expirySvc.recordExpiry({
       productId: 'p1',
       productName: 'Milo 400g',
       sku: 'MILO-1234',
@@ -71,12 +72,58 @@ test('Expiry disposal queues into Outbox and adjusts local inventory when offlin
       action: 'thrown_away',
       branches: [{ branch: 'Main Warehouse', quantity: 10 }],
     });
+    assert.equal(noApproval.success, false);
+    assert.equal(queued.length, 0);
+
+    // Offline with approval name queues into Outbox and adjusts local inventory
+    const res = await expirySvc.recordExpiry({
+      productId: 'p1',
+      productName: 'Milo 400g',
+      sku: 'MILO-1234',
+      barcode: '5202611301234',
+      supplier: 'Nestle',
+      qty_sold: 5,
+      qty_expired: 3,
+      unit_cost: 2000,
+      unit_price: 2500,
+      expiry_date: '2026-10-01',
+      disposed_at: '2026-12-01',
+      action: 'thrown_away',
+      approved_by_name: 'Chidi Manager',
+      branches: [{ branch: 'Main Warehouse', quantity: 10 }],
+    });
 
     assert.equal(res.success, true);
     assert.equal(queued.length, 1);
     assert.equal(queued[0].endpoint, '/api/history/disposal');
+    assert.equal(queued[0].payload.approved_by_name, 'Chidi Manager');
     assert.equal(adjusted.length, 1);
     assert.equal(adjusted[0].delta, -3);
+
+    // Online with approval name posts directly to backend without queuing to Outbox
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, success: true }),
+    });
+    const onlineRes = await expirySvc.recordExpiry({
+      productId: 'p1',
+      productName: 'Milo 400g',
+      sku: 'MILO-1234',
+      barcode: '5202611301234',
+      supplier: 'Nestle',
+      qty_sold: 5,
+      qty_expired: 2,
+      unit_cost: 2000,
+      unit_price: 2500,
+      expiry_date: '2026-10-01',
+      disposed_at: '2026-12-01',
+      action: 'exchanged',
+      approved_by_name: 'Chidi Manager',
+      branches: [{ branch: 'Main Warehouse', quantity: 7 }],
+    });
+    assert.equal(onlineRes.success, true);
+    assert.equal(queued.length, 1); // still 1 from offline test above
 
     const totals = expirySvc.calcTotals([
       { action: 'exchanged', qty_expired: 2, total_value: 1000 },

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { StyleSheet, Text, View, TextInput, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator, Alert, ScrollView, Modal, Platform, Image } from 'react-native';
+import { StyleSheet, Text, View, TextInput, FlatList, TouchableOpacity, RefreshControl, ActivityIndicator, Alert, ScrollView, Modal, Platform, Image, Switch } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
@@ -7,8 +7,15 @@ import * as ImagePicker from 'expo-image-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { getAuthSession, getInventory, getInventoryLocalOnly, ProductItem, approveRedistribution, getBranches, updateProduct, deleteProduct, updateMarketDates, getProductHistory as getProductHistoryBySku, uploadProductImagesToStorage } from '../../services/inventoryService';
 import { getSupplierForSku, recordExpiry, getExpiryHistory } from '../../services/expiryHistoryService';
-import { getProductHistory } from '../../services/historyService';
+import { getProductHistory, fetchActivityHistory, formatActivityDateTime, ActivityRecord } from '../../services/historyService';
 import ShareDocumentModal from '../../components/ShareDocumentModal';
+import {
+  STORE_CATEGORIES,
+  getMyStoreAndListings,
+  publishInventoryItem,
+  bulkPublishInventoryItems,
+  setPendingBulkPublishItems,
+} from '../../services/marketplaceService';
 
 type FilterType = 'all' | 'market' | 'requests' | 'customer' | 'fastest' | 'stagnated' | 'expiring90' | 'expiring' | 'expiring7' | 'expiring30' | 'countdown' | 'expired' | 'lowstock' | 'units' | 'shelf' | 'activity' | 'expiry';
 type ApprovalKind = 'edit' | 'delete' | 'transfer' | 'disposal' | 'image' | null;
@@ -72,6 +79,14 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [localHistory, setLocalHistory] = useState<any[]>([]);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editProduct, setEditProduct] = useState<ProductItem|null>(null);
+  const [mpPublishedMap, setMpPublishedMap] = useState<Record<string, boolean>>({});
+  const [mpPublished, setMpPublished] = useState(false);
+  const [mpPublicPrice, setMpPublicPrice] = useState('');
+  const [mpCategory, setMpCategory] = useState<string>(STORE_CATEGORIES[0]);
+  const [mpSaving, setMpSaving] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedSkus, setSelectedSkus] = useState<Record<string, boolean>>({});
+  const [bulkPublishing, setBulkPublishing] = useState(false);
   const [editName, setEditName] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editQty, setEditQty] = useState('');
@@ -82,6 +97,12 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [historyList, setHistoryList] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [actModule, setActModule] = useState<string>('All');
+  const [actDateRange, setActDateRange] = useState<'all' | 'today' | 'week' | 'month'>('all');
+  const [actSearch, setActSearch] = useState('');
+  const [actHasMore, setActHasMore] = useState(false);
+  const [actCursor, setActCursor] = useState<string | null>(null);
+  const [actLoadingMore, setActLoadingMore] = useState(false);
   const [showExpiryModal, setShowExpiryModal] = useState(false);
   const [expiryProduct, setExpiryProduct] = useState<ProductItem | null>(null);
   const [expiryQty, setExpiryQty] = useState('');
@@ -168,25 +189,44 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     else if (kind === 'image') await doImageChange(name);
   };
 
-  const loadHistory = async () => {
+  const loadHistory = async (append = false, cursorOverride: string | null = null) => {
     let orgId = userOrgId;
     if (!orgId) {
       const { user } = await getAuthSession();
       orgId = user?.org_id || '';
       if (orgId) setUserOrgId(orgId);
     }
-    if (!orgId) return;
-    setHistoryLoading(true);
+    if (append) setActLoadingMore(true);
+    else setHistoryLoading(true);
     try {
+      const unified = await fetchActivityHistory({
+        module: actModule,
+        search: actSearch,
+        dateRange: actDateRange,
+        limit: 50,
+        cursorCreatedAt: append ? (cursorOverride || actCursor) : null,
+      });
+      if (unified.success) {
+        setHistoryList((prev) => (append ? [...prev, ...unified.items] : unified.items));
+        setActHasMore(unified.hasMore);
+        setActCursor(unified.nextCursor);
+        return;
+      }
+      if (!orgId) return;
       const list = await getProductHistory(orgId);
       const serverList = list || [];
       const mineNotYetSaved = localHistory.filter((h: any) => !serverList.some((s: any) => s.sku === h.sku && s.details === h.details));
       const merged = [...mineNotYetSaved, ...serverList].sort((a: any, b: any) => String(b.created_at || b.disposed_at || '').localeCompare(String(a.created_at || a.disposed_at || '')));
       setHistoryList(merged);
-    } catch (e) { setHistoryList([...localHistory]); }
-    finally { setHistoryLoading(false); }
+      setActHasMore(false);
+    } catch {
+      if (!append) setHistoryList([...localHistory]);
+    } finally {
+      setHistoryLoading(false);
+      setActLoadingMore(false);
+    }
   };
-  const openHistory = () => { setShowHistoryModal(true); loadHistory(); };
+  const openHistory = () => { setShowHistoryModal(true); loadHistory(false, null); };
   const openPerProductHistory = async (item: ProductItem) => {
     setPerProductHistoryProduct(item);
     setShowPerProductHistoryModal(true);
@@ -369,7 +409,135 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     setEditExpiry(item.expiry_date || '');
     setEditSupplier((item as any).supplier || '');
     setEditBatch((item as any).batch_no || (item as any).batchNo || '');
+    const invKey = String(item.sku || item.id || '');
+    setMpPublished(!!mpPublishedMap[invKey]);
+    setMpPublicPrice(String(item.price ?? 0));
+    setMpCategory((STORE_CATEGORIES as readonly string[]).includes(item.category) ? item.category : STORE_CATEGORIES[0]);
     setShowEditModal(true);
+    getMyStoreAndListings().then((res) => {
+      const map: Record<string, boolean> = {};
+      for (const l of res.listings || []) {
+        if (l.inventoryItemId && l.isPublished) map[l.inventoryItemId] = true;
+      }
+      setMpPublishedMap(map);
+      setMpPublished(!!map[invKey]);
+    }).catch(() => {});
+  };
+
+  const handleMarketplaceToggle = async (nextVal: boolean) => {
+    if (!editProduct || mpSaving) return;
+    if (!nextVal) {
+      setMpSaving(true);
+      try {
+        const res = await publishInventoryItem({
+          item: editProduct,
+          isPublished: false,
+          publicPrice: Number(mpPublicPrice) || Number(editProduct.price) || 0,
+          category: mpCategory,
+        });
+        if (res.noStore) {
+          setMpPublished(false);
+          return;
+        }
+        if (!res.success) {
+          Alert.alert('Error', res.error || 'Could not unpublish item.');
+          return;
+        }
+        const invKey = String(editProduct.sku || editProduct.id || '');
+        setMpPublished(false);
+        setMpPublishedMap((prev) => ({ ...prev, [invKey]: false }));
+        Alert.alert('Unpublished', `${editProduct.name} removed from Marketplace.`);
+      } finally {
+        setMpSaving(false);
+      }
+      return;
+    }
+    setMpPublished(true);
+  };
+
+  const handleSaveMarketplacePublish = async () => {
+    if (!editProduct || mpSaving) return;
+    const priceNum = Number(mpPublicPrice);
+    if (!Number.isFinite(priceNum) || priceNum < 0) {
+      Alert.alert('Public Price Required', 'Enter a valid public price.');
+      return;
+    }
+    setMpSaving(true);
+    try {
+      const res = await publishInventoryItem({
+        item: editProduct,
+        isPublished: mpPublished,
+        publicPrice: priceNum,
+        category: mpCategory,
+      });
+      if (res.noStore) {
+        setShowEditModal(false);
+        Alert.alert('Create Your Store First', 'Set up your Marketplace store to publish items.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Create Store', onPress: () => router.push('/marketplace-store' as any) },
+        ]);
+        return;
+      }
+      if (!res.success) {
+        Alert.alert('Publish Error', res.error || 'Could not update listing.');
+        return;
+      }
+      const invKey = String(editProduct.sku || editProduct.id || '');
+      setMpPublishedMap((prev) => ({ ...prev, [invKey]: mpPublished }));
+      Alert.alert(mpPublished ? 'Published' : 'Unpublished', `${editProduct.name} marketplace status saved.`);
+    } finally {
+      setMpSaving(false);
+    }
+  };
+
+  const toggleSelectItem = (sku: string) => {
+    setSelectedSkus((prev) => ({ ...prev, [sku]: !prev[sku] }));
+  };
+
+  const handleBulkPublishSelected = async () => {
+    const selectedItems = products.filter((p) => selectedSkus[p.sku]);
+    if (selectedItems.length === 0) {
+      Alert.alert('No Items Selected', 'Tap items to select them first.');
+      return;
+    }
+    Alert.alert(
+      'Publish Selected',
+      `Publish ${selectedItems.length} item(s) to your Marketplace store using their existing selling prices?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Publish',
+          onPress: async () => {
+            if (bulkPublishing) return;
+            setBulkPublishing(true);
+            try {
+              const res = await bulkPublishInventoryItems(selectedItems);
+              if (res.noStore) {
+                await setPendingBulkPublishItems(selectedItems);
+                setSelectMode(false);
+                setSelectedSkus({});
+                Alert.alert('Create Store First', 'Your selected items are saved. Create your store and they will publish automatically.', [
+                  { text: 'Continue', onPress: () => router.push({ pathname: '/marketplace-store', params: { returnToBulkPublish: '1' } } as any) },
+                ]);
+                return;
+              }
+              if (!res.success) {
+                Alert.alert('Publish Failed', res.error || 'Could not publish selected items.');
+                return;
+              }
+              setSelectMode(false);
+              setSelectedSkus({});
+              Alert.alert(
+                'Bulk Publish Complete',
+                `${res.publishedCount} items published${res.failedCount > 0 ? `. ${res.failedCount} failed.` : '.'}`
+              );
+            } finally {
+              setBulkPublishing(false);
+            }
+          },
+        },
+      ]
+    );
   };
   const saveEdit = async () => {
     if (!editProduct) return;
@@ -597,7 +765,18 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
     const registeredByVal = (item as any).registered_by_name || (item as any).created_by_name || (item as any).approved_by_name || '';
     const hasHistory = !!(supplierVal || receiverVal || registeredByVal || (item as any).created_at);
     return (
-      <View style={styles.card}>
+      <View style={[styles.card, selectMode && selectedSkus[item.sku] && { borderColor: '#F59E0B', borderWidth: 2 }]}>
+        {selectMode ? (
+          <TouchableOpacity
+            onPress={() => toggleSelectItem(item.sku)}
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8 }}
+          >
+            <Ionicons name={selectedSkus[item.sku] ? 'checkbox' : 'square-outline'} size={22} color="#F59E0B" />
+            <Text style={{ color: '#F59E0B', fontSize: 12, fontWeight: '800' }}>
+              {selectedSkus[item.sku] ? 'Selected for Marketplace' : 'Tap to select'}
+            </Text>
+          </TouchableOpacity>
+        ) : null}
         <View style={styles.cardTop}>
           <TouchableOpacity onPress={() => handleChangeItemImage(item)} activeOpacity={0.7}>
             {imageUrl ? (<Image source={{ uri: imageUrl }} style={styles.productImage} resizeMode="cover" />) : (
@@ -678,6 +857,31 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
           <TouchableOpacity onPress={openExpiryHistory} style={{ backgroundColor: '#F59E0B', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
             <Ionicons name="alert-circle-outline" size={14} color="#000" /><Text style={{ color: '#000', fontSize: 12, fontWeight: '800' }}>Expiry History</Text>
           </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => {
+              if (selectMode) {
+                handleBulkPublishSelected();
+              } else {
+                setSelectMode(true);
+                setSelectedSkus({});
+              }
+            }}
+            disabled={bulkPublishing}
+            style={{ backgroundColor: selectMode ? '#10B981' : '#1E3A30', borderWidth: 1, borderColor: '#F59E0B', paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 5 }}
+          >
+            <Ionicons name="storefront-outline" size={14} color={selectMode ? '#052e16' : '#F59E0B'} />
+            <Text style={{ color: selectMode ? '#052e16' : '#F59E0B', fontSize: 12, fontWeight: '800' }}>
+              {selectMode ? `Publish Selected (${Object.values(selectedSkus).filter(Boolean).length})` : 'Publish Selected'}
+            </Text>
+          </TouchableOpacity>
+          {selectMode ? (
+            <TouchableOpacity
+              onPress={() => { setSelectMode(false); setSelectedSkus({}); }}
+              style={{ backgroundColor: '#334155', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8 }}
+            >
+              <Text style={{ color: '#FDF6E9', fontSize: 12, fontWeight: '700' }}>Cancel</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
         <TextInput style={styles.searchInput} placeholder="Search by SKU, name, size or barcode" placeholderTextColor="#8AA99B" value={search} onChangeText={setSearch} />
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, marginTop: 12, paddingRight: 20 }}>
@@ -732,6 +936,7 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       {/* EDIT MODAL */}
       <Modal visible={showEditModal} transparent animationType="slide" onRequestClose={() => setShowEditModal(false)}>
         <View style={styles.modalOverlay}><View style={styles.modalContent}>
+          <ScrollView showsVerticalScrollIndicator={false}>
           <Text style={{color:'#fff', fontSize:18, fontWeight:'800', marginBottom:12}}>Edit Item</Text>
           <Text style={styles.label}>Product Name</Text><TextInput value={editName} onChangeText={setEditName} style={styles.editInput} placeholderTextColor="#8AA99B" />
           <Text style={styles.label}>Size / Weight (e.g. 900g)</Text><TextInput value={editSize} onChangeText={setEditSize} style={styles.editInput} />
@@ -744,6 +949,48 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
             <TouchableOpacity onPress={()=>setShowEditModal(false)} style={[styles.primaryBtn,{flex:1, backgroundColor:'#1E3A30'}]}><Text style={styles.primaryBtnText}>Cancel</Text></TouchableOpacity>
             <TouchableOpacity onPress={saveEdit} style={[styles.primaryBtn,{flex:1}]}><Text style={styles.primaryBtnText}>Save Changes</Text></TouchableOpacity>
           </View>
+          {editProduct ? (
+            <TouchableOpacity
+              onPress={() => {
+                setShowEditModal(false);
+                openPerProductHistory(editProduct);
+              }}
+              style={[styles.primaryBtn, { marginTop: 10, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E' }]}
+            >
+              <Text style={styles.primaryBtnText}>View History</Text>
+            </TouchableOpacity>
+          ) : null}
+
+          <View style={{ marginTop: 18, paddingTop: 14, borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={{ color: '#F59E0B', fontSize: 14, fontWeight: '800' }}>Publish to Marketplace</Text>
+              <Switch value={mpPublished} onValueChange={handleMarketplaceToggle} disabled={mpSaving} trackColor={{ false: '#1E3A30', true: '#F59E0B' }} thumbColor="#FDF6E9" />
+            </View>
+            {mpPublished ? (
+              <View style={{ marginTop: 10 }}>
+                <Text style={styles.label}>Public Price *</Text>
+                <TextInput value={mpPublicPrice} onChangeText={setMpPublicPrice} keyboardType="numeric" style={styles.editInput} />
+                <Text style={styles.label}>Listing Category</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6, marginTop: 4 }}>
+                  {STORE_CATEGORIES.map((c) => (
+                    <TouchableOpacity key={c} onPress={() => setMpCategory(c)} style={{ backgroundColor: mpCategory === c ? '#F59E0B' : '#1E3A30', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8 }}>
+                      <Text style={{ color: mpCategory === c ? '#0B3B2E' : '#FDF6E9', fontSize: 11, fontWeight: '700' }}>{c}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+                <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 8 }}>
+                  Photo: {(editProduct as any)?.image_url ? 'Using existing item photo' : 'No item photo (optional)'}
+                </Text>
+                <Text style={{ color: '#94A3B8', fontSize: 11, marginTop: 4 }}>
+                  Cancel above closes without publishing. Tap Save Marketplace Listing below to publish.
+                </Text>
+                <TouchableOpacity onPress={handleSaveMarketplacePublish} disabled={mpSaving} style={[styles.primaryBtn, { marginTop: 10, backgroundColor: '#F59E0B', opacity: mpSaving ? 0.6 : 1 }]}>
+                  <Text style={[styles.primaryBtnText, { color: '#0B3B2E' }]}>{mpSaving ? 'Saving...' : 'Save Marketplace Listing'}</Text>
+                </TouchableOpacity>
+              </View>
+            ) : null}
+          </View>
+          </ScrollView>
         </View></View>
       </Modal>
 
@@ -798,24 +1045,79 @@ export default function InventoryScreen({ initialFilter }: { initialFilter?: Fil
       {/* ACTIVITY HISTORY MODAL */}
       <Modal visible={showHistoryModal} transparent animationType="slide" onRequestClose={() => setShowHistoryModal(false)}>
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'flex-end' }}>
-          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '80%' }}>
+          <View style={{ backgroundColor: '#0B3B2E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 40, maxHeight: '88%' }}>
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
               <Text style={{ color: '#FDF6E9', fontSize: 18, fontWeight: '800' }}>Activity History</Text>
               <TouchableOpacity onPress={() => setShowHistoryModal(false)}><Ionicons name="close-outline" size={24} color="#FDF6E9" /></TouchableOpacity>
             </View>
-            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>Changes to inventory, by item and date</Text>
+            <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 4 }}>All SmartStock actions with date and time</Text>
+
+            <TextInput
+              value={actSearch}
+              onChangeText={setActSearch}
+              onSubmitEditing={() => loadHistory(false, null)}
+              placeholder="Search product, customer, order..."
+              placeholderTextColor="#8AA99B"
+              style={[styles.editInput, { marginTop: 10 }]}
+            />
+
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10, maxHeight: 36 }} contentContainerStyle={{ gap: 6 }}>
+              {['All', 'Inventory', 'Marketplace', 'Orders', 'Invoices', 'Receipts', 'Company'].map((m) => (
+                <TouchableOpacity
+                  key={m}
+                  onPress={() => {
+                    setActModule(m);
+                    setTimeout(() => loadHistory(false, null), 0);
+                  }}
+                  style={{ backgroundColor: actModule === m ? '#F59E0B' : '#1E3A30', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8 }}
+                >
+                  <Text style={{ color: actModule === m ? '#0B3B2E' : '#FDF6E9', fontSize: 11, fontWeight: '800' }}>{m}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            <View style={{ flexDirection: 'row', gap: 6, marginTop: 8 }}>
+              {([
+                { k: 'all', label: 'All' },
+                { k: 'today', label: 'Today' },
+                { k: 'week', label: 'This Week' },
+                { k: 'month', label: 'This Month' },
+              ] as const).map((df) => (
+                <TouchableOpacity
+                  key={df.k}
+                  onPress={() => {
+                    setActDateRange(df.k);
+                    setTimeout(() => loadHistory(false, null), 0);
+                  }}
+                  style={{ backgroundColor: actDateRange === df.k ? '#10B981' : '#1E3A30', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}
+                >
+                  <Text style={{ color: actDateRange === df.k ? '#0B3B2E' : '#8AA99B', fontSize: 11, fontWeight: '700' }}>{df.label}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
             {historyLoading ? <ActivityIndicator color="#FDF6E9" style={{ marginTop: 20 }} /> : (
               <ScrollView style={{ marginTop: 12 }}>
-                {historyList.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No activity yet. Add, edit, delete or move an item to see it here.</Text> : historyList.map((h: any) => (
+                {historyList.length === 0 ? <Text style={{ color: '#8AA99B', textAlign: 'center', marginTop: 20 }}>No activity yet.</Text> : historyList.map((h: any) => (
                   <View key={h.id} style={{ backgroundColor: '#1E3A30', padding: 12, borderRadius: 10, marginBottom: 8, borderWidth: 1, borderColor: '#2A4A3E' }}>
-                    <Text style={{ color: '#FBBF24', fontSize: 12, fontWeight: '800' }}>{h.action || 'Action'}</Text>
-                    <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', marginTop: 2 }}>{h.productName || h.product_name || '-'}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.details || ''}</Text>
-                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatDateTime(h.created_at || h.createdAt || h.disposed_at)} {h.sku ? `• ${h.sku}` : ''}{h.approved_by_name ? ` • Approved by: ${h.approved_by_name}` : ''}</Text>
-                    {h.supplier ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Supplier: {h.supplier}</Text> : null}
-                    {h.receiver_name ? <Text style={{ color: '#8AA99B', fontSize: 11 }}>Received by: {h.receiver_name}{h.receiver_branch ? ` (${h.receiver_branch})` : ''}</Text> : null}
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <Text style={{ color: '#FBBF24', fontSize: 11, fontWeight: '800' }}>{h.module ? `${h.module} • ` : ''}{h.action || 'Action'}</Text>
+                      <Text style={{ color: '#8AA99B', fontSize: 10 }}>{h.actorName || h.approved_by_name || ''}</Text>
+                    </View>
+                    <Text style={{ color: '#FDF6E9', fontSize: 14, fontWeight: '700', marginTop: 2 }}>{h.entityTitle || h.productName || h.product_name || '-'}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 12, marginTop: 2 }}>{h.summary || h.details || ''}</Text>
+                    <Text style={{ color: '#8AA99B', fontSize: 11, marginTop: 4 }}>{formatActivityDateTime(h.createdAt || h.created_at || h.disposed_at)} {h.sku ? `• ${h.sku}` : ''}</Text>
                   </View>
                 ))}
+                {actHasMore ? (
+                  <TouchableOpacity
+                    disabled={actLoadingMore}
+                    onPress={() => loadHistory(true, actCursor)}
+                    style={[styles.primaryBtn, { marginTop: 8, backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#2A4A3E' }]}
+                  >
+                    <Text style={styles.primaryBtnText}>{actLoadingMore ? 'Loading...' : 'Load More'}</Text>
+                  </TouchableOpacity>
+                ) : null}
               </ScrollView>
             )}
           </View>

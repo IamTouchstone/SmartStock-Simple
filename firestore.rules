@@ -1,0 +1,113 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserProfile() {
+      return isSignedIn() && exists(userDocPath());
+    }
+
+    function userProfile() {
+      return get(userDocPath()).data;
+    }
+
+    function userOrgId() {
+      return hasUserProfile() ? userProfile().org_id : '';
+    }
+
+    function isSameOrg(orgId) {
+      return hasUserProfile()
+        && orgId is string
+        && orgId.size() > 0
+        && userOrgId() == orgId;
+    }
+
+    function isOwnerOrAdmin() {
+      return hasUserProfile()
+        && (userProfile().role == 'Owner' || userProfile().role == 'Admin');
+    }
+
+    // User profiles:
+    // - Users can read/create/update their own profile (without escalating role or changing org_id).
+    // - Owners/Admins can read same-org users and create/update Staff profiles in their own org.
+    match /users/{userId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == userId
+        || (resource != null && isSameOrg(resource.data.org_id))
+      );
+
+      allow create: if isSignedIn() && (
+        (
+          request.auth.uid == userId
+          && request.resource.data.org_id is string
+          && request.resource.data.org_id.size() > 0
+        )
+        || (
+          isOwnerOrAdmin()
+          && isSameOrg(request.resource.data.org_id)
+          && request.resource.data.role == 'Staff'
+        )
+      );
+
+      allow update: if isSignedIn() && (
+        (
+          request.auth.uid == userId
+          && (!('org_id' in resource.data) || request.resource.data.org_id == resource.data.org_id)
+          && (!('role' in resource.data) || request.resource.data.role == resource.data.role)
+        )
+        || (
+          isOwnerOrAdmin()
+          && resource != null
+          && isSameOrg(resource.data.org_id)
+          && request.resource.data.org_id == resource.data.org_id
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // Organization company settings & scanned contacts
+    match /company_settings/{orgId} {
+      allow read: if isSameOrg(orgId);
+      allow create, update: if isSameOrg(orgId)
+        && (!('org_id' in request.resource.data) || request.resource.data.org_id == orgId);
+      allow delete: if false;
+    }
+
+    // External ERP integrations config (docId: <orgId>_<adapterId>)
+    match /integrations/{docId} {
+      allow read: if hasUserProfile() && (
+        docId.matches('^' + userOrgId() + '_.*')
+        || (resource != null && isSameOrg(resource.data.org_id))
+      );
+      allow create: if isSameOrg(request.resource.data.org_id);
+      allow update: if resource != null
+        && isSameOrg(resource.data.org_id)
+        && isSameOrg(request.resource.data.org_id);
+      allow delete: if false;
+    }
+
+    // Shelf display placement history
+    match /shelf_history/{docId} {
+      allow read: if resource != null && isSameOrg(resource.data.org_id);
+      allow create: if isSameOrg(request.resource.data.org_id);
+      allow update: if resource != null
+        && isSameOrg(resource.data.org_id)
+        && isSameOrg(request.resource.data.org_id);
+      allow delete: if false;
+    }
+
+    // All backend-managed collections (products, inventory, sales, lpos, product_history,
+    // activity_logs, supplies, receipts, file_shares, notifications, agent_conversations,
+    // agent_memories, smart_ids, market_checklist) are accessed via Admin SDK only.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

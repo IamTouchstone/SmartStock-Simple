@@ -1371,24 +1371,111 @@ async function blobToDataUri(blob: Blob): Promise<string> {
   });
 }
 
-async function uploadBlobToCloudinary(blob: Blob, folder: string, publicId: string): Promise<string> {
+async function uploadBlobWithMetaToCloudinary(
+  blob: Blob,
+  folder: string,
+  publicId: string,
+  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product'
+): Promise<{ secureUrl: string; publicId: string }> {
   const dataUri = await blobToDataUri(blob);
-  const up = await fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD_NAME}/auto/upload`, {
+
+  let cloudName = CLOUDINARY_CLOUD_NAME;
+  let uploadBody: Record<string, any> = {
+    file: dataUri,
+    upload_preset: CLOUDINARY_PRESET,
+    folder,
+    public_id: publicId,
+    resource_type: 'auto',
+  };
+
+  try {
+    const { token } = await getAuthSession();
+    if (token) {
+      const signRes = await fetch(`${BACKEND_URL}/api/uploads/sign`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ uploadType }),
+      });
+      const signData = await signRes.json().catch(() => ({}));
+      if (signRes.ok && signData?.signed && signData?.signature && signData?.apiKey) {
+        cloudName = signData.cloudName || CLOUDINARY_CLOUD_NAME;
+        uploadBody = {
+          file: dataUri,
+          api_key: signData.apiKey,
+          timestamp: signData.timestamp,
+          signature: signData.signature,
+          folder: signData.folder,
+          public_id: signData.publicId,
+          allowed_formats: Array.isArray(signData.allowedFormats) ? signData.allowedFormats.join(',') : undefined,
+        };
+      } else if (signRes.ok && signData?.folder) {
+        cloudName = signData.cloudName || CLOUDINARY_CLOUD_NAME;
+        uploadBody.folder = signData.folder;
+        uploadBody.public_id = signData.publicId || publicId;
+        if (signData.uploadPreset) uploadBody.upload_preset = signData.uploadPreset;
+      }
+    }
+  } catch {
+    // Fallback to default unsigned preset if sign endpoint is unreachable
+  }
+
+  const up = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      file: dataUri,
-      upload_preset: CLOUDINARY_PRESET,
-      folder,
-      public_id: publicId,
-      resource_type: 'auto',
-    }),
+    body: JSON.stringify(uploadBody),
   });
   const upData = await up.json().catch(() => ({}));
   if (!up.ok || !upData?.secure_url) {
     throw new Error(upData?.error?.message || 'Upload failed. Check preset smartstock_share is Unsigned.');
   }
-  return String(upData.secure_url);
+  return {
+    secureUrl: String(upData.secure_url),
+    publicId: String(upData.public_id || uploadBody.public_id || publicId),
+  };
+}
+
+async function uploadBlobToCloudinary(
+  blob: Blob,
+  folder: string,
+  publicId: string,
+  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product'
+): Promise<string> {
+  const res = await uploadBlobWithMetaToCloudinary(blob, folder, publicId, uploadType);
+  return res.secureUrl;
+}
+
+export async function uploadAttachmentFileToCloudinary(
+  orgId: string,
+  fileUri: string,
+  fileName: string,
+  mimeType: string
+): Promise<{ attachmentUrl: string; attachmentPublicId?: string; attachmentName: string; attachmentType: string; attachmentSize: number }> {
+  const cleanName = cleanShareFileName(fileName || 'attachment');
+  const response = await fetch(fileUri);
+  const blob = await response.blob();
+  const size = Number(blob?.size) || 0;
+  if (size <= 0) {
+    throw new Error('Selected attachment file is empty.');
+  }
+  if (size > 10 * 1024 * 1024) {
+    throw new Error('File too large. Maximum size is 10MB.');
+  }
+  const uploaded = await uploadBlobWithMetaToCloudinary(
+    blob,
+    `smartstock/documents/${orgId}`,
+    `doc_${Date.now()}_${cleanName.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
+    'document'
+  );
+  return {
+    attachmentUrl: uploaded.secureUrl,
+    attachmentPublicId: uploaded.publicId,
+    attachmentName: cleanName,
+    attachmentType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+    attachmentSize: size,
+  };
 }
 
 export async function sendFileShare(input: SendFileShareInput): Promise<{

@@ -286,12 +286,24 @@ test('Authentication, org isolation, branch isolation, idempotency, and atomic t
     assert.equal(sale2.data.deduped, true);
     assert.equal(store.inventory.get('ORG-ALPHA_MILO-1234_Main_Warehouse').quantity, 17);
 
-    // 7. Idempotent product add (multi-photo preserved)
+    // 7. Missing approved_by_name rejected -> 400 APPROVAL_NAME_REQUIRED
+    const addNoApproval = await callRoute(server, 'POST', '/api/inventory/add', {
+      name: 'Peak Milk 400g',
+      price: 3200,
+      quantity: 12,
+      org_id: 'ORG-ALPHA',
+      clientId: 'add-no-approval',
+    }, 'token-owner-a');
+    assert.equal(addNoApproval.status, 400);
+    assert.equal(addNoApproval.data.error, 'APPROVAL_NAME_REQUIRED');
+
+    // 8. Idempotent product add (multi-photo preserved)
     const add1 = await callRoute(server, 'POST', '/api/inventory/add', {
       name: 'Peak Milk 400g',
       price: 3200,
       quantity: 12,
       org_id: 'ORG-ALPHA',
+      approved_by_name: 'Alice Owner',
       images: ['file:///front.jpg', 'file:///expiry.jpg'],
       clientId: 'add-c-1',
     }, 'token-owner-a');
@@ -305,27 +317,29 @@ test('Authentication, org isolation, branch isolation, idempotency, and atomic t
       price: 3200,
       quantity: 12,
       org_id: 'ORG-ALPHA',
+      approved_by_name: 'Alice Owner',
       clientId: 'add-c-1',
     }, 'token-owner-a');
     assert.equal(addDup.status, 200);
     assert.equal(addDup.data.deduped, true);
 
-    // 8. PO ownership check + idempotency
-    const foreignPo = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-beta-1', org_id: 'ORG-ALPHA', clientId: 'po-c-1' }, 'token-owner-a');
+    // 9. PO ownership check + idempotency
+    const foreignPo = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-beta-1', org_id: 'ORG-ALPHA', approved_by_name: 'Alice Owner', clientId: 'po-c-1' }, 'token-owner-a');
     assert.equal(foreignPo.status, 403);
     assert.equal(foreignPo.data.error, 'NOT_YOUR_PO');
 
-    const ownPo = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-alpha-1', org_id: 'ORG-ALPHA', clientId: 'po-c-2' }, 'token-owner-a');
+    const ownPo = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-alpha-1', org_id: 'ORG-ALPHA', approved_by_name: 'Alice Owner', clientId: 'po-c-2' }, 'token-owner-a');
     assert.equal(ownPo.status, 200);
     assert.equal(store.inventory.get('ORG-ALPHA_MILO-1234_Main_Warehouse').quantity, 32);
-    const ownPoRetry = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-alpha-1', org_id: 'ORG-ALPHA', clientId: 'po-c-2' }, 'token-owner-a');
+    const ownPoRetry = await callRoute(server, 'POST', '/api/inventory/approve-po', { poId: 'po-alpha-1', org_id: 'ORG-ALPHA', approved_by_name: 'Alice Owner', clientId: 'po-c-2' }, 'token-owner-a');
     assert.equal(ownPoRetry.status, 200);
     assert.equal(ownPoRetry.data.deduped, true);
     assert.equal(store.inventory.get('ORG-ALPHA_MILO-1234_Main_Warehouse').quantity, 32);
 
-    // 9. Supply receive validation + supplier cannot receive own supply
+    // 10. Supply receive validation + supplier cannot receive own supply
     const selfReceive = await callRoute(server, 'POST', '/api/supply/receive', {
       supplyId: 'sup-1',
+      approved_by_name: 'Bob Owner',
       receivedItems: [{ sku: 'MILO-1234', qtySupplied: 10, qtyReceived: 10, qtyDamaged: 0, qtyShort: 0 }],
     }, 'token-owner-b');
     assert.equal(selfReceive.status, 403);
@@ -333,6 +347,7 @@ test('Authentication, org isolation, branch isolation, idempotency, and atomic t
 
     const mismatchReceive = await callRoute(server, 'POST', '/api/supply/receive', {
       supplyId: 'sup-1',
+      approved_by_name: 'Alice Owner',
       receivedItems: [{ sku: 'MILO-1234', qtySupplied: 10, qtyReceived: 7, qtyDamaged: 1, qtyShort: 0 }],
     }, 'token-owner-a');
     assert.equal(mismatchReceive.status, 400);
@@ -340,6 +355,7 @@ test('Authentication, org isolation, branch isolation, idempotency, and atomic t
     const validReceive = await callRoute(server, 'POST', '/api/supply/receive', {
       supplyId: 'sup-1',
       clientId: 'rcv-1',
+      approved_by_name: 'Alice Owner',
       receivedItems: [{ sku: 'MILO-1234', qtySupplied: 10, qtyReceived: 9, qtyDamaged: 1, qtyShort: 0 }],
     }, 'token-owner-a');
     assert.equal(validReceive.status, 200);
