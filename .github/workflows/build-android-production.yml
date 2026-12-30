@@ -1,0 +1,130 @@
+name: Build SmartStock Production APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-android-production:
+    name: Build Android Production APK (v1.2.1)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout current branch
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Verify EXPO_TOKEN secret is configured
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::Missing required GitHub Actions secret: EXPO_TOKEN. Add EXPO_TOKEN in Repository Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            exit 1
+          fi
+          echo "EXPO_TOKEN is configured (value hidden)."
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Install EAS CLI
+        run: npm install -g eas-cli
+
+      - name: Build production Android APK with EAS local
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EAS_LOCAL_BUILD_SKIP_CLEANUP: '1'
+        run: |
+          eas --version
+          npx --yes eas-cli build --platform android --profile production --local --non-interactive --output ./SmartStock-1.2.1.apk
+
+      - name: Verify APK metadata, size, ABIs, and signing certificate
+        run: |
+          set -euo pipefail
+          APK_PATH="./SmartStock-1.2.1.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          # 1. Size check (under 100 MB = 100,000,000 bytes)
+          SIZE_BYTES=$(stat -c%s "$APK_PATH")
+          SIZE_MB=$(awk "BEGIN {printf \"%.2f\", $SIZE_BYTES / 1000000}")
+          SIZE_MIB=$(awk "BEGIN {printf \"%.2f\", $SIZE_BYTES / 1048576}")
+          echo "APK size: ${SIZE_BYTES} bytes (${SIZE_MB} MB / ${SIZE_MIB} MiB)"
+          if [ "$SIZE_BYTES" -ge 100000000 ]; then
+            echo "::error::APK size (${SIZE_MB} MB) exceeds 100 MB limit."
+            exit 1
+          fi
+
+          # 2. ABI check: only arm64-v8a and armeabi-v7a allowed
+          ABIS=$(unzip -Z1 "$APK_PATH" | grep '^lib/' | cut -d/ -f2 | sort -u | tr '\n' ' ' | xargs)
+          echo "ABI folders in APK: $ABIS"
+          for abi in $ABIS; do
+            if [ "$abi" != "arm64-v8a" ] && [ "$abi" != "armeabi-v7a" ]; then
+              echo "::error::Unexpected ABI folder found: $abi (only arm64-v8a and armeabi-v7a are allowed)"
+              exit 1
+            fi
+          done
+
+          # 3. Package name, versionName, versionCode via aapt2
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS_DIR" ] && [ -x "$BUILD_TOOLS_DIR/aapt2" ]; then
+            BADGING=$("$BUILD_TOOLS_DIR/aapt2" dump badging "$APK_PATH" | head -n 1)
+            echo "APK badging: $BADGING"
+            echo "$BADGING" | grep -q "name='com.smartstock.app'" || { echo "::error::Package name is not com.smartstock.app"; exit 1; }
+            echo "$BADGING" | grep -q "versionCode='19'" || { echo "::error::versionCode is not 19"; exit 1; }
+            echo "$BADGING" | grep -q "versionName='1.2.1'" || { echo "::error::versionName is not 1.2.1"; exit 1; }
+          else
+            echo "::error::aapt2 not found under ANDROID_HOME/build-tools"
+            exit 1
+          fi
+
+          # 4. Signing certificate SHA-256 fingerprint (no secrets)
+          if [ -x "$BUILD_TOOLS_DIR/apksigner" ]; then
+            echo "=== Signing Certificate (apksigner) ==="
+            "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$APK_PATH"
+          else
+            echo "=== Signing Certificate (keytool) ==="
+            keytool -printcert -jarfile "$APK_PATH"
+          fi
+
+      - name: Upload SmartStock-1.2.1.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SmartStock-1.2.1-apk
+          path: ./SmartStock-1.2.1.apk
+          retention-days: 7
+
+      - name: Collect EAS and Gradle failure logs (without secrets)
+        if: failure()
+        run: |
+          mkdir -p ./eas-failure-logs
+          find /tmp -maxdepth 4 -type f \( -name "*.log" -o -name "*.txt" \) 2>/dev/null | while read -r f; do
+            case "$f" in
+              *eas*|*gradle*|*expo*|*npm*)
+                cp "$f" ./eas-failure-logs/ 2>/dev/null || true
+                ;;
+            esac
+          done
+          find ~/.npm/_logs -maxdepth 2 -type f -name "*.log" -exec cp {} ./eas-failure-logs/ \; 2>/dev/null || true
+          find /tmp/eas-build-local-nodejs -maxdepth 5 -type f -name "*.log" -exec cp {} ./eas-failure-logs/ \; 2>/dev/null || true
+
+      - name: Upload failure logs artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eas-build-failure-logs
+          path: ./eas-failure-logs
+          retention-days: 7
+          if-no-files-found: ignore
