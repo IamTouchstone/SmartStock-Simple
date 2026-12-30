@@ -73,6 +73,7 @@ export default function MarketplaceHubScreen() {
   const [currencySymbol, setCurrencySymbol] = useState('₦');
 
   // Shop State
+  const [activeUid, setActiveUid] = useState<string | null>(null);
   const [myStoreId, setMyStoreId] = useState<string | null>(null);
   const [shopLoading, setShopLoading] = useState(true);
   const [shopRefreshing, setShopRefreshing] = useState(false);
@@ -149,20 +150,27 @@ export default function MarketplaceHubScreen() {
         router.replace('/phone-login');
         return;
       }
+      const uid = String(user.uid || user.id || '');
+      const switchedAccount = Boolean(activeUid && uid && activeUid !== uid);
+      if (switchedAccount) {
+        setMyStoreId(null);
+        setBuyerAddress('');
+        setBuyerArea('');
+        setBuyerCity('');
+      }
+      setActiveUid(uid);
       setCurrencySymbol(user.currency_symbol || '₦');
       setIsAdmin(Boolean(user.isAdmin || String(user.role || '').toLowerCase() === 'superadmin'));
-      setBuyerName((prev) => prev || user.fullName || '');
-      setBuyerPhone((prev) => prev || user.phone || '');
-      setBuyerEmail((prev) => prev || user.email || '');
+      setBuyerName((prev) => (switchedAccount || !prev) ? (user.fullName || '') : prev);
+      setBuyerPhone((prev) => (switchedAccount || !prev) ? (user.phone || '') : prev);
+      setBuyerEmail((prev) => (switchedAccount || !prev) ? (user.email || '') : prev);
 
       const [shopRes, localCart, myStoreRes] = await Promise.all([
         fetchShopListings(),
         getLocalCart(),
         getMyStoreAndListings().catch(() => ({ store: null })),
       ]);
-      if (myStoreRes?.store?.id) {
-        setMyStoreId(myStoreRes.store.id);
-      }
+      setMyStoreId(myStoreRes?.store?.id || null);
       if (shopRes.success) {
         setListings(shopRes.listings);
         setShopOffline(Boolean(shopRes.offline));
@@ -175,7 +183,7 @@ export default function MarketplaceHubScreen() {
       setShopLoading(false);
       setShopRefreshing(false);
     }
-  }, [router]);
+  }, [router, activeUid]);
 
   const loadOrders = useCallback(async () => {
     setOrdersLoading(true);

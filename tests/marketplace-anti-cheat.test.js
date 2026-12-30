@@ -286,7 +286,7 @@ test('Marketplace Anti-Cheat & Anti-Scam Protection (14 checks)', async () => {
       buyerAddress: '10 Allen Ave',
     };
 
-    // 1. Self purchase blocked by uid, org, staff, email, phone
+    // 1. Own-store check: owner and team members blocked; different authenticated buyer succeeds
     const selfUid = await callApi(app, '/api/marketplace/orders/create', basePayload, 'tok-seller-a');
     assert.equal(selfUid.status, 403);
     assert.equal(selfUid.data.code, 'SELF_PURCHASE_NOT_ALLOWED');
@@ -299,13 +299,15 @@ test('Marketplace Anti-Cheat & Anti-Scam Protection (14 checks)', async () => {
     assert.equal(selfStaff.status, 403);
     assert.equal(selfStaff.data.code, 'SELF_PURCHASE_NOT_ALLOWED');
 
-    const selfEmail = await callApi(app, '/api/marketplace/orders/create', { ...basePayload, buyerEmail: 'alphaowner@SHOP.COM' }, 'tok-buyer-1');
-    assert.equal(selfEmail.status, 403);
-    assert.equal(selfEmail.data.code, 'SELF_PURCHASE_NOT_ALLOWED');
-
-    const selfPhone = await callApi(app, '/api/marketplace/orders/create', { ...basePayload, buyerPhone: '08011111111' }, 'tok-buyer-1');
-    assert.equal(selfPhone.status, 403);
-    assert.equal(selfPhone.data.code, 'SELF_PURCHASE_NOT_ALLOWED');
+    // Different authenticated user buying another store succeeds even if delivery contact matches
+    const diffBuyerSameContact = await callApi(app, '/api/marketplace/orders/create', {
+      ...basePayload,
+      buyerEmail: 'alphaowner@SHOP.COM',
+      buyerPhone: '08011111111',
+      idempotencyKey: 'idem-diff-buyer-ok',
+    }, 'tok-buyer-1');
+    assert.equal(diffBuyerSameContact.status, 200);
+    assert.equal(diffBuyerSameContact.data.ok, true);
 
     // 2. Frontend price tampering ignored, backend total used
     const tampered = await callApi(app, '/api/marketplace/orders/create', {
@@ -326,7 +328,7 @@ test('Marketplace Anti-Cheat & Anti-Scam Protection (14 checks)', async () => {
     assert.equal(dupIdem.status, 200);
     assert.equal(dupIdem.data.deduped, true);
     assert.equal(dupIdem.data.order.id, tampered.data.order.id);
-    assert.equal(getInitCount(), 1);
+    assert.equal(getInitCount(), 2);
 
     // 3. Unpublished and out of stock listing cannot checkout
     const unpub = await callApi(app, '/api/marketplace/orders/create', { ...basePayload, items: [{ listingId: 'list-unpub', quantity: 1 }] }, 'tok-buyer-1');

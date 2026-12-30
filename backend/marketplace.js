@@ -1595,42 +1595,45 @@ function createMarketplaceRouter({
       // STRICT ANTI-SELF-PURCHASE CHECKS (backend enforced)
       const sellerUid = String(store.ownerId || '').trim();
       const sellerOrg = String(store.org_id || '').trim().toUpperCase();
+      const buyerUid = String(user.uid || '').trim();
       const buyerOrg = String(user.org_id || '').trim().toUpperCase();
-      const buyerProfileOrg = String(user.profile?.org_id || '').trim().toUpperCase();
+      const authEmail = String(user.email || '').trim().toLowerCase();
+      const staffUids = Array.isArray(store.staffUids) ? store.staffUids.map(String) : [];
 
-      let buyerUserDocOrg = '';
+      let businessOwnerUserId = '';
       try {
-        const buyerUserSnap = await db.collection('users').doc(user.uid).get();
-        if (buyerUserSnap.exists) {
-          buyerUserDocOrg = String(buyerUserSnap.data()?.org_id || '').trim().toUpperCase();
+        if (sellerOrg) {
+          const csSnap = await db.collection('company_settings').doc(sellerOrg).get();
+          if (csSnap.exists) {
+            businessOwnerUserId = String(csSnap.data()?.ownerId || csSnap.data()?.owner_uid || csSnap.data()?.uid || '').trim();
+          }
         }
       } catch {}
 
-      let sellerOwnerEmail = String(store.ownerEmail || '').trim().toLowerCase();
-      if (!sellerOwnerEmail && sellerUid) {
-        try {
-          const sellerUserSnap = await db.collection('users').doc(sellerUid).get();
-          if (sellerUserSnap.exists) {
-            sellerOwnerEmail = String(sellerUserSnap.data()?.email || '').trim().toLowerCase();
-          }
-        } catch {}
-      }
+      const isOwner = Boolean(sellerUid && buyerUid && buyerUid === sellerUid);
+      const isTeamMember = Boolean(
+        !isOwner && (
+          staffUids.includes(buyerUid) ||
+          (sellerOrg && buyerOrg && buyerOrg === sellerOrg)
+        )
+      );
 
-      const authEmail = String(user.email || '').trim().toLowerCase();
-      const formEmail = buyerEmail.toLowerCase();
-      const sellerPhoneNorm = normalizePhone(store.whatsapp || '');
-      const buyerPhoneNorm = normalizePhone(buyerPhone);
-      const userProfilePhoneNorm = normalizePhone(user.profile?.phone || '');
-      const staffUids = Array.isArray(store.staffUids) ? store.staffUids.map(String) : [];
+      // Temporary debug logging on checkout (no tokens/secrets)
+      console.log('[Marketplace Checkout Debug]', JSON.stringify({
+        buyer_user_id: buyerUid,
+        buyer_email: authEmail,
+        store_id: store.id,
+        store_owner_user_id: sellerUid,
+        store_business_id: sellerOrg,
+        business_owner_user_id: businessOwnerUserId || sellerUid,
+        is_team_member: isTeamMember,
+      }));
 
-      const isSelfByUid = Boolean(sellerUid && user.uid === sellerUid);
-      const isSelfByOrg = Boolean(sellerOrg && (buyerOrg === sellerOrg || buyerProfileOrg === sellerOrg || buyerUserDocOrg === sellerOrg));
-      const isSelfByStaff = staffUids.includes(user.uid);
-      const isSelfByEmail = Boolean(sellerOwnerEmail && (formEmail === sellerOwnerEmail || authEmail === sellerOwnerEmail));
-      const isSelfByPhone = Boolean(sellerPhoneNorm && ((buyerPhoneNorm && buyerPhoneNorm === sellerPhoneNorm) || (userProfilePhoneNorm && userProfilePhoneNorm === sellerPhoneNorm)));
-
-      if (isSelfByUid || isSelfByOrg || isSelfByStaff || isSelfByEmail || isSelfByPhone) {
+      if (isOwner) {
         return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'You cannot purchase from your own store.');
+      }
+      if (isTeamMember) {
+        return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'Team members cannot purchase from their own business store.');
       }
 
       if (store.accountRestricted === true) {

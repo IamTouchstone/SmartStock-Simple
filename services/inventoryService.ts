@@ -247,7 +247,28 @@ const USER_KEY = 'smartstock_user_profile';
 let _sessionCache: { token: string | null; user: any | null; ts: number } | null = null;
 const SESSION_CACHE_TTL_MS = 30_000;
 
+export async function clearUserScopedCaches() {
+  try {
+    const keys = await AsyncStorage.getAllKeys();
+    const toRemove = (keys || []).filter((k) =>
+      k.startsWith('smartstock_marketplace_') ||
+      k.startsWith('marketplace_cart_v1:') ||
+      k === 'smartstock_shop_listings_cache_v1' ||
+      k.startsWith('smartstock_company_') ||
+      k.startsWith('smartstock_pending_')
+    );
+    if (toRemove.length > 0) {
+      await AsyncStorage.multiRemove(toRemove);
+    }
+  } catch {}
+}
+
 export async function saveAuthSession(token: string, user: any) {
+  const prevUid = String(_sessionCache?.user?.uid || '').trim();
+  const nextUid = String(user?.uid || '').trim();
+  if (prevUid && nextUid && prevUid !== nextUid) {
+    await clearUserScopedCaches();
+  }
   _sessionCache = { token, user, ts: Date.now() };
   try {
     if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
@@ -427,6 +448,7 @@ export async function clearAuthSession() {
     }
     await AsyncStorage.removeItem(TOKEN_KEY);
     await AsyncStorage.removeItem(USER_KEY);
+    await clearUserScopedCaches();
   } catch (e) {}
 }
 

@@ -346,6 +346,7 @@ test('SmartStock 1.2.1 UI & Offline Login Contracts: Safe-Area Sheets, 24-Step T
 
   const invSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'inventoryService.ts'), 'utf8');
   assert.ok(invSrc.includes('saveOfflineCredentialVerifier') && invSrc.includes('verifyOfflineCredentials'));
+  assert.ok(invSrc.includes('clearUserScopedCaches'), 'Account switching/logout must clear user-scoped caches');
 
   const srvApp = require('../backend/server');
   assert.equal(typeof srvApp, 'function');
