@@ -22,14 +22,55 @@ const STORE_CATEGORIES = new Set([
   'Other',
 ]);
 
-const DELIVERY_OPTIONS = new Set(['Pickup only', 'I deliver', 'Both']);
+const DELIVERY_OPTIONS = new Set([
+  'Pickup only',
+  'I deliver',
+  'Both',
+  'Seller delivery',
+  'Buyer-arranged pickup',
+]);
+
+const ALLOWED_SELLER_PAYMENT_METHODS = new Set([
+  'Direct Bank Transfer',
+  'Pay on Pickup',
+  'Pay on Delivery',
+]);
+
+const ALLOWED_FULFILMENT_OPTIONS = new Set([
+  'Pickup only',
+  'Seller delivery',
+  'Buyer-arranged pickup',
+]);
+
+const ALLOWED_REPORT_CATEGORIES = new Set([
+  'fraud',
+  'fake_payment_proof',
+  'item_not_received',
+  'wrong_item',
+  'damaged_item',
+  'abusive',
+  'other',
+]);
+
+const ALLOWED_ADMIN_REPORT_STATES = new Set([
+  'Open',
+  'Under Review',
+  'Resolved',
+  'Dismissed',
+  'Action Taken',
+]);
 
 const ORDER_TRANSITIONS = {
-  PAID: ['PREPARING'],
-  PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'],
-  READY_FOR_PICKUP: [], // Requires buyer delivery code or buyer confirm receipt
-  OUT_FOR_DELIVERY: [], // Requires buyer delivery code or buyer confirm receipt
-  DELIVERED: ['COMPLETED'],
+  AWAITING_PAYMENT: ['PAYMENT_SUBMITTED', 'CANCELLED'],
+  PAYMENT_SUBMITTED: ['PAID', 'PAYMENT_REJECTED', 'DISPUTED'],
+  PAYMENT_REJECTED: ['PAYMENT_SUBMITTED', 'CANCELLED'],
+  PAID: ['PREPARING', 'DISPUTED', 'REFUNDED'],
+  PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED', 'DISPUTED'],
+  READY_FOR_PICKUP: ['DISPUTED'], // Requires buyer delivery code or buyer Item Received
+  OUT_FOR_DELIVERY: ['DISPUTED'], // Requires buyer delivery code or buyer Item Received
+  DISPATCHED: ['DISPUTED'], // Requires buyer delivery code or buyer Item Received
+  DELIVERED: ['COMPLETED', 'DISPUTED'],
+  DISPUTED: ['COMPLETED', 'REFUNDED'],
 };
 
 const ORDER_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
@@ -61,14 +102,16 @@ function hashDeliveryCode(code, nonce) {
 
 function sanitizeOrderForSeller(order) {
   if (!order) return null;
-  const { deliveryCodeHash, deliveryCodeNonce, ...rest } = order;
+  const { deliveryCodeHash, deliveryCodeNonce, sellerBankDetails, ...rest } = order;
   const paidOrBeyond = new Set([
     'PAID',
     'PREPARING',
     'READY_FOR_PICKUP',
     'OUT_FOR_DELIVERY',
+    'DISPATCHED',
     'DELIVERED',
     'COMPLETED',
+    'DISPUTED',
     'REFUND_REQUIRED',
     'REFUNDED',
     'CHARGEBACK',
@@ -84,7 +127,7 @@ function sanitizeOrderForSeller(order) {
 function decorateOrderForBuyer(order) {
   if (!order) return null;
   const { deliveryCodeHash, deliveryCodeNonce, ...rest } = order;
-  const activeStatuses = new Set(['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY']);
+  const activeStatuses = new Set(['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED']);
   if (activeStatuses.has(order.status) && deliveryCodeNonce) {
     rest.deliveryCode = deriveDeliveryCode(order.id, deliveryCodeNonce, order.deliveryCodeVersion || 1);
   }
@@ -197,6 +240,12 @@ function sanitizePublicListingOutput(doc, { stripInternalIds = false } = {}) {
 function sanitizePublicStoreOutput(store) {
   if (!store) return null;
   const currency = normalizeCurrencyCode(store.currency || 'NGN');
+  const paymentMethods = Array.isArray(store.paymentMethods) && store.paymentMethods.length > 0
+    ? store.paymentMethods.filter((m) => ALLOWED_SELLER_PAYMENT_METHODS.has(m))
+    : ['Direct Bank Transfer', 'Pay on Pickup'];
+  const fulfilmentOptions = Array.isArray(store.fulfilmentOptions) && store.fulfilmentOptions.length > 0
+    ? store.fulfilmentOptions.filter((f) => ALLOWED_FULFILMENT_OPTIONS.has(f))
+    : [store.deliveryOption === 'I deliver' || store.deliveryOption === 'Both' ? 'Seller delivery' : 'Pickup only'];
   return {
     id: store.id,
     name: store.name,
@@ -207,12 +256,51 @@ function sanitizePublicStoreOutput(store) {
     deliveryOption: store.deliveryOption,
     deliveryFee: Number(store.deliveryFee) || 0,
     hasDeliveryFeeSet: store.deliveryFee !== undefined && store.deliveryFee !== null && Number.isFinite(Number(store.deliveryFee)),
+    freeDeliveryThreshold: store.freeDeliveryThreshold !== undefined && store.freeDeliveryThreshold !== null ? Number(store.freeDeliveryThreshold) : null,
+    dispatchTime: String(store.dispatchTime || ''),
+    returnPolicy: String(store.returnPolicy || ''),
+    minimumOrder: store.minimumOrder !== undefined && store.minimumOrder !== null ? Number(store.minimumOrder) : null,
+    paymentMethods,
+    fulfilmentOptions,
     currency,
     settlementCurrency: normalizeCurrencyCode(store.settlementCurrency || currency),
     logoUrl: store.logoUrl || null,
     isSuspended: Boolean(store.isSuspended),
-    paymentSetupComplete: Boolean(store.paymentSetupComplete && store.paystackSubaccountCode),
+    accountRestricted: Boolean(store.accountRestricted),
+    paymentSetupComplete: Boolean(store.paymentSetupComplete && (store.paystackSubaccountCode || store.payoutAccountNumber)),
+    verifiedStore: Boolean(store.verifiedStore || (store.paymentSetupComplete && (store.paystackSubaccountCode || store.payoutAccountNumber))),
+    completedOrders: Number(store.completedOrders) || 0,
+    ratingAverage: Number(store.ratingAverage) || 0,
+    ratingCount: Number(store.ratingCount) || 0,
+    memberSince: store.createdAt || null,
+    scamAlertConfirmed: Boolean(store.scamAlertConfirmed),
+    scamAlertNote: store.scamAlertConfirmed ? String(store.scamAlertNote || 'Confirmed Fraud Alert') : '',
   };
+}
+
+function sanitizeStoreForOwner(store) {
+  if (!store) return null;
+  const { payoutAccountNumber, ...safe } = store;
+  return safe;
+}
+
+async function isAdminUser(db, user) {
+  if (!user) return false;
+  if (user.isAdmin === true || user.admin === true) return true;
+  const envAdmins = String(process.env.ADMIN_UIDS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (envAdmins.includes(user.uid)) return true;
+  if (String(user.role || '').trim().toLowerCase() === 'superadmin') return true;
+  try {
+    if (db && user.uid) {
+      const aSnap = await db.collection('admins').doc(user.uid).get();
+      if (aSnap.exists && aSnap.data()?.active !== false) return true;
+      const uSnap = await db.collection('users').doc(user.uid).get();
+      if (uSnap.exists && (uSnap.data()?.isAdmin === true || String(uSnap.data()?.role || '').toLowerCase() === 'superadmin')) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
 }
 
 function validateListingImageUrls(rawUrls, fallbackSingleUrl) {
@@ -522,7 +610,20 @@ function createMarketplaceRouter({
             storeDeliveryOption: st?.deliveryOption || 'Pickup only',
             storeDeliveryFee: st?.deliveryFee || 0,
             hasDeliveryFeeSet: Boolean(st?.hasDeliveryFeeSet),
+            storeFreeDeliveryThreshold: st?.freeDeliveryThreshold ?? null,
+            storeDispatchTime: st?.dispatchTime || '',
+            storeReturnPolicy: st?.returnPolicy || '',
+            storeMinimumOrder: st?.minimumOrder ?? null,
+            storePaymentMethods: st?.paymentMethods || ['Direct Bank Transfer', 'Pay on Pickup'],
+            storeFulfilmentOptions: st?.fulfilmentOptions || ['Pickup only'],
             storePaymentEnabled: Boolean(st?.paymentSetupComplete),
+            storeVerified: Boolean(st?.verifiedStore),
+            storeCompletedOrders: Number(st?.completedOrders) || 0,
+            storeRatingAverage: Number(st?.ratingAverage) || 0,
+            storeRatingCount: Number(st?.ratingCount) || 0,
+            storeMemberSince: st?.memberSince || null,
+            storeScamAlertConfirmed: Boolean(st?.scamAlertConfirmed),
+            storeScamAlertNote: st?.scamAlertNote || '',
             storeLogoUrl: st?.logoUrl || null,
           };
         })
@@ -574,7 +675,7 @@ function createMarketplaceRouter({
       if (!storeSnap.exists) {
         return res.json({ ok: true, success: true, store: null, listings: [] });
       }
-      const store = { id: storeSnap.id, ...storeSnap.data() };
+      const store = sanitizeStoreForOwner({ id: storeSnap.id, ...storeSnap.data() });
       const listSnap = await db.collection('listings').where('storeId', '==', store.id).limit(300).get();
       const listings = listSnap.docs
         .map((d) => sanitizePublicListingOutput({ id: d.id, ...d.data() }))
@@ -628,6 +729,25 @@ function createMarketplaceRouter({
         if (snap.exists && !canAccessStoreOrListing(user, existing)) {
           throw new Error('WRONG_ORG');
         }
+        const rawPaymentMethods = Array.isArray(b.paymentMethods)
+          ? b.paymentMethods.map((x) => String(x || '').trim()).filter((x) => ALLOWED_SELLER_PAYMENT_METHODS.has(x))
+          : (Array.isArray(existing.paymentMethods) ? existing.paymentMethods : ['Direct Bank Transfer', 'Pay on Pickup']);
+        const rawFulfilment = Array.isArray(b.fulfilmentOptions)
+          ? b.fulfilmentOptions.map((x) => String(x || '').trim()).filter((x) => ALLOWED_FULFILMENT_OPTIONS.has(x))
+          : (Array.isArray(existing.fulfilmentOptions) ? existing.fulfilmentOptions : undefined);
+        const freeDeliveryThreshold = b.freeDeliveryThreshold !== undefined && b.freeDeliveryThreshold !== null && String(b.freeDeliveryThreshold).trim() !== ''
+          ? round2(Math.max(0, Number(b.freeDeliveryThreshold) || 0))
+          : (b.freeDeliveryThreshold === null ? null : (existing.freeDeliveryThreshold ?? null));
+        const minimumOrder = b.minimumOrder !== undefined && b.minimumOrder !== null && String(b.minimumOrder).trim() !== ''
+          ? round2(Math.max(0, Number(b.minimumOrder) || 0))
+          : (b.minimumOrder === null ? null : (existing.minimumOrder ?? null));
+        const dispatchTime = b.dispatchTime !== undefined
+          ? String(b.dispatchTime || '').trim().slice(0, 100)
+          : String(existing.dispatchTime || '');
+        const returnPolicy = b.returnPolicy !== undefined
+          ? String(b.returnPolicy || '').trim().slice(0, 300)
+          : String(existing.returnPolicy || '');
+
         const nextStore = {
           id: storeKey,
           ownerId: existing.ownerId || user.uid,
@@ -643,6 +763,12 @@ function createMarketplaceRouter({
           deliveryOption,
           currency: normalizeCurrencyCode(b.currency || existing.currency || 'NGN'),
           ...(deliveryFee !== undefined ? { deliveryFee } : (existing.deliveryFee !== undefined ? { deliveryFee: existing.deliveryFee } : {})),
+          paymentMethods: rawPaymentMethods.length > 0 ? rawPaymentMethods : ['Direct Bank Transfer', 'Pay on Pickup'],
+          ...(rawFulfilment ? { fulfilmentOptions: rawFulfilment } : {}),
+          freeDeliveryThreshold,
+          minimumOrder,
+          dispatchTime,
+          returnPolicy,
           logoUrl: rawLogo !== null ? logoUrl : (existing.logoUrl && !isQrImageUri(existing.logoUrl) ? existing.logoUrl : null),
           createdAt: existing.createdAt || now,
           updatedAt: now,
@@ -662,7 +788,7 @@ function createMarketplaceRouter({
         visibility: 'org',
       });
 
-      return res.json({ ok: true, success: true, store });
+      return res.json({ ok: true, success: true, store: sanitizeStoreForOwner(store) });
     } catch (e) {
       if (e?.statusCode) return sendErr(res, e.statusCode, e.code || 'VALIDATION_ERROR', e.message);
       return handleRouteError(res, e, 'STORE_SAVE_FAILED');
@@ -712,79 +838,97 @@ function createMarketplaceRouter({
       }
 
       const settlementCurrency = normalizeCurrencyCode(b.settlementCurrency || b.currency || store.currency || 'NGN');
-      if (!isPaystackCurrencySupported(settlementCurrency)) {
-        return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online payout via Paystack is not supported for ${settlementCurrency} yet.`);
-      }
       const settlementCountry = String(b.country || PAYSTACK_COUNTRIES[settlementCurrency]?.code || 'NG').trim().toUpperCase();
       const bankCode = String(b.bankCode || '').trim();
       const bankName = String(b.bankName || '').trim();
       const accountNumber = String(b.accountNumber || '').replace(/\s+/g, '');
       const accountNameInput = String(b.accountName || '').trim();
+      const providerType = String(b.providerType || 'bank').trim().toLowerCase() === 'wallet' ? 'wallet' : 'bank';
+      const wantsPaystackSubaccount = String(b.mode || '').trim().toLowerCase() !== 'direct'
+        && Boolean(bankCode)
+        && isPaystackCurrencySupported(settlementCurrency);
 
-      if (!bankCode || !bankName) return sendErr(res, 400, 'VALIDATION_BANK_REQUIRED', 'Select a bank.');
-      if (!/^\d{6,16}$/.test(accountNumber)) return sendErr(res, 400, 'VALIDATION_ACCOUNT_NUMBER_INVALID', 'Enter a valid account number.');
+      if (!bankName || bankName.length < 2) return sendErr(res, 400, 'VALIDATION_BANK_REQUIRED', 'Enter or select a bank / wallet provider.');
+      if (!/^\d{6,16}$/.test(accountNumber)) return sendErr(res, 400, 'VALIDATION_ACCOUNT_NUMBER_INVALID', 'Account number must be 6 to 16 digits.');
 
-      const commissionPercent = getCommissionPercent();
-      if (commissionPercent === null) {
-        return sendErr(res, 503, 'PAYMENT_NOT_CONFIGURED', 'MARKETPLACE_COMMISSION_PERCENT is not configured on the server.');
-      }
-
-      // 1. Verify bank account via Paystack bank resolve (when supported)
-      const resolved = await callPaystack(
-        'GET',
-        `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`
-      );
-      const verifiedAccountName = String(resolved?.data?.account_name || accountNameInput || '').trim();
-      if (!verifiedAccountName) {
-        return sendErr(res, 400, 'BANK_RESOLVE_FAILED', 'Could not verify bank account name.');
-      }
-
-      // 2. LIVE PAYSTACK SUBACCOUNT CALL (creates or updates real Paystack subaccount when live keys are configured)
       let subaccountCode = String(store.paystackSubaccountCode || '').trim();
-      if (subaccountCode) {
-        await callPaystack('PUT', `/subaccount/${encodeURIComponent(subaccountCode)}`, {
-          business_name: store.name,
-          settlement_bank: bankCode,
-          account_number: accountNumber,
-          percentage_charge: commissionPercent,
-        });
+      let verifiedAccountName = accountNameInput;
+      let commissionPercent = getCommissionPercent() ?? 0;
+      let paymentNameMismatch = false;
+      let payoutMode = 'direct_transfer';
+
+      if (wantsPaystackSubaccount) {
+        if (!isPaystackCurrencySupported(settlementCurrency)) {
+          return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online payout via Paystack is not supported for ${settlementCurrency} yet.`);
+        }
+        const cfgCommission = getCommissionPercent();
+        if (cfgCommission === null) {
+          return sendErr(res, 503, 'PAYMENT_NOT_CONFIGURED', 'MARKETPLACE_COMMISSION_PERCENT is not configured on the server.');
+        }
+        commissionPercent = cfgCommission;
+
+        // 1. Verify bank account via Paystack bank resolve
+        const resolved = await callPaystack(
+          'GET',
+          `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`
+        );
+        verifiedAccountName = String(resolved?.data?.account_name || accountNameInput || '').trim();
+        if (!verifiedAccountName) {
+          return sendErr(res, 400, 'BANK_RESOLVE_FAILED', 'Could not verify bank account name.');
+        }
+
+        // 2. LIVE PAYSTACK SUBACCOUNT CALL
+        if (subaccountCode) {
+          await callPaystack('PUT', `/subaccount/${encodeURIComponent(subaccountCode)}`, {
+            business_name: store.name,
+            settlement_bank: bankCode,
+            account_number: accountNumber,
+            percentage_charge: commissionPercent,
+          });
+        } else {
+          const createdSub = await callPaystack('POST', '/subaccount', {
+            business_name: store.name,
+            settlement_bank: bankCode,
+            account_number: accountNumber,
+            percentage_charge: commissionPercent,
+            ...(store.ownerEmail || user.email ? { primary_contact_email: store.ownerEmail || user.email } : {}),
+          });
+          subaccountCode = String(createdSub?.data?.subaccount_code || '').trim();
+        }
+
+        if (!subaccountCode) {
+          return sendErr(res, 502, 'PAYSTACK_SUBACCOUNT_FAILED', 'Paystack did not return a subaccount code.');
+        }
+
+        const normalizeTokens = (s) =>
+          String(s || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter((t) => t.length >= 3);
+        const acctTokens = new Set(normalizeTokens(verifiedAccountName));
+        const refTokens = [
+          ...normalizeTokens(store.name),
+          ...normalizeTokens(user.profile?.fullName || ''),
+        ];
+        paymentNameMismatch = !refTokens.some((t) => acctTokens.has(t));
+        payoutMode = 'paystack_and_direct';
       } else {
-        const createdSub = await callPaystack('POST', '/subaccount', {
-          business_name: store.name,
-          settlement_bank: bankCode,
-          account_number: accountNumber,
-          percentage_charge: commissionPercent,
-          ...(store.ownerEmail || user.email ? { primary_contact_email: store.ownerEmail || user.email } : {}),
-        });
-        subaccountCode = String(createdSub?.data?.subaccount_code || '').trim();
+        if (!verifiedAccountName || verifiedAccountName.length < 2) {
+          return sendErr(res, 400, 'VALIDATION_ACCOUNT_NAME_REQUIRED', 'Account name is required.');
+        }
       }
-
-      if (!subaccountCode) {
-        return sendErr(res, 502, 'PAYSTACK_SUBACCOUNT_FAILED', 'Paystack did not return a subaccount code.');
-      }
-
-      // Compare Paystack verified account name against store name or owner full name
-      const normalizeTokens = (s) =>
-        String(s || '')
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, ' ')
-          .split(/\s+/)
-          .filter((t) => t.length >= 3);
-      const acctTokens = new Set(normalizeTokens(verifiedAccountName));
-      const refTokens = [
-        ...normalizeTokens(store.name),
-        ...normalizeTokens(user.profile?.fullName || ''),
-      ];
-      const hasNameMatch = refTokens.some((t) => acctTokens.has(t));
-      const paymentNameMismatch = !hasNameMatch;
 
       const now = new Date().toISOString();
       const paymentPatch = {
-        paystackSubaccountCode: subaccountCode,
+        ...(subaccountCode ? { paystackSubaccountCode: subaccountCode } : {}),
         settlementCurrency,
         settlementCountry,
+        providerType,
+        payoutMode,
         bankName,
         bankCode,
+        payoutAccountNumber: accountNumber,
         accountLast4: accountNumber.slice(-4),
         accountName: verifiedAccountName,
         paymentSetupComplete: true,
@@ -792,7 +936,6 @@ function createMarketplaceRouter({
         commissionPercent,
         updatedAt: now,
       };
-      // Note: full account number is sent directly to Paystack and NEVER stored in Firestore or frontend cache
       await storeRef.set(paymentPatch, { merge: true });
 
       await recordActivity(db, user, {
@@ -809,13 +952,61 @@ function createMarketplaceRouter({
       return res.json({
         ok: true,
         success: true,
-        store: { ...store, ...paymentPatch },
+        store: sanitizeStoreForOwner({ ...store, ...paymentPatch }),
       });
     } catch (e) {
       if (e?.code === 'PAYMENT_NOT_CONFIGURED' || e?.code === 'PAYSTACK_ERROR') {
         return sendErr(res, e.statusCode || 400, e.code, e.message);
       }
       return handleRouteError(res, e, 'PAYMENT_SETUP_FAILED');
+    }
+  });
+
+  // Delete Seller Payment Setup
+  router.post('/store/payment-delete', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const storeKey = getStoreKeyForUser(user);
+      const storeRef = db.collection('stores').doc(storeKey);
+      const storeSnap = await storeRef.get();
+      if (!storeSnap.exists) return sendErr(res, 404, 'NO_STORE', 'Store not found.');
+      const store = { id: storeSnap.id, ...storeSnap.data() };
+      if (!canAccessStoreOrListing(user, store)) return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+
+      const now = new Date().toISOString();
+      const clearPatch = {
+        bankName: '',
+        bankCode: '',
+        accountLast4: '',
+        accountName: '',
+        payoutAccountNumber: '',
+        paystackSubaccountCode: '',
+        payoutMode: '',
+        paymentSetupComplete: false,
+        updatedAt: now,
+      };
+      await storeRef.set(clearPatch, { merge: true });
+
+      await recordActivity(db, user, {
+        orgId: store.org_id || store.id,
+        module: 'Marketplace',
+        action: 'PAYMENT_SETUP_DELETED',
+        entityType: 'store',
+        entityId: store.id,
+        entityTitle: store.name,
+        summary: 'Removed seller payout account',
+        visibility: 'org',
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        store: sanitizeStoreForOwner({ ...store, ...clearPatch }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'PAYMENT_DELETE_FAILED');
     }
   });
 
@@ -1286,14 +1477,39 @@ function createMarketplaceRouter({
       const buyerName = String(b.buyerName || '').trim();
       const buyerPhone = String(b.buyerPhone || '').trim();
       const buyerEmail = String(b.buyerEmail || '').trim();
-      const deliveryOption = b.deliveryOption === 'Delivery' ? 'Delivery' : (b.deliveryOption === 'Pickup' ? 'Pickup' : '');
+      const rawDelivery = String(b.deliveryOption || '').trim();
+      const deliveryOption = rawDelivery === 'Delivery'
+        ? 'Delivery'
+        : rawDelivery === 'Buyer-arranged pickup'
+        ? 'Buyer-arranged pickup'
+        : rawDelivery === 'Pickup'
+        ? 'Pickup'
+        : '';
+      const rawPaymentMethod = String(b.paymentMethod || 'PAYSTACK').trim().toUpperCase();
+      const paymentMethod = rawPaymentMethod === 'DIRECT BANK TRANSFER'
+        ? 'DIRECT_BANK_TRANSFER'
+        : rawPaymentMethod === 'PAY ON PICKUP'
+        ? 'PAY_ON_PICKUP'
+        : rawPaymentMethod === 'PAY ON DELIVERY'
+        ? 'PAY_ON_DELIVERY'
+        : rawPaymentMethod === 'PROTECTED PAYMENT' || rawPaymentMethod === 'PROTECTED_PAYMENT'
+        ? 'PROTECTED_PAYMENT'
+        : rawPaymentMethod;
       const buyerAddress = String(b.buyerAddress || '').trim();
       const buyerArea = String(b.buyerArea || '').trim();
       const buyerCity = String(b.buyerCity || '').trim();
 
+      if (paymentMethod === 'PROTECTED_PAYMENT') {
+        return sendErr(res, 400, 'PROTECTED_PAYMENT_COMING_SOON', 'Protected Payment (Escrow) is coming soon. Please choose Direct Bank Transfer, Pay on Pickup, or Pay on Delivery.');
+      }
+      if (!['PAYSTACK', 'DIRECT_BANK_TRANSFER', 'PAY_ON_PICKUP', 'PAY_ON_DELIVERY'].includes(paymentMethod)) {
+        return sendErr(res, 400, 'VALIDATION_PAYMENT_METHOD_INVALID', 'Select a valid payment method.');
+      }
       if (!buyerName) return sendErr(res, 400, 'VALIDATION_BUYER_NAME_REQUIRED', 'Full name is required.');
       if (!buyerPhone) return sendErr(res, 400, 'VALIDATION_BUYER_PHONE_REQUIRED', 'Phone number is required.');
-      if (!buyerEmail || !buyerEmail.includes('@')) return sendErr(res, 400, 'VALIDATION_BUYER_EMAIL_REQUIRED', 'Valid email is required for Paystack.');
+      if (paymentMethod === 'PAYSTACK' && (!buyerEmail || !buyerEmail.includes('@'))) {
+        return sendErr(res, 400, 'VALIDATION_BUYER_EMAIL_REQUIRED', 'Valid email is required for Paystack.');
+      }
       if (!deliveryOption) return sendErr(res, 400, 'VALIDATION_DELIVERY_OPTION_REQUIRED', 'Select Pickup or Delivery.');
       if (deliveryOption === 'Delivery' && !buyerAddress) {
         return sendErr(res, 400, 'VALIDATION_ADDRESS_REQUIRED', 'Delivery address is required.');
@@ -1417,17 +1633,30 @@ function createMarketplaceRouter({
         return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'You cannot purchase from your own store.');
       }
 
-      if (!isPaystackCurrencySupported(orderCurrency)) {
-        return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online checkout is not available for ${orderCurrency} yet.`);
+      if (store.accountRestricted === true) {
+        return sendErr(res, 403, 'STORE_RESTRICTED', 'This store is currently restricted from receiving new orders.');
       }
 
-      if (!store.paymentSetupComplete || !store.paystackSubaccountCode) {
-        return sendErr(res, 400, 'SELLER_PAYMENT_NOT_CONFIGURED', 'Seller has not enabled online payment yet.');
+      if (paymentMethod === 'PAYSTACK') {
+        if (!isPaystackCurrencySupported(orderCurrency)) {
+          return sendErr(res, 400, 'UNSUPPORTED_PAYMENT_CURRENCY', `Online checkout is not available for ${orderCurrency} yet.`);
+        }
+        if (!store.paymentSetupComplete || !store.paystackSubaccountCode) {
+          return sendErr(res, 400, 'SELLER_PAYMENT_NOT_CONFIGURED', 'Seller has not enabled online payment yet.');
+        }
+        const sellerSettlementCurrency = normalizeCurrencyCode(store.settlementCurrency || store.currency || 'NGN');
+        if (sellerSettlementCurrency !== orderCurrency) {
+          return sendErr(res, 400, 'SELLER_CURRENCY_MISMATCH', `Seller payout currency (${sellerSettlementCurrency}) does not match listing currency (${orderCurrency}).`);
+        }
+      } else if (paymentMethod === 'DIRECT_BANK_TRANSFER') {
+        if (!store.paymentSetupComplete || !store.payoutAccountNumber || !store.bankName) {
+          return sendErr(res, 400, 'SELLER_PAYMENT_NOT_CONFIGURED', 'Seller has not configured a bank/wallet account for direct transfer yet.');
+        }
       }
 
-      const sellerSettlementCurrency = normalizeCurrencyCode(store.settlementCurrency || store.currency || 'NGN');
-      if (sellerSettlementCurrency !== orderCurrency) {
-        return sendErr(res, 400, 'SELLER_CURRENCY_MISMATCH', `Seller payout currency (${sellerSettlementCurrency}) does not match listing currency (${orderCurrency}).`);
+      const subtotal = round2(resolvedItems.reduce((s, it) => s + it.lineTotal, 0));
+      if (store.minimumOrder && Number(store.minimumOrder) > 0 && subtotal < Number(store.minimumOrder)) {
+        return sendErr(res, 400, 'MINIMUM_ORDER_NOT_MET', `Minimum order for this store is ${store.minimumOrder} ${orderCurrency}.`);
       }
 
       let deliveryFee = 0;
@@ -1439,6 +1668,9 @@ function createMarketplaceRouter({
           return sendErr(res, 400, 'DELIVERY_FEE_NOT_SET', 'Seller has not set a delivery fee yet. Choose Pickup or contact seller.');
         }
         deliveryFee = round2(Math.max(0, Number(store.deliveryFee)));
+        if (store.freeDeliveryThreshold && Number(store.freeDeliveryThreshold) > 0 && subtotal >= Number(store.freeDeliveryThreshold)) {
+          deliveryFee = 0;
+        }
       }
 
       if (b.expectedDeliveryFee !== undefined && round2(Number(b.expectedDeliveryFee)) !== deliveryFee) {
@@ -1446,7 +1678,6 @@ function createMarketplaceRouter({
       }
 
       // Server-side authoritative total (ignores tampered frontend item prices/totals)
-      const subtotal = round2(resolvedItems.reduce((s, it) => s + it.lineTotal, 0));
       const total = round2(subtotal + deliveryFee);
       if (b.expectedTotal !== undefined && round2(Number(b.expectedTotal)) !== total) {
         return sendErr(res, 400, 'TOTAL_MISMATCH', 'Order total changed. Please review your cart and try again.');
@@ -1470,27 +1701,53 @@ function createMarketplaceRouter({
       } catch {}
 
       const orderId = db.collection('marketplace_orders').doc().id;
-      const reference = `MKT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const clientRef = String(b.clientReference || '').trim().slice(0, 64);
+      const reference = clientRef || `MKT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       const nowMs = Date.now();
       const now = new Date(nowMs).toISOString();
       const expiresAt = new Date(nowMs + ORDER_EXPIRY_MS).toISOString();
+      const isDirectOrManual = paymentMethod !== 'PAYSTACK';
+      const initialStatus = isDirectOrManual ? 'AWAITING_PAYMENT' : 'PENDING_PAYMENT';
+      const paymentProvider = paymentMethod === 'DIRECT_BANK_TRANSFER'
+        ? 'direct_transfer'
+        : paymentMethod === 'PAY_ON_PICKUP'
+        ? 'cash_on_pickup'
+        : paymentMethod === 'PAY_ON_DELIVERY'
+        ? 'cash_on_delivery'
+        : 'paystack';
+      const sellerBankDetails = paymentMethod === 'DIRECT_BANK_TRANSFER'
+        ? {
+            bankName: store.bankName || '',
+            accountName: store.accountName || '',
+            accountNumber: store.payoutAccountNumber || '',
+            settlementCurrency: normalizeCurrencyCode(store.settlementCurrency || orderCurrency),
+          }
+        : null;
 
       const orderDoc = {
         id: orderId,
         reference,
         ...(idempotencyKey ? { idempotencyKey: `${user.uid}:${idempotencyKey}` } : {}),
-        status: 'PENDING_PAYMENT',
+        status: initialStatus,
+        payment_method: paymentMethod,
+        payment_provider: paymentProvider,
+        provider_reference: reference,
+        escrow_status: 'NONE',
+        release_status: isDirectOrManual ? 'DIRECT_TO_SELLER' : 'PAYSTACK_SPLIT',
+        dispute_status: 'NONE',
+        ...(sellerBankDetails ? { sellerBankDetails } : {}),
         buyerId: user.uid,
         buyerOrgId: user.org_id || '',
         sellerId: store.ownerId || '',
         sellerOrgId: store.org_id || '',
         storeId: store.id,
         storeName: store.name,
+        storeWhatsapp: store.whatsapp || '',
         branch: 'Main Warehouse',
-        paystackSubaccountCode: store.paystackSubaccountCode,
-        commissionPercent,
-        commissionAmount,
-        sellerAmount,
+        paystackSubaccountCode: store.paystackSubaccountCode || '',
+        commissionPercent: isDirectOrManual ? 0 : commissionPercent,
+        commissionAmount: isDirectOrManual ? 0 : commissionAmount,
+        sellerAmount: isDirectOrManual ? total : sellerAmount,
         currency: orderCurrency,
         items: resolvedItems,
         subtotal,
@@ -1519,8 +1776,8 @@ function createMarketplaceRouter({
         orderId,
         action: 'order_created',
         oldStatus: null,
-        newStatus: 'PENDING_PAYMENT',
-        note: `total=${total},flags=${suspiciousFlags.join(',')}`,
+        newStatus: initialStatus,
+        note: `method=${paymentMethod},total=${total},flags=${suspiciousFlags.join(',')}`,
       });
       await recordActivity(db, user, {
         orgId: store.org_id || store.id,
@@ -1531,9 +1788,19 @@ function createMarketplaceRouter({
         entityType: 'order',
         entityId: orderId,
         entityTitle: reference,
-        summary: `Order ${reference} created (${total})`,
+        summary: `Order ${reference} created (${total} ${orderCurrency}) via ${paymentMethod}`,
         visibility: 'org',
       });
+
+      if (isDirectOrManual) {
+        return res.json({
+          ok: true,
+          success: true,
+          order: decorateOrderForBuyer(orderDoc),
+          authorizationUrl: '',
+          reference,
+        });
+      }
 
       const callbackUrl = String(b.callbackUrl || process.env.APP_BASE_URL || 'https://smartstock-simple-backend.vercel.app').trim();
       // LIVE PAYSTACK CHECKOUT INITIALIZATION (charges real card/bank when production keys are active)
@@ -1792,18 +2059,31 @@ function createMarketplaceRouter({
 
       // Buyer self-confirm receipt
       if (isBuyer && !deliveryCode) {
-        if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(existing.status)) {
+        if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED', 'DELIVERED'].includes(existing.status)) {
           return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order in status ${existing.status} cannot be confirmed as received yet.`);
         }
-        const nextStatus = existing.status === 'DELIVERED' ? 'COMPLETED' : 'DELIVERED';
-        await orderRef.set({ status: nextStatus, deliveryConfirmedBy: 'BUYER', deliveredAt: existing.deliveredAt || now, updatedAt: now }, { merge: true });
+        const nextStatus = existing.status === 'DELIVERED' || existing.status === 'DISPATCHED' ? 'COMPLETED' : 'DELIVERED';
+        await orderRef.set({ status: nextStatus, deliveryConfirmedBy: 'BUYER', deliveredAt: existing.deliveredAt || now, ...(nextStatus === 'COMPLETED' ? { completedAt: now } : {}), updatedAt: now }, { merge: true });
+        if (nextStatus === 'COMPLETED' && existing.storeId && existing.status !== 'COMPLETED') {
+          try {
+            const stRef = db.collection('stores').doc(existing.storeId);
+            const stSnap = await stRef.get();
+            if (stSnap.exists) {
+              await stRef.set({ completedOrders: (Number(stSnap.data()?.completedOrders) || 0) + 1 }, { merge: true });
+            }
+          } catch {}
+        }
         await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'status_changed', oldStatus: existing.status, newStatus: nextStatus, note: 'buyer_confirm' });
         return res.json({ ok: true, success: true, order: decorateOrderForBuyer({ ...existing, status: nextStatus, updatedAt: now }) });
       }
 
+      if (!isSeller) {
+        return sendErr(res, 403, 'SELLER_ONLY_ACTION', 'Only the seller can submit the buyer delivery code.');
+      }
+
       // Seller entering 6-digit buyer delivery code
-      if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(existing.status)) {
-        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order must be READY_FOR_PICKUP or OUT_FOR_DELIVERY before delivery code confirmation.`);
+      if (!['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED'].includes(existing.status)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order must be READY_FOR_PICKUP, OUT_FOR_DELIVERY, or DISPATCHED before delivery code confirmation.`);
       }
       if (existing.deliveryCodeLocked) {
         return sendErr(res, 429, 'DELIVERY_CODE_LOCKED', 'Delivery code locked after 5 failed attempts. Ask buyer to regenerate code.');
@@ -1938,8 +2218,8 @@ function createMarketplaceRouter({
 
       const now = new Date().toISOString();
       if (isBuyer && !isSeller) {
-        if (!['PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_EXPIRED'].includes(existing.status)) {
-          return sendErr(res, 400, 'BUYER_CANCEL_NOT_ALLOWED', 'Paid orders cannot be cancelled directly by buyer. Contact seller or support.');
+        if (!['AWAITING_PAYMENT', 'PAYMENT_REJECTED', 'PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_EXPIRED'].includes(existing.status)) {
+          return sendErr(res, 400, 'BUYER_CANCEL_NOT_ALLOWED', 'Paid orders cannot be cancelled directly by buyer. Contact seller or report a problem.');
         }
         await orderRef.set({ status: 'CANCELLED', cancelReason: reason || 'Cancelled by buyer', cancelledBy: user.uid, updatedAt: now }, { merge: true });
         await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'order_cancelled', oldStatus: existing.status, newStatus: 'CANCELLED', note: reason });
@@ -1947,7 +2227,21 @@ function createMarketplaceRouter({
       }
 
       // Seller cancelling an order
-      if (['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(existing.status)) {
+      if (['AWAITING_PAYMENT', 'PAYMENT_REJECTED', 'PENDING_PAYMENT'].includes(existing.status)) {
+        await orderRef.set({
+          status: 'CANCELLED',
+          cancelReason: reason || 'Cancelled by seller',
+          cancelledBy: user.uid,
+          updatedAt: now,
+        }, { merge: true });
+        await writeAuditLog(db, { actorUid: user.uid, orderId, action: 'order_cancelled', oldStatus: existing.status, newStatus: 'CANCELLED', note: reason });
+        return res.json({
+          ok: true,
+          success: true,
+          order: sanitizeOrderForSeller({ ...existing, status: 'CANCELLED', cancelReason: reason, updatedAt: now }),
+        });
+      }
+      if (['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED'].includes(existing.status)) {
         if (!reason) {
           return sendErr(res, 400, 'VALIDATION_CANCEL_REASON_REQUIRED', 'A cancellation reason is required to cancel a paid order.');
         }
@@ -2011,6 +2305,647 @@ function createMarketplaceRouter({
       return res.json({ ok: true, success: true, report });
     } catch (e) {
       return handleRouteError(res, e, 'REPORT_FAILED');
+    }
+  });
+
+  // ==================== DUAL ACKNOWLEDGEMENT, DISPUTES, RATINGS, REPORTS & ADMIN ====================
+
+  // Buyer ONLY: I Have Paid (+ optional proof photo) -> PAYMENT_SUBMITTED
+  router.post('/orders/submit-payment-proof', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const orderId = String(b.orderId || '').trim();
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      if (existing.buyerId !== user.uid) {
+        return sendErr(res, 403, 'BUYER_ONLY_ACTION', 'Only the buyer can submit payment confirmation for this order.');
+      }
+      if (!['AWAITING_PAYMENT', 'PAYMENT_REJECTED'].includes(existing.status)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Cannot submit payment proof when order is ${existing.status}.`);
+      }
+
+      let proofUrl = null;
+      if (b.proofUrl) {
+        const chk = validateCloudinaryMediaUrl(b.proofUrl, { allowPdf: false });
+        if (!chk.ok) return sendErr(res, 400, chk.code, chk.error);
+        proofUrl = chk.url;
+      }
+      const transferNote = String(b.transferNote || b.senderName || '').trim().slice(0, 200);
+      const now = new Date().toISOString();
+
+      const patch = {
+        status: 'PAYMENT_SUBMITTED',
+        paymentSubmittedAt: now,
+        paymentSubmittedBy: user.uid,
+        ...(proofUrl ? { paymentProofUrl: proofUrl } : {}),
+        ...(transferNote ? { paymentTransferNote: transferNote } : {}),
+        paymentRejectedReason: '',
+        updatedAt: now,
+      };
+      await orderRef.set(patch, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'payment_submitted',
+        oldStatus: existing.status,
+        newStatus: 'PAYMENT_SUBMITTED',
+        note: transferNote || (proofUrl ? 'proof_uploaded' : 'buyer_marked_paid'),
+      });
+      await recordActivity(db, user, {
+        orgId: existing.sellerOrgId || existing.storeId || '',
+        buyerUid: existing.buyerId,
+        sellerUid: existing.sellerId,
+        module: 'Orders',
+        action: 'PAYMENT_SUBMITTED',
+        entityType: 'order',
+        entityId: orderId,
+        entityTitle: existing.reference || orderId,
+        summary: `Buyer marked order ${existing.reference || orderId} as paid`,
+        visibility: 'org',
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: decorateOrderForBuyer({ ...existing, ...patch }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'SUBMIT_PAYMENT_PROOF_FAILED');
+    }
+  });
+
+  // Seller ONLY: Confirm Payment Received -> PAID, OR Payment Not Received (requires reason) -> PAYMENT_REJECTED
+  router.post('/orders/confirm-payment-received', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const orderId = String(b.orderId || '').trim();
+      const decision = String(b.decision || '').trim().toUpperCase();
+      const reason = String(b.reason || '').trim().slice(0, 300);
+
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+      if (!['RECEIVED', 'NOT_RECEIVED'].includes(decision)) {
+        return sendErr(res, 400, 'VALIDATION_DECISION_INVALID', 'decision must be RECEIVED or NOT_RECEIVED.');
+      }
+      if (decision === 'NOT_RECEIVED' && reason.length < 3) {
+        return sendErr(res, 400, 'VALIDATION_REASON_REQUIRED', 'Please enter why payment was not received.');
+      }
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isSeller || existing.buyerId === user.uid) {
+        return sendErr(res, 403, 'SELLER_ONLY_ACTION', 'Only the seller can confirm or reject payment receipt.');
+      }
+
+      if (!['PAYMENT_SUBMITTED', 'AWAITING_PAYMENT'].includes(existing.status)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Cannot confirm payment when order is ${existing.status}.`);
+      }
+
+      const now = new Date().toISOString();
+      if (decision === 'NOT_RECEIVED') {
+        const patch = {
+          status: 'PAYMENT_REJECTED',
+          paymentRejectedReason: reason,
+          paymentRejectedAt: now,
+          paymentRejectedBy: user.uid,
+          updatedAt: now,
+        };
+        await orderRef.set(patch, { merge: true });
+        await writeAuditLog(db, {
+          actorUid: user.uid,
+          orderId,
+          action: 'payment_not_received',
+          oldStatus: existing.status,
+          newStatus: 'PAYMENT_REJECTED',
+          note: reason,
+        });
+        return res.json({
+          ok: true,
+          success: true,
+          order: sanitizeOrderForSeller({ ...existing, ...patch }),
+        });
+      }
+
+      // RECEIVED -> PAID (atomic stock deduction + delivery code generation)
+      const nonce = existing.deliveryCodeNonce || crypto.randomBytes(16).toString('hex');
+      const plainCode = deriveDeliveryCode(orderId, nonce, existing.deliveryCodeVersion || 1);
+      const codeHash = existing.deliveryCodeHash || hashDeliveryCode(plainCode, nonce);
+
+      const updatedOrder = await db.runTransaction(async (t) => {
+        const freshSnap = await t.get(orderRef);
+        const fresh = { id: orderId, ...freshSnap.data() };
+        if (!fresh.stockDeducted) {
+          for (const it of fresh.items || []) {
+            if (it.inventoryItemId && fresh.sellerOrgId) {
+              const sku = String(it.inventoryItemId).trim().toUpperCase();
+              const invRef = db.collection('inventory').doc(`${fresh.sellerOrgId}_${sku}_Main_Warehouse`);
+              const invSnap = await t.get(invRef);
+              if (invSnap.exists) {
+                const curQty = Number(invSnap.data()?.quantity) || 0;
+                const nextQty = Math.max(0, curQty - (Number(it.quantity) || 0));
+                t.set(invRef, { quantity: nextQty, updated_at: now }, { merge: true });
+              }
+            }
+          }
+        }
+        const patch = {
+          status: 'PAID',
+          paymentStatus: 'PAID',
+          paymentConfirmedAt: now,
+          paymentConfirmedBy: user.uid,
+          paidAt: fresh.paidAt || now,
+          stockDeducted: true,
+          deliveryCodeNonce: nonce,
+          deliveryCodeHash: codeHash,
+          deliveryCodeVersion: fresh.deliveryCodeVersion || 1,
+          deliveryCodeAttempts: 0,
+          deliveryCodeLocked: false,
+          updatedAt: now,
+        };
+        t.set(orderRef, patch, { merge: true });
+        return { ...fresh, ...patch };
+      });
+
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'seller_confirmed_payment',
+        oldStatus: existing.status,
+        newStatus: 'PAID',
+      });
+      await recordActivity(db, user, {
+        orgId: existing.sellerOrgId || existing.storeId || '',
+        buyerUid: existing.buyerId,
+        sellerUid: existing.sellerId,
+        module: 'Orders',
+        action: 'PAYMENT_CONFIRMED',
+        entityType: 'order',
+        entityId: orderId,
+        entityTitle: existing.reference || orderId,
+        summary: `Seller confirmed payment received for ${existing.reference || orderId}`,
+        visibility: 'org',
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: sanitizeOrderForSeller(updatedOrder),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'CONFIRM_PAYMENT_FAILED');
+    }
+  });
+
+  // Seller or Admin: Manual refund confirmation for direct transfer -> REFUNDED
+  router.post('/orders/mark-refunded', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const orderId = String(req.body?.orderId || '').trim();
+      const note = String(req.body?.note || '').trim().slice(0, 300);
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      const isAdm = await isAdminUser(db, user);
+      if (!isSeller && !isAdm) return sendErr(res, 403, 'WRONG_ORG', 'Only the seller or admin can mark refund completed.');
+
+      if (!['PAID', 'REFUND_REQUIRED', 'DISPUTED', 'PREPARING'].includes(existing.status)) {
+        return sendErr(res, 400, 'INVALID_STATUS_TRANSITION', `Order in status ${existing.status} cannot be marked refunded.`);
+      }
+
+      const now = new Date().toISOString();
+      const patch = {
+        status: 'REFUNDED',
+        paymentStatus: 'REFUNDED',
+        refundedAt: now,
+        refundedBy: user.uid,
+        refundNote: note || 'Manual refund confirmed',
+        updatedAt: now,
+      };
+      await orderRef.set(patch, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'order_refunded',
+        oldStatus: existing.status,
+        newStatus: 'REFUNDED',
+        note,
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: sanitizeOrderForSeller({ ...existing, ...patch }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'MARK_REFUNDED_FAILED');
+    }
+  });
+
+  // Buyer or Seller: Report Problem on Order -> DISPUTED + linked report
+  router.post('/orders/report-problem', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const orderId = String(b.orderId || '').trim();
+      const category = String(b.category || '').trim().toLowerCase();
+      const description = String(b.description || '').trim();
+      const evidenceUrls = Array.isArray(b.evidenceUrls) ? b.evidenceUrls.slice(0, 4) : [];
+
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+      if (!ALLOWED_REPORT_CATEGORIES.has(category)) {
+        return sendErr(res, 400, 'VALIDATION_CATEGORY_INVALID', 'Select a valid problem category.');
+      }
+      if (description.length < 5) {
+        return sendErr(res, 400, 'VALIDATION_DESCRIPTION_REQUIRED', 'Please describe the problem (at least 5 characters).');
+      }
+
+      const cleanEvidence = [];
+      for (const u of evidenceUrls) {
+        const chk = validateCloudinaryMediaUrl(u, { allowPdf: false });
+        if (!chk.ok) return sendErr(res, 400, chk.code, chk.error);
+        if (chk.url) cleanEvidence.push(chk.url);
+      }
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      const isBuyer = existing.buyerId === user.uid;
+      const isSeller = Boolean(user.org_id && existing.sellerOrgId === user.org_id) || existing.sellerId === user.uid;
+      if (!isBuyer && !isSeller) return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+
+      const now = new Date().toISOString();
+      const reportRef = db.collection('marketplace_reports').doc();
+      const targetUid = isBuyer ? existing.sellerId : existing.buyerId;
+      const report = {
+        id: reportRef.id,
+        orderId,
+        orderReference: existing.reference || '',
+        storeId: existing.storeId || '',
+        reporterUid: user.uid,
+        reporterRole: isBuyer ? 'buyer' : 'seller',
+        targetUid: targetUid || '',
+        targetOrgId: isBuyer ? (existing.sellerOrgId || '') : (existing.buyerOrgId || ''),
+        category,
+        description: description.slice(0, 1000),
+        evidenceUrls: cleanEvidence,
+        status: 'Open',
+        appealStatus: 'NONE',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await reportRef.set(report);
+
+      const patch = {
+        status: 'DISPUTED',
+        dispute_status: 'OPEN',
+        disputeId: report.id,
+        disputeCategory: category,
+        disputedAt: now,
+        disputedBy: user.uid,
+        updatedAt: now,
+      };
+      await orderRef.set(patch, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId,
+        action: 'order_disputed',
+        oldStatus: existing.status,
+        newStatus: 'DISPUTED',
+        note: category,
+      });
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: isBuyer ? decorateOrderForBuyer({ ...existing, ...patch }) : sanitizeOrderForSeller({ ...existing, ...patch }),
+        report,
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'REPORT_PROBLEM_FAILED');
+    }
+  });
+
+  // Buyer ONLY: Rate Order (unlocked only after COMPLETED or resolved dispute)
+  router.post('/orders/rate', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const orderId = String(b.orderId || '').trim();
+      const rating = Number(b.rating);
+      const comment = String(b.comment || '').trim().slice(0, 400);
+
+      if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
+      if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+        return sendErr(res, 400, 'VALIDATION_RATING_INVALID', 'Rating must be between 1 and 5.');
+      }
+
+      const orderRef = db.collection('marketplace_orders').doc(orderId);
+      const snap = await orderRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'ORDER_NOT_FOUND', 'Order not found.');
+      const existing = { id: orderId, ...snap.data() };
+
+      if (existing.buyerId !== user.uid) {
+        return sendErr(res, 403, 'BUYER_ONLY_ACTION', 'Only the buyer can rate this order.');
+      }
+      const canRate = existing.status === 'COMPLETED' || existing.dispute_status === 'RESOLVED';
+      if (!canRate) {
+        return sendErr(res, 400, 'RATING_LOCKED', 'Ratings are unlocked only after the order is Completed or a dispute is resolved.');
+      }
+      if (existing.buyerRating) {
+        return sendErr(res, 400, 'ALREADY_RATED', 'You have already rated this order.');
+      }
+
+      const now = new Date().toISOString();
+      await orderRef.set({
+        buyerRating: rating,
+        buyerRatingComment: comment,
+        ratedAt: now,
+        updatedAt: now,
+      }, { merge: true });
+
+      if (existing.storeId) {
+        const stRef = db.collection('stores').doc(existing.storeId);
+        const stSnap = await stRef.get();
+        if (stSnap.exists) {
+          const sData = stSnap.data() || {};
+          const prevCount = Number(sData.ratingCount) || 0;
+          const prevAvg = Number(sData.ratingAverage) || 0;
+          const nextCount = prevCount + 1;
+          const nextAvg = Math.round((((prevAvg * prevCount) + rating) / nextCount) * 100) / 100;
+          await stRef.set({ ratingAverage: nextAvg, ratingCount: nextCount, updatedAt: now }, { merge: true });
+        }
+      }
+
+      return res.json({
+        ok: true,
+        success: true,
+        order: decorateOrderForBuyer({ ...existing, buyerRating: rating, buyerRatingComment: comment, ratedAt: now, updatedAt: now }),
+      });
+    } catch (e) {
+      return handleRouteError(res, e, 'ORDER_RATE_FAILED');
+    }
+  });
+
+  // General Report (Seller, Buyer, Store, or Listing)
+  router.post('/reports/create', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const storeId = String(b.storeId || '').trim();
+      const listingId = String(b.listingId || '').trim();
+      const orderId = String(b.orderId || '').trim();
+      const targetUid = String(b.targetUid || '').trim();
+      const category = String(b.category || 'other').trim().toLowerCase();
+      const description = String(b.description || b.reason || '').trim();
+      const evidenceUrls = Array.isArray(b.evidenceUrls) ? b.evidenceUrls.slice(0, 4) : [];
+
+      if (!ALLOWED_REPORT_CATEGORIES.has(category)) {
+        return sendErr(res, 400, 'VALIDATION_CATEGORY_INVALID', 'Select a valid report category.');
+      }
+      if (description.length < 5) {
+        return sendErr(res, 400, 'VALIDATION_DESCRIPTION_REQUIRED', 'Describe the issue (at least 5 characters).');
+      }
+      if (!storeId && !listingId && !orderId && !targetUid) {
+        return sendErr(res, 400, 'VALIDATION_TARGET_REQUIRED', 'Specify a store, listing, order, or user to report.');
+      }
+
+      const cleanEvidence = [];
+      for (const u of evidenceUrls) {
+        const chk = validateCloudinaryMediaUrl(u, { allowPdf: false });
+        if (!chk.ok) return sendErr(res, 400, chk.code, chk.error);
+        if (chk.url) cleanEvidence.push(chk.url);
+      }
+
+      let resolvedTargetUid = targetUid;
+      let resolvedTargetOrgId = '';
+      if (storeId && !resolvedTargetUid) {
+        const stSnap = await db.collection('stores').doc(storeId).get();
+        if (stSnap.exists) {
+          resolvedTargetUid = String(stSnap.data()?.ownerId || '');
+          resolvedTargetOrgId = String(stSnap.data()?.org_id || '');
+        }
+      }
+
+      const now = new Date().toISOString();
+      const reportRef = db.collection('marketplace_reports').doc();
+      const report = {
+        id: reportRef.id,
+        reporterUid: user.uid,
+        storeId,
+        listingId,
+        orderId,
+        targetUid: resolvedTargetUid,
+        targetOrgId: resolvedTargetOrgId,
+        category,
+        description: description.slice(0, 1000),
+        evidenceUrls: cleanEvidence,
+        status: 'Open',
+        appealStatus: 'NONE',
+        createdAt: now,
+        updatedAt: now,
+      };
+      await reportRef.set(report);
+      return res.json({ ok: true, success: true, report });
+    } catch (e) {
+      return handleRouteError(res, e, 'REPORT_CREATE_FAILED');
+    }
+  });
+
+  // Reports filed by or against the current user
+  router.post('/reports/mine', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const [filedSnap, againstSnap] = await Promise.all([
+        db.collection('marketplace_reports').where('reporterUid', '==', user.uid).limit(100).get(),
+        db.collection('marketplace_reports').where('targetUid', '==', user.uid).limit(100).get(),
+      ]);
+      const filed = filedSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const againstMe = againstSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      return res.json({ ok: true, success: true, filed, againstMe });
+    } catch (e) {
+      return handleRouteError(res, e, 'REPORTS_LIST_FAILED');
+    }
+  });
+
+  // Reported user appeal / response with evidence
+  router.post('/reports/appeal', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      const b = req.body || {};
+      const reportId = String(b.reportId || '').trim();
+      const appealText = String(b.appealText || '').trim();
+      const evidenceUrls = Array.isArray(b.evidenceUrls) ? b.evidenceUrls.slice(0, 4) : [];
+
+      if (!reportId) return sendErr(res, 400, 'VALIDATION_REPORT_ID_REQUIRED', 'reportId is required.');
+      if (appealText.length < 5) {
+        return sendErr(res, 400, 'VALIDATION_APPEAL_REQUIRED', 'Enter your appeal explanation (at least 5 characters).');
+      }
+
+      const cleanEvidence = [];
+      for (const u of evidenceUrls) {
+        const chk = validateCloudinaryMediaUrl(u, { allowPdf: false });
+        if (!chk.ok) return sendErr(res, 400, chk.code, chk.error);
+        if (chk.url) cleanEvidence.push(chk.url);
+      }
+
+      const repRef = db.collection('marketplace_reports').doc(reportId);
+      const snap = await repRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'REPORT_NOT_FOUND', 'Report not found.');
+      const existing = { id: reportId, ...snap.data() };
+
+      const isTarget = existing.targetUid === user.uid || (user.org_id && existing.targetOrgId === user.org_id);
+      if (!isTarget) {
+        return sendErr(res, 403, 'NOT_REPORT_TARGET', 'Only the reported user can submit an appeal.');
+      }
+
+      const now = new Date().toISOString();
+      const patch = {
+        appealStatus: 'SUBMITTED',
+        appealText: appealText.slice(0, 1000),
+        appealEvidenceUrls: cleanEvidence,
+        appealedAt: now,
+        appealedBy: user.uid,
+        status: existing.status === 'Open' ? 'Under Review' : existing.status,
+        updatedAt: now,
+      };
+      await repRef.set(patch, { merge: true });
+      return res.json({ ok: true, success: true, report: { ...existing, ...patch } });
+    } catch (e) {
+      return handleRouteError(res, e, 'APPEAL_FAILED');
+    }
+  });
+
+  // Admin-only: list all reports
+  router.post('/admin/reports/list', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      if (!(await isAdminUser(db, user))) {
+        return sendErr(res, 403, 'ADMIN_REQUIRED', 'Admin privileges required.');
+      }
+      const snap = await db.collection('marketplace_reports').limit(200).get();
+      const reports = snap.docs
+        .map((d) => ({ id: d.id, ...d.data() }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      return res.json({ ok: true, success: true, reports });
+    } catch (e) {
+      return handleRouteError(res, e, 'ADMIN_REPORTS_LIST_FAILED');
+    }
+  });
+
+  // Admin-only: review report, apply warning/restriction/suspension, or confirm/clear Scam Alert
+  router.post('/admin/reports/review', async (req, res) => {
+    try {
+      const db = getDb();
+      if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
+      const user = await verifyUser(req);
+      if (!(await isAdminUser(db, user))) {
+        return sendErr(res, 403, 'ADMIN_REQUIRED', 'Admin privileges required.');
+      }
+      const b = req.body || {};
+      const reportId = String(b.reportId || '').trim();
+      const status = String(b.status || '').trim();
+      const action = String(b.action || 'NONE').trim().toUpperCase();
+      const adminNote = String(b.adminNote || '').trim().slice(0, 500);
+
+      if (!reportId) return sendErr(res, 400, 'VALIDATION_REPORT_ID_REQUIRED', 'reportId is required.');
+      if (!ALLOWED_ADMIN_REPORT_STATES.has(status)) {
+        return sendErr(res, 400, 'VALIDATION_STATUS_INVALID', 'Invalid admin review state.');
+      }
+
+      const repRef = db.collection('marketplace_reports').doc(reportId);
+      const snap = await repRef.get();
+      if (!snap.exists) return sendErr(res, 404, 'REPORT_NOT_FOUND', 'Report not found.');
+      const existing = { id: reportId, ...snap.data() };
+
+      const now = new Date().toISOString();
+      const patch = {
+        status,
+        adminAction: action,
+        adminNote,
+        reviewedBy: user.uid,
+        reviewedAt: now,
+        updatedAt: now,
+      };
+      await repRef.set(patch, { merge: true });
+
+      if (existing.storeId) {
+        const stRef = db.collection('stores').doc(existing.storeId);
+        if (action === 'SUSPEND_STORE') {
+          await stRef.set({ isSuspended: true, updatedAt: now }, { merge: true });
+        } else if (action === 'RESTRICT_SELLING') {
+          await stRef.set({ accountRestricted: true, updatedAt: now }, { merge: true });
+        } else if (action === 'CONFIRM_SCAM_ALERT') {
+          await stRef.set({
+            scamAlertConfirmed: true,
+            scamAlertNote: adminNote || 'Confirmed Fraud Alert by SmartStock Admin',
+            isSuspended: true,
+            updatedAt: now,
+          }, { merge: true });
+        } else if (action === 'CLEAR_SCAM_ALERT') {
+          await stRef.set({
+            scamAlertConfirmed: false,
+            scamAlertNote: '',
+            isSuspended: false,
+            accountRestricted: false,
+            updatedAt: now,
+          }, { merge: true });
+        }
+      }
+
+      if (existing.orderId && ['Resolved', 'Dismissed', 'Action Taken'].includes(status)) {
+        await db.collection('marketplace_orders').doc(existing.orderId).set({
+          dispute_status: 'RESOLVED',
+          updatedAt: now,
+        }, { merge: true });
+      }
+
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId: existing.orderId || reportId,
+        action: `admin_report_${action.toLowerCase()}`,
+        oldStatus: existing.status,
+        newStatus: status,
+        note: adminNote,
+      });
+
+      return res.json({ ok: true, success: true, report: { ...existing, ...patch } });
+    } catch (e) {
+      return handleRouteError(res, e, 'ADMIN_REPORT_REVIEW_FAILED');
     }
   });
 

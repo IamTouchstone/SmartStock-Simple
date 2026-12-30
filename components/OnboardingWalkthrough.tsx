@@ -7,6 +7,7 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useRouter } from 'expo-router';
 
 export const ONBOARDING_SEEN_KEY = 'smartstock_onboarding_seen';
 
@@ -14,6 +15,7 @@ type WalkthroughStep = {
   key: string;
   title: string;
   body: string;
+  route?: string;
   nextLabel: string;
   skipLabel?: string;
   showBack?: boolean;
@@ -21,66 +23,30 @@ type WalkthroughStep = {
 };
 
 const STEPS: WalkthroughStep[] = [
-  {
-    key: 'welcome',
-    title: 'Welcome to SmartStock',
-    body: "Your shop in your pocket. Let's take a 30-second tour.",
-    nextLabel: 'Next',
-    skipLabel: 'Skip tour',
-    showBack: false,
-  },
-  {
-    key: 'home',
-    title: 'Home is your dashboard',
-    body: 'See alerts, low stock, expired items, and sales at a glance.',
-    nextLabel: 'Next',
-    skipLabel: 'Skip',
-    showBack: true,
-    tabArrow: '↓ Look for the Home tab at the bottom left',
-  },
-  {
-    key: 'quick-actions',
-    title: 'Quick Actions get you there fast',
-    body: 'Add Item, Market List, LPO, Requests, Shelf, Expiry, Activity, Company — tap one to jump straight there.',
-    nextLabel: 'Next',
-    skipLabel: 'Skip',
-    showBack: true,
-  },
-  {
-    key: 'stock',
-    title: 'Stock is your catalogue',
-    body: 'Search, filter by Low / Expired / Expiring, edit price, and check history.',
-    nextLabel: 'Next',
-    skipLabel: 'Skip',
-    showBack: true,
-    tabArrow: '↓ Look for the Stock tab next to Home',
-  },
-  {
-    key: 'sell',
-    title: 'Sell is your POS',
-    body: 'Tap items, charge, and print a receipt. This is where money happens.',
-    nextLabel: 'Next',
-    skipLabel: 'Skip',
-    showBack: true,
-    tabArrow: '↓ Look for the center Sell button below',
-  },
-  {
-    key: 'agent',
-    title: 'Agent is your AI assistant',
-    body: "Type or tap the mic to talk. Tap Interrupt anytime while it's speaking — it stops and listens to you.",
-    nextLabel: 'Next',
-    skipLabel: 'Skip',
-    showBack: true,
-    tabArrow: '↓ Look for the Agent tab below',
-  },
-  {
-    key: 'me',
-    title: 'Me is your settings',
-    body: 'Change your shop name, currency, and logo in Company Settings.',
-    nextLabel: 'Start using SmartStock',
-    showBack: true,
-    tabArrow: '↓ Look for the Me tab at the bottom right',
-  },
+  { key: 'dashboard', title: '1. Dashboard', body: 'Your command center for low stock, expiry alerts, sales, and Quick Actions.', route: '/(tabs)/dashboard', nextLabel: 'Next', skipLabel: 'Skip tour', showBack: false },
+  { key: 'add-product', title: '2. Add Product', body: 'Register products with photos, cost price (private), selling price, and expiry dates.', route: '/(tabs)/add-item', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'inventory', title: '3. Inventory', body: 'Search, filter by Low/Expired/Expiring, edit items, or bulk-publish to Marketplace.', route: '/(tabs)/inventory', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'pos-sell', title: '4. POS / Sell', body: 'Select items, adjust quantities, choose payment method, and tap POST SALE even offline.', route: '/(tabs)/pos', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'barcode', title: '5. Barcode & QR Scan', body: 'Scan product barcodes, SmartStock IDs, or the official app download QR code.', route: '/scan', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'customers', title: '6. Customers & Requests', body: 'Record customer requests and track outstanding balances.', route: '/(tabs)/requests', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'expenses-list', title: '7. Make a List / Expenses', body: 'Plan market restocking lists and track purchase expenses offline.', route: '/make-list', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'invoices-receipts', title: '8. Invoices & Receipts', body: 'Create drafts, issue invoices, record payment receipts, attach files, and export PDF/DOCX/XLSX.', route: '/documents', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'reports', title: '9. Reports & Orders', body: 'Review sales history, LPOs, and transaction logs.', route: '/(tabs)/orders', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'staff', title: '10. Staff & Company', body: 'Manage business profile, branches, and staff roles.', route: '/company-settings', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'marketplace-shop', title: '11. Marketplace Shop', body: 'Browse real published products from verified sellers and filter by category or area.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'cart-checkout', title: '12. Cart & Checkout Payment', body: 'Choose Pickup or Delivery and pay via Direct Bank Transfer, Pay on Pickup, or Pay on Delivery.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'my-store', title: '13. My Store', body: 'Create or edit your store profile, logo, city, area, and WhatsApp.', route: '/marketplace-store', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'add-listing-photos', title: '14. Add Listing Photos', body: 'Add up to 6 photos per listing from camera or gallery, or publish straight from Inventory.', route: '/marketplace-store', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'payment-setup', title: '15. Payment Setup', body: 'Add your bank or wallet payout details so buyers can send Direct Bank Transfers.', route: '/marketplace-store', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'seller-options', title: '16. Seller Options', body: 'Configure accepted payment methods, fulfilment options, delivery fee, dispatch time, and return policy.', route: '/marketplace-store', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'orders-buyer', title: '17. Orders (Buyer)', body: 'Track your purchases, copy seller bank details, and chat on WhatsApp.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'orders-seller', title: '18. Orders (Seller)', body: 'Manage incoming sales orders, update Preparing/Dispatched status, and verify delivery codes.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'confirm-payment', title: '19. Confirm Payment', body: 'Buyers tap "I Have Paid" with optional proof; sellers confirm "Payment Received" or reject with reason.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'confirm-receipt', title: '20. Confirm Receipt', body: 'Buyers tap "Item Received" or share their 6-digit code to complete the order and unlock ratings.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'report-appeal', title: '21. Report & Appeal', body: 'Report problems with photo evidence; reported users receive notice and can submit an appeal.', route: '/marketplace', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'currency', title: '22. Global Currency', body: 'Set your preferred currency on Profile or Company Settings without altering historical records.', route: '/company-settings', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'backup-sync', title: '23. Offline & Backup Sync', body: 'SmartStock works offline! Pending sales, invoices, and store edits sync automatically when online.', route: '/(tabs)/profile', nextLabel: 'Next', skipLabel: 'Skip', showBack: true },
+  { key: 'profile', title: '24. Profile & User Guide', body: 'Replay this full User Guide anytime from Profile > User Guide.', route: '/(tabs)/profile', nextLabel: 'Finish Tour', showBack: true },
 ];
 
 const replayListeners = new Set<() => void>();
@@ -105,6 +71,7 @@ export default function OnboardingWalkthrough({
   isLoggedIn,
   onComplete,
 }: OnboardingWalkthroughProps) {
+  const router = useRouter();
   const [visible, setVisible] = useState(false);
   const [stepIndex, setStepIndex] = useState(0);
   const checkedForSessionRef = useRef(false);
@@ -185,7 +152,7 @@ export default function OnboardingWalkthrough({
         <View style={styles.card}>
           <View style={styles.topRow}>
             <Text style={styles.stepBadge}>
-              {stepIndex + 1}/{STEPS.length}
+              Step {stepIndex + 1} of {STEPS.length}
             </Text>
             <Pressable
               onPress={finishAndPersist}
@@ -199,6 +166,22 @@ export default function OnboardingWalkthrough({
 
           <Text style={styles.title}>{current.title}</Text>
           <Text style={styles.body}>{current.body}</Text>
+
+          {current.route ? (
+            <Pressable
+              onPress={() => {
+                const target = current.route!;
+                setVisible(false);
+                try {
+                  router.push(target as any);
+                } catch {}
+              }}
+              style={[styles.secondaryBtn, { marginBottom: 12, borderColor: '#F59E0B', backgroundColor: '#133A2E' }]}
+              accessibilityRole="button"
+            >
+              <Text style={[styles.secondaryBtnText, { color: '#F59E0B' }]}>Open This Screen</Text>
+            </Pressable>
+          ) : null}
 
           {current.tabArrow ? (
             <View style={styles.arrowBox}>

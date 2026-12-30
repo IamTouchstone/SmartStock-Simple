@@ -2617,5 +2617,7 @@ app._notificationService = notificationService;
 app._helpers = { verifyUser, assertOrgMatch, assertBranchAccess, checkClientId, needsWebSearch, formatSpeechReply, trimAgentHistory, buildSearchQuery, ean13CheckDigit, handleRouteError, safeClientDocId, getApprovalName, requireApprovalName, buildHistoryEntry, getPerformerName };
 
 const PORT = process.env.PORT || 3000;
-if (process.env.VERCEL !== '1') app.listen(PORT, () => console.log(`SmartStock on :${PORT}`));
+if (require.main === module && process.env.VERCEL !== '1') {
+  app.listen(PORT, () => console.log(`SmartStock on :${PORT}`));
+}
 module.exports = app;

@@ -45,6 +45,7 @@ import {
   bulkPublishInventoryItems,
   fetchPaystackBanks,
   saveSellerPaymentSetup,
+  deleteSellerPaymentSetup,
 } from '../services/marketplaceService';
 import { ActivityRecord, fetchEntityHistory, formatActivityDateTime } from '../services/historyService';
 
@@ -71,6 +72,12 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
   const [storeWhatsapp, setStoreWhatsapp] = useState('');
   const [deliveryOption, setDeliveryOption] = useState<string>(DELIVERY_OPTIONS[0]);
   const [deliveryFeeInput, setDeliveryFeeInput] = useState('');
+  const [freeDeliveryThresholdInput, setFreeDeliveryThresholdInput] = useState('');
+  const [minimumOrderInput, setMinimumOrderInput] = useState('');
+  const [dispatchTimeInput, setDispatchTimeInput] = useState('');
+  const [returnPolicyInput, setReturnPolicyInput] = useState('');
+  const [paymentMethods, setPaymentMethods] = useState<string[]>(['Direct Bank Transfer', 'Pay on Pickup']);
+  const [fulfilmentOptions, setFulfilmentOptions] = useState<string[]>(['Pickup only']);
   const [storeCurrency, setStoreCurrency] = useState<string>('NGN');
   const [showStoreCurrencyPicker, setShowStoreCurrencyPicker] = useState(false);
   const [storeCurrSearch, setStoreCurrSearch] = useState('');
@@ -84,6 +91,8 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
   const [showBankPicker, setShowBankPicker] = useState(false);
   const [bankSearch, setBankSearch] = useState('');
   const [selectedBank, setSelectedBank] = useState<PaystackBank | null>(null);
+  const [customBankName, setCustomBankName] = useState('');
+  const [providerType, setProviderType] = useState<'bank' | 'wallet'>('bank');
   const [accountNumberInput, setAccountNumberInput] = useState('');
   const [accountNameInput, setAccountNameInput] = useState('');
   const [savingPayment, setSavingPayment] = useState(false);
@@ -262,52 +271,80 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         ? String(store.deliveryFee)
         : ''
     );
+    setFreeDeliveryThresholdInput(
+      store.freeDeliveryThreshold !== null && store.freeDeliveryThreshold !== undefined && Number.isFinite(Number(store.freeDeliveryThreshold))
+        ? String(store.freeDeliveryThreshold)
+        : ''
+    );
+    setMinimumOrderInput(
+      store.minimumOrder !== null && store.minimumOrder !== undefined && Number.isFinite(Number(store.minimumOrder))
+        ? String(store.minimumOrder)
+        : ''
+    );
+    setDispatchTimeInput(store.dispatchTime || '');
+    setReturnPolicyInput(store.returnPolicy || '');
+    setPaymentMethods(
+      Array.isArray(store.paymentMethods) && store.paymentMethods.length > 0
+        ? store.paymentMethods
+        : ['Direct Bank Transfer', 'Pay on Pickup']
+    );
+    setFulfilmentOptions(
+      Array.isArray(store.fulfilmentOptions) && store.fulfilmentOptions.length > 0
+        ? store.fulfilmentOptions
+        : [store.deliveryOption === 'I deliver' || store.deliveryOption === 'Both' ? 'Seller delivery' : 'Pickup only']
+    );
     setStoreLogoUri(store.logoUrl || null);
     setIsEditingStore(true);
   };
 
   const openPaymentSetup = async () => {
-    setShowPaymentForm((v) => !v);
+    const nextOpen = !showPaymentForm;
+    setShowPaymentForm(nextOpen);
     const targetCurr = String(store?.settlementCurrency || store?.currency || currencyCode || 'NGN').toUpperCase();
     setSettlementCurrency(targetCurr);
-    if (store?.bankCode && store?.bankName) {
-      setSelectedBank({ code: store.bankCode, name: store.bankName });
+    if (store?.bankName) {
+      setCustomBankName(store.bankName);
       setAccountNameInput(store.accountName || '');
+      if (store.bankCode) {
+        setSelectedBank({ code: store.bankCode, name: store.bankName });
+      }
     }
-    if (banks.length === 0) {
+    if (nextOpen && banks.length === 0 && isPaystackCurrencySupported(targetCurr)) {
       setLoadingBanks(true);
       const res = await fetchPaystackBanks({ currency: targetCurr });
       setLoadingBanks(false);
       if (res.success) {
         setBanks(res.banks);
-      } else if (res.error) {
-        Alert.alert('Payment Setup', res.error);
       }
     }
   };
 
   const handleSavePaymentSetup = async () => {
     if (savingPayment) return;
-    if (!isPaystackCurrencySupported(settlementCurrency)) {
-      Alert.alert('Unsupported Currency', `Paystack direct payout is not available for ${settlementCurrency} yet.`);
-      return;
-    }
-    if (!selectedBank) {
-      Alert.alert('Validation Error', 'Please select your bank.');
+    const bankName = (selectedBank?.name || customBankName || '').trim();
+    if (!bankName || bankName.length < 2) {
+      Alert.alert('Validation Error', 'Enter or select your bank / wallet provider.');
       return;
     }
     const cleanAcct = accountNumberInput.replace(/\s+/g, '');
     if (!/^\d{6,16}$/.test(cleanAcct)) {
-      Alert.alert('Validation Error', 'Enter a valid account number.');
+      Alert.alert('Validation Error', 'Account number must be 6 to 16 digits.');
+      return;
+    }
+    const cleanAcctName = accountNameInput.trim();
+    if (!cleanAcctName && !selectedBank?.code) {
+      Alert.alert('Validation Error', 'Enter the account holder name.');
       return;
     }
     setSavingPayment(true);
     try {
       const res = await saveSellerPaymentSetup({
-        bankCode: selectedBank.code,
-        bankName: selectedBank.name,
+        bankCode: selectedBank?.code || '',
+        bankName,
         accountNumber: cleanAcct,
-        accountName: accountNameInput,
+        accountName: cleanAcctName,
+        providerType,
+        mode: selectedBank?.code && isPaystackCurrencySupported(settlementCurrency) ? 'paystack' : 'direct',
         settlementCurrency,
       });
       if (!res.success || !res.store) {
@@ -317,10 +354,40 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
       setStore(res.store);
       setAccountNumberInput('');
       setShowPaymentForm(false);
-      Alert.alert('Payment Setup Saved', `Verified: ${res.store.bankName} • ****${res.store.accountLast4} (${res.store.settlementCurrency || settlementCurrency})`);
+      Alert.alert('Payment Setup Saved', `${res.store.bankName} • ****${res.store.accountLast4} (${res.store.settlementCurrency || settlementCurrency})`);
     } finally {
       setSavingPayment(false);
     }
+  };
+
+  const handleDeletePaymentSetup = () => {
+    Alert.alert(
+      'Remove Payout Account?',
+      'Buyers will not be able to pay via Direct Bank Transfer until you add a payout account again.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Remove',
+          style: 'destructive',
+          onPress: async () => {
+            setSavingPayment(true);
+            const res = await deleteSellerPaymentSetup();
+            setSavingPayment(false);
+            if (res.success && res.store) {
+              setStore(res.store);
+              setSelectedBank(null);
+              setCustomBankName('');
+              setAccountNumberInput('');
+              setAccountNameInput('');
+              setShowPaymentForm(false);
+              Alert.alert('Removed', 'Payout account removed.');
+            } else {
+              Alert.alert('Error', res.error || 'Could not remove payout account.');
+            }
+          },
+        },
+      ]
+    );
   };
 
   const handleSaveStore = async () => {
@@ -337,6 +404,8 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
     }
     setSavingStore(true);
     try {
+      const freeThresh = freeDeliveryThresholdInput.trim() ? Number(freeDeliveryThresholdInput.trim()) : null;
+      const minOrd = minimumOrderInput.trim() ? Number(minimumOrderInput.trim()) : null;
       const res = await saveMyStore({
         name: storeName,
         category: storeCategory,
@@ -345,6 +414,12 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
         whatsapp: storeWhatsapp,
         deliveryOption,
         deliveryFee: parsedDeliveryFee,
+        freeDeliveryThreshold: freeThresh !== null && Number.isFinite(freeThresh) && freeThresh >= 0 ? freeThresh : null,
+        minimumOrder: minOrd !== null && Number.isFinite(minOrd) && minOrd >= 0 ? minOrd : null,
+        dispatchTime: dispatchTimeInput.trim(),
+        returnPolicy: returnPolicyInput.trim(),
+        paymentMethods: paymentMethods.length > 0 ? paymentMethods : ['Direct Bank Transfer', 'Pay on Pickup'],
+        fulfilmentOptions: fulfilmentOptions.length > 0 ? fulfilmentOptions : ['Pickup only'],
         currency: storeCurrency,
         logoUrl: storeLogoUri,
       });
@@ -357,6 +432,10 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
       }
       setStore(res.store);
       setIsEditingStore(false);
+      if (res.pendingSync) {
+        Alert.alert('Saved Offline (Pending Sync)', 'Store changes saved locally and will sync when internet returns.');
+        return;
+      }
 
       // If redirected from Inventory bulk publish before store existed, complete bulk publish now
       const pendingItems = await consumePendingBulkPublishItems();
@@ -576,6 +655,87 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
             </Text>
           ) : null}
 
+          <Text style={styles.label}>ACCEPTED PAYMENT METHODS *</Text>
+          <View style={styles.chipRow}>
+            {['Direct Bank Transfer', 'Pay on Pickup', 'Pay on Delivery'].map((pm) => {
+              const active = paymentMethods.includes(pm);
+              return (
+                <TouchableOpacity
+                  key={pm}
+                  onPress={() =>
+                    setPaymentMethods((prev) =>
+                      prev.includes(pm) ? prev.filter((x) => x !== pm) : [...prev, pm]
+                    )
+                  }
+                  style={[styles.chip, active && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{pm}</Text>
+                </TouchableOpacity>
+              );
+            })}
+            <View style={[styles.chip, { opacity: 0.5, borderStyle: 'dashed' }]}>
+              <Text style={styles.chipText}>Protected Payment (Coming Soon)</Text>
+            </View>
+          </View>
+
+          <Text style={styles.label}>FULFILMENT OPTIONS</Text>
+          <View style={styles.chipRow}>
+            {['Pickup only', 'Seller delivery', 'Buyer-arranged pickup'].map((fo) => {
+              const active = fulfilmentOptions.includes(fo);
+              return (
+                <TouchableOpacity
+                  key={fo}
+                  onPress={() =>
+                    setFulfilmentOptions((prev) =>
+                      prev.includes(fo) ? prev.filter((x) => x !== fo) : [...prev, fo]
+                    )
+                  }
+                  style={[styles.chip, active && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{fo}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          <Text style={styles.label}>FREE DELIVERY THRESHOLD (OPTIONAL)</Text>
+          <TextInput
+            style={styles.input}
+            value={freeDeliveryThresholdInput}
+            onChangeText={setFreeDeliveryThresholdInput}
+            keyboardType="numeric"
+            placeholder="Order subtotal for free delivery"
+            placeholderTextColor="#8AA99B"
+          />
+
+          <Text style={styles.label}>DISPATCH TIME (OPTIONAL)</Text>
+          <TextInput
+            style={styles.input}
+            value={dispatchTimeInput}
+            onChangeText={setDispatchTimeInput}
+            placeholder="e.g. Same day or 1-2 business days"
+            placeholderTextColor="#8AA99B"
+          />
+
+          <Text style={styles.label}>MINIMUM ORDER (OPTIONAL)</Text>
+          <TextInput
+            style={styles.input}
+            value={minimumOrderInput}
+            onChangeText={setMinimumOrderInput}
+            keyboardType="numeric"
+            placeholder="e.g. 2000"
+            placeholderTextColor="#8AA99B"
+          />
+
+          <Text style={styles.label}>RETURN POLICY (OPTIONAL)</Text>
+          <TextInput
+            style={styles.input}
+            value={returnPolicyInput}
+            onChangeText={setReturnPolicyInput}
+            placeholder="e.g. Returns accepted within 48 hours if unopened"
+            placeholderTextColor="#8AA99B"
+          />
+
           <Text style={styles.label}>STORE LOGO / PHOTO (OPTIONAL)</Text>
           <TouchableOpacity onPress={() => pickImage(setStoreLogoUri)} style={styles.photoPicker}>
             {storeLogoUri && !isQrImageUri(storeLogoUri) ? (
@@ -611,7 +771,14 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
                 </View>
               )}
               <View style={{ flex: 1 }}>
-                <Text style={styles.storeName}>{store.name}</Text>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Text style={styles.storeName}>{store.name}</Text>
+                  {store.pendingSync ? (
+                    <View style={{ backgroundColor: '#92400E', paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 }}>
+                      <Text style={{ color: '#FDE68A', fontSize: 10, fontWeight: '800' }}>PENDING SYNC</Text>
+                    </View>
+                  ) : null}
+                </View>
                 <Text style={styles.storeMeta}>{store.category} • {store.city}, {store.area}</Text>
                 <Text style={styles.storeMeta}>WhatsApp: {store.whatsapp} • {store.deliveryOption}</Text>
               </View>
@@ -659,64 +826,108 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
 
             {showPaymentForm ? (
               <View style={{ marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: '#2A4A3E' }}>
-                <Text style={styles.label}>SETTLEMENT CURRENCY *</Text>
+                <Text style={styles.label}>PROVIDER TYPE</Text>
                 <View style={styles.chipRow}>
-                  {['NGN', 'GHS', 'KES', 'ZAR'].map((c) => (
+                  {(['bank', 'wallet'] as const).map((pt) => (
                     <TouchableOpacity
-                      key={c}
-                      onPress={async () => {
-                        setSettlementCurrency(c);
-                        setSelectedBank(null);
-                        setLoadingBanks(true);
-                        const r = await fetchPaystackBanks({ currency: c });
-                        setLoadingBanks(false);
-                        if (r.success) setBanks(r.banks);
-                      }}
-                      style={[styles.chip, settlementCurrency === c && styles.chipActive]}
+                      key={pt}
+                      onPress={() => setProviderType(pt)}
+                      style={[styles.chip, providerType === pt && styles.chipActive]}
                     >
-                      <Text style={[styles.chipText, settlementCurrency === c && styles.chipTextActive]}>{c}</Text>
+                      <Text style={[styles.chipText, providerType === pt && styles.chipTextActive]}>
+                        {pt === 'bank' ? 'Bank Account' : 'Mobile Wallet'}
+                      </Text>
                     </TouchableOpacity>
                   ))}
                 </View>
 
-                <Text style={styles.label}>BANK *</Text>
-                <TouchableOpacity onPress={() => setShowBankPicker(true)} style={styles.input}>
-                  <Text style={{ color: selectedBank ? '#FDF6E9' : '#8AA99B', fontSize: 14 }}>
-                    {loadingBanks ? 'Loading banks...' : selectedBank ? selectedBank.name : 'Select bank'}
-                  </Text>
-                </TouchableOpacity>
+                <Text style={styles.label}>SETTLEMENT CURRENCY *</Text>
+                <View style={styles.chipRow}>
+                  {[store.currency || currencyCode || 'NGN', 'NGN', 'GHS', 'KES', 'ZAR', 'USD', 'GBP']
+                    .filter((v, i, a) => Boolean(v) && a.indexOf(v) === i)
+                    .map((c) => (
+                      <TouchableOpacity
+                        key={c}
+                        onPress={async () => {
+                          setSettlementCurrency(c);
+                          setSelectedBank(null);
+                          if (isPaystackCurrencySupported(c)) {
+                            setLoadingBanks(true);
+                            const r = await fetchPaystackBanks({ currency: c });
+                            setLoadingBanks(false);
+                            if (r.success) setBanks(r.banks);
+                          } else {
+                            setBanks([]);
+                          }
+                        }}
+                        style={[styles.chip, settlementCurrency === c && styles.chipActive]}
+                      >
+                        <Text style={[styles.chipText, settlementCurrency === c && styles.chipTextActive]}>{c}</Text>
+                      </TouchableOpacity>
+                    ))}
+                </View>
 
-                <Text style={styles.label}>10-DIGIT ACCOUNT NUMBER *</Text>
+                <Text style={styles.label}>BANK OR WALLET PROVIDER *</Text>
+                {banks.length > 0 ? (
+                  <TouchableOpacity onPress={() => setShowBankPicker(true)} style={styles.input}>
+                    <Text style={{ color: selectedBank ? '#FDF6E9' : '#8AA99B', fontSize: 14 }}>
+                      {loadingBanks ? 'Loading banks...' : selectedBank ? selectedBank.name : 'Select bank from list (optional)'}
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+                <TextInput
+                  style={styles.input}
+                  value={selectedBank ? selectedBank.name : customBankName}
+                  onChangeText={(t) => {
+                    setSelectedBank(null);
+                    setCustomBankName(t);
+                  }}
+                  placeholder="Or type bank / wallet name (e.g. GTBank, OPay, MTN MoMo)"
+                  placeholderTextColor="#8AA99B"
+                />
+
+                <Text style={styles.label}>ACCOUNT NUMBER (6–16 DIGITS) *</Text>
                 <TextInput
                   style={styles.input}
                   value={accountNumberInput}
                   onChangeText={setAccountNumberInput}
                   keyboardType="number-pad"
-                  maxLength={10}
+                  maxLength={16}
                   placeholder="0123456789"
                   placeholderTextColor="#8AA99B"
                 />
 
-                <Text style={styles.label}>ACCOUNT NAME (VERIFIED BY PAYSTACK)</Text>
+                <Text style={styles.label}>ACCOUNT NAME *</Text>
                 <TextInput
                   style={styles.input}
                   value={accountNameInput}
                   onChangeText={setAccountNameInput}
-                  placeholder="Optional fallback account name"
+                  placeholder="Account holder full name"
                   placeholderTextColor="#8AA99B"
                 />
 
-                <TouchableOpacity
-                  onPress={handleSavePaymentSetup}
-                  disabled={savingPayment}
-                  style={[styles.primaryBtn, { marginTop: 14, opacity: savingPayment ? 0.6 : 1 }]}
-                >
-                  {savingPayment ? (
-                    <ActivityIndicator color="#0B3B2E" />
-                  ) : (
-                    <Text style={styles.primaryBtnText}>Verify & Save Payment Setup</Text>
-                  )}
-                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+                  {store.paymentSetupComplete ? (
+                    <TouchableOpacity
+                      onPress={handleDeletePaymentSetup}
+                      disabled={savingPayment}
+                      style={[styles.secondaryBtn, { flex: 1, borderColor: '#EF4444' }]}
+                    >
+                      <Text style={[styles.secondaryBtnText, { color: '#FCA5A5' }]}>Delete</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity
+                    onPress={handleSavePaymentSetup}
+                    disabled={savingPayment}
+                    style={[styles.primaryBtn, { flex: 2, opacity: savingPayment ? 0.6 : 1 }]}
+                  >
+                    {savingPayment ? (
+                      <ActivityIndicator color="#0B3B2E" />
+                    ) : (
+                      <Text style={styles.primaryBtnText}>Save Payment Setup</Text>
+                    )}
+                  </TouchableOpacity>
+                </View>
               </View>
             ) : null}
           </View>

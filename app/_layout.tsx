@@ -7,7 +7,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { onAuthStateChanged } from 'firebase/auth';
 import app, { auth } from '../firebaseConfig';
 import { startAutoSync, stopAutoSync } from '../services/syncService';
-import { registerPushToken, parseNotificationRoute } from '../services/inventoryService';
+import { getAuthSession, registerPushToken, parseNotificationRoute } from '../services/inventoryService';
 import OnboardingWalkthrough from '../components/OnboardingWalkthrough';
 
 // Keep native splash screen visible until initial auth check completes
@@ -28,6 +28,18 @@ export default function RootLayout() {
 
   useEffect(() => {
     let unsub = () => {};
+    let cancelled = false;
+
+    // Offline-first fast path: open cached session immediately without waiting on network
+    getAuthSession()
+      .then((sess) => {
+        if (cancelled) return;
+        if (sess?.user?.uid && !authCheckedRef.current) {
+          authCheckedRef.current = true;
+          setIsLoggedIn(true);
+        }
+      })
+      .catch(() => {});
 
     try {
       if (!auth) {
@@ -42,12 +54,29 @@ export default function RootLayout() {
         auth,
         (user) => {
           authCheckedRef.current = true;
-          setIsLoggedIn(!!user);
+          if (user) {
+            setIsLoggedIn(true);
+          } else {
+            // Only log out if no valid cached offline session exists
+            getAuthSession()
+              .then((sess) => {
+                if (!cancelled) setIsLoggedIn(Boolean(sess?.user?.uid));
+              })
+              .catch(() => {
+                if (!cancelled) setIsLoggedIn(false);
+              });
+          }
         },
         (error) => {
           console.error('[RootLayout] onAuthStateChanged error:', error);
           authCheckedRef.current = true;
-          setIsLoggedIn(false);
+          getAuthSession()
+            .then((sess) => {
+              if (!cancelled) setIsLoggedIn(Boolean(sess?.user?.uid));
+            })
+            .catch(() => {
+              if (!cancelled) setIsLoggedIn(false);
+            });
         }
       );
     } catch (e) {
@@ -59,13 +88,20 @@ export default function RootLayout() {
     // Safety timeout: if auth hasn't responded in 2.5s, don't trap the user
     const timer = setTimeout(() => {
       if (!authCheckedRef.current) {
-        console.warn('[RootLayout] Auth check timed out after 2.5s, defaulting to loggedOut');
+        console.warn('[RootLayout] Auth check timed out after 2.5s, checking cached session');
         authCheckedRef.current = true;
-        setIsLoggedIn(false);
+        getAuthSession()
+          .then((sess) => {
+            if (!cancelled) setIsLoggedIn(Boolean(sess?.user?.uid));
+          })
+          .catch(() => {
+            if (!cancelled) setIsLoggedIn(false);
+          });
       }
     }, 2500);
 
     return () => {
+      cancelled = true;
       unsub();
       clearTimeout(timer);
     };

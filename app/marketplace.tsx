@@ -12,12 +12,15 @@ import {
   Image,
   Linking,
   Dimensions,
+  RefreshControl,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as WebBrowser from 'expo-web-browser';
+import * as Clipboard from 'expo-clipboard';
+import * as ImagePicker from 'expo-image-picker';
 import { getAuthSession } from '../services/inventoryService';
 import { formatMoney, isPaystackCurrencySupported } from '../services/currencyService';
 import {
@@ -42,6 +45,14 @@ import {
   regenerateDeliveryCode,
   cancelMarketplaceOrder,
   reportMarketplaceListing,
+  submitOrderPaymentProof,
+  confirmOrderPaymentReceived,
+  markOrderRefunded,
+  reportOrderProblem,
+  rateMarketplaceOrder,
+  MarketplaceReportRecord,
+  fetchMyReports,
+  submitReportAppeal,
 } from '../services/marketplaceService';
 import { ActivityRecord, fetchEntityHistory, formatActivityDateTime } from '../services/historyService';
 import { MarketplaceStorePanel } from './marketplace-store';
@@ -51,7 +62,7 @@ type OrdersSubTab = 'purchases' | 'sales';
 
 const NEXT_SELLER_STATUSES: Partial<Record<MarketplaceOrderStatus, MarketplaceOrderStatus[]>> = {
   PAID: ['PREPARING'],
-  PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'],
+  PREPARING: ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED'],
 };
 
 export default function MarketplaceHubScreen() {
@@ -64,6 +75,8 @@ export default function MarketplaceHubScreen() {
   // Shop State
   const [myStoreId, setMyStoreId] = useState<string | null>(null);
   const [shopLoading, setShopLoading] = useState(true);
+  const [shopRefreshing, setShopRefreshing] = useState(false);
+  const [shopOffline, setShopOffline] = useState(false);
   const [shopError, setShopError] = useState<string | null>(null);
   const [listings, setListings] = useState<ShopListing[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -91,7 +104,8 @@ export default function MarketplaceHubScreen() {
     items: [],
   });
   const [showCartModal, setShowCartModal] = useState(false);
-  const [deliveryMode, setDeliveryMode] = useState<'Pickup' | 'Delivery'>('Pickup');
+  const [deliveryMode, setDeliveryMode] = useState<'Pickup' | 'Delivery' | 'Buyer-arranged pickup'>('Pickup');
+  const [checkoutPaymentMethod, setCheckoutPaymentMethod] = useState<'DIRECT_BANK_TRANSFER' | 'PAY_ON_PICKUP' | 'PAY_ON_DELIVERY'>('DIRECT_BANK_TRANSFER');
   const [buyerName, setBuyerName] = useState('');
   const [buyerPhone, setBuyerPhone] = useState('');
   const [buyerEmail, setBuyerEmail] = useState('');
@@ -110,6 +124,20 @@ export default function MarketplaceHubScreen() {
   const [updatingOrder, setUpdatingOrder] = useState(false);
   const [deliveryCodeInput, setDeliveryCodeInput] = useState('');
   const [cancelReasonInput, setCancelReasonInput] = useState('');
+  const [proofPhotoUri, setProofPhotoUri] = useState<string | null>(null);
+  const [transferNoteInput, setTransferNoteInput] = useState('');
+  const [rejectReasonInput, setRejectReasonInput] = useState('');
+  const [disputeCategory, setDisputeCategory] = useState('item_not_received');
+  const [disputeDesc, setDisputeDesc] = useState('');
+  const [disputePhotoUri, setDisputePhotoUri] = useState<string | null>(null);
+  const [showDisputeBox, setShowDisputeBox] = useState(false);
+  const [ratingStars, setRatingStars] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+  const [showReportsModal, setShowReportsModal] = useState(false);
+  const [myFiledReports, setMyFiledReports] = useState<MarketplaceReportRecord[]>([]);
+  const [reportsAgainstMe, setReportsAgainstMe] = useState<MarketplaceReportRecord[]>([]);
+  const [appealDraft, setAppealDraft] = useState<Record<string, string>>({});
+  const [isAdmin, setIsAdmin] = useState(false);
   const [checkoutIdempotencyKey, setCheckoutIdempotencyKey] = useState(() => `chk-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`);
 
   const loadShopAndCart = useCallback(async () => {
@@ -122,6 +150,7 @@ export default function MarketplaceHubScreen() {
         return;
       }
       setCurrencySymbol(user.currency_symbol || '₦');
+      setIsAdmin(Boolean(user.isAdmin || String(user.role || '').toLowerCase() === 'superadmin'));
       setBuyerName((prev) => prev || user.fullName || '');
       setBuyerPhone((prev) => prev || user.phone || '');
       setBuyerEmail((prev) => prev || user.email || '');
@@ -136,12 +165,15 @@ export default function MarketplaceHubScreen() {
       }
       if (shopRes.success) {
         setListings(shopRes.listings);
+        setShopOffline(Boolean(shopRes.offline));
       } else {
+        setShopOffline(false);
         setShopError(shopRes.error || 'Could not load products. Tap to retry.');
       }
       setCart(localCart);
     } finally {
       setShopLoading(false);
+      setShopRefreshing(false);
     }
   }, [router]);
 
@@ -246,10 +278,10 @@ export default function MarketplaceHubScreen() {
     await Linking.openURL(url).catch(() => Alert.alert('Error', 'Could not open WhatsApp.'));
   };
 
-  const handlePayWithPaystack = async () => {
+  const handlePlaceOrder = async () => {
     if (checkingOut || cart.items.length === 0 || !cart.storeId) return;
-    if (!cart.storePaymentEnabled) {
-      Alert.alert('Online Payment Unavailable', 'Seller has not enabled online payment yet.');
+    if (checkoutPaymentMethod === 'DIRECT_BANK_TRANSFER' && !cart.storePaymentEnabled) {
+      Alert.alert('Bank Transfer Unavailable', 'Seller has not configured a payout account yet. Choose Pay on Pickup/Delivery or chat on WhatsApp.');
       return;
     }
     if (deliveryMode === 'Delivery') {
@@ -269,6 +301,7 @@ export default function MarketplaceHubScreen() {
         storeId: cart.storeId,
         items: cart.items.map((it) => ({ listingId: it.listingId, quantity: it.quantity })),
         deliveryOption: deliveryMode,
+        paymentMethod: checkoutPaymentMethod,
         buyerName,
         buyerPhone,
         buyerEmail,
@@ -279,29 +312,26 @@ export default function MarketplaceHubScreen() {
         expectedDeliveryFee: deliveryFee,
         expectedTotal: cartTotal,
       });
-      if (!created.success || !created.authorizationUrl || !created.order || !created.reference) {
-        Alert.alert('Checkout Error', created.error || 'Could not initialize payment.');
+      if (!created.success || !created.order) {
+        Alert.alert('Checkout Error', created.error || 'Could not place order.');
         return;
       }
 
-      await WebBrowser.openBrowserAsync(created.authorizationUrl);
+      const empty = await clearLocalCart();
+      setCart(empty);
+      setCheckoutIdempotencyKey(`chk-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`);
+      setShowCartModal(false);
+      await Promise.all([loadShopAndCart(), loadOrders()]);
+      setOrdersSubTab('purchases');
+      setActiveTab('orders');
+      setSelectedOrder(created.order);
 
-      const verified = await verifyMarketplaceOrder(created.order.id, created.reference);
-      if (verified.success && verified.order?.status === 'PAID') {
-        const empty = await clearLocalCart();
-        setCart(empty);
-        setCheckoutIdempotencyKey(`chk-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`);
-        setShowCartModal(false);
-        Alert.alert('Payment Confirmed', `Order ${verified.order.reference} has been paid.`);
-        await Promise.all([loadShopAndCart(), loadOrders()]);
-        setOrdersSubTab('purchases');
-        setActiveTab('orders');
+      if (created.pendingSync) {
+        Alert.alert('Order Queued (Waiting for Connection)', `Reference ${created.order.reference} saved locally and will sync when internet returns.`);
+      } else if (checkoutPaymentMethod === 'DIRECT_BANK_TRANSFER') {
+        Alert.alert('Order Placed — Awaiting Payment', 'Transfer the exact total to the seller bank details shown on your order, then tap "I Have Paid".');
       } else {
-        await loadOrders();
-        Alert.alert(
-          'Payment Not Confirmed',
-          verified.error || 'Payment was not completed. You can retry from My Purchases.'
-        );
+        Alert.alert('Order Placed', `Order ${created.order.reference} created (${created.order.status}).`);
       }
     } finally {
       setCheckingOut(false);
@@ -371,7 +401,26 @@ export default function MarketplaceHubScreen() {
 
       {/* TAB 1: SHOP */}
       {activeTab === 'shop' ? (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+        <ScrollView
+          contentContainerStyle={{ padding: 16, paddingBottom: 40 }}
+          refreshControl={
+            <RefreshControl
+              refreshing={shopRefreshing}
+              onRefresh={() => {
+                setShopRefreshing(true);
+                loadShopAndCart();
+              }}
+              tintColor="#F59E0B"
+            />
+          }
+        >
+          {shopOffline ? (
+            <View style={{ backgroundColor: '#78350F', borderRadius: 10, padding: 10, marginBottom: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={{ color: '#FDE68A', fontSize: 12, fontWeight: '700', flex: 1 }}>
+                Offline — showing cached products. Pull down to refresh.
+              </Text>
+            </View>
+          ) : null}
           <View style={styles.searchRow}>
             <Ionicons name="search-outline" size={18} color="#8AA99B" />
             <TextInput
@@ -545,6 +594,31 @@ export default function MarketplaceHubScreen() {
             </TouchableOpacity>
           </View>
 
+          {/* Reports / Appeals & Admin Review */}
+          <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+            <TouchableOpacity
+              onPress={async () => {
+                setShowReportsModal(true);
+                const r = await fetchMyReports();
+                if (r.success) {
+                  setMyFiledReports(r.filed);
+                  setReportsAgainstMe(r.againstMe);
+                }
+              }}
+              style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8 }]}
+            >
+              <Text style={styles.secondaryBtnText}>Reports & Appeals</Text>
+            </TouchableOpacity>
+            {isAdmin ? (
+              <TouchableOpacity
+                onPress={() => router.push('/admin-reports' as any)}
+                style={[styles.secondaryBtn, { flex: 1, paddingVertical: 8, borderColor: '#F59E0B' }]}
+              >
+                <Text style={[styles.secondaryBtnText, { color: '#F59E0B' }]}>Admin Review</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+
           {ordersLoading ? (
             <View style={{ paddingVertical: 40, alignItems: 'center' }}>
               <ActivityIndicator size="large" color="#F59E0B" />
@@ -657,6 +731,45 @@ export default function MarketplaceHubScreen() {
               <Text style={styles.detailStore}>
                 {detailListing.storeName} • {detailListing.area || detailListing.city} • {detailListing.stockStatus}
               </Text>
+
+              {/* Store Trust Signals */}
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                {detailListing.storeVerified ? (
+                  <View style={[styles.stockBadge, { backgroundColor: '#065F46' }]}>
+                    <Text style={styles.stockBadgeText}>Verified Store</Text>
+                  </View>
+                ) : null}
+                {(detailListing.storeCompletedOrders || 0) > 0 ? (
+                  <View style={[styles.stockBadge, { backgroundColor: '#1E3A30' }]}>
+                    <Text style={styles.stockBadgeText}>{detailListing.storeCompletedOrders} Completed Orders</Text>
+                  </View>
+                ) : null}
+                {(detailListing.storeRatingCount || 0) > 0 ? (
+                  <View style={[styles.stockBadge, { backgroundColor: '#78350F' }]}>
+                    <Text style={styles.stockBadgeText}>
+                      ★ {Number(detailListing.storeRatingAverage || 0).toFixed(1)} ({detailListing.storeRatingCount})
+                    </Text>
+                  </View>
+                ) : null}
+                {detailListing.storeMemberSince ? (
+                  <View style={[styles.stockBadge, { backgroundColor: '#1E293B' }]}>
+                    <Text style={styles.stockBadgeText}>
+                      Member since {String(detailListing.storeMemberSince).slice(0, 10)}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+
+              {detailListing.storeScamAlertConfirmed ? (
+                <View style={{ backgroundColor: '#7F1D1D', borderRadius: 10, padding: 10, marginTop: 10, borderWidth: 1, borderColor: '#EF4444' }}>
+                  <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '800' }}>
+                    SCAMMER / FRAUD ALERT (ADMIN CONFIRMED)
+                  </Text>
+                  {detailListing.storeScamAlertNote ? (
+                    <Text style={{ color: '#FECACA', fontSize: 11, marginTop: 2 }}>{detailListing.storeScamAlertNote}</Text>
+                  ) : null}
+                </View>
+              ) : null}
 
               {detailListing.description ? (
                 <Text style={styles.detailDesc}>{detailListing.description}</Text>
@@ -841,15 +954,23 @@ export default function MarketplaceHubScreen() {
                   </View>
                 ))}
 
-                {/* Delivery Option */}
-                <Text style={styles.label}>DELIVERY OPTION</Text>
-                <View style={{ flexDirection: 'row', gap: 10 }}>
+                {/* Fulfilment Option */}
+                <Text style={styles.label}>FULFILMENT OPTION</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                   <TouchableOpacity
                     onPress={() => setDeliveryMode('Pickup')}
                     style={[styles.chip, deliveryMode === 'Pickup' && styles.chipActive]}
                   >
                     <Text style={[styles.chipText, deliveryMode === 'Pickup' && styles.chipTextActive]}>
-                      Pickup ({currencySymbol}0)
+                      Pickup (Free)
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={() => setDeliveryMode('Buyer-arranged pickup')}
+                    style={[styles.chip, deliveryMode === 'Buyer-arranged pickup' && styles.chipActive]}
+                  >
+                    <Text style={[styles.chipText, deliveryMode === 'Buyer-arranged pickup' && styles.chipTextActive]}>
+                      Buyer-arranged pickup
                     </Text>
                   </TouchableOpacity>
                   {cart.storeDeliveryOption !== 'Pickup only' ? (
@@ -858,10 +979,39 @@ export default function MarketplaceHubScreen() {
                       style={[styles.chip, deliveryMode === 'Delivery' && styles.chipActive]}
                     >
                       <Text style={[styles.chipText, deliveryMode === 'Delivery' && styles.chipTextActive]}>
-                        Delivery ({cart.hasDeliveryFeeSet ? `${currencySymbol}${cart.storeDeliveryFee}` : 'Fee not set'})
+                        Delivery ({cart.hasDeliveryFeeSet ? formatMoney(cart.storeDeliveryFee, cart.currency || 'NGN') : 'Fee not set'})
                       </Text>
                     </TouchableOpacity>
                   ) : null}
+                </View>
+
+                {/* Payment Method */}
+                <Text style={styles.label}>PAYMENT METHOD</Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  {([
+                    { key: 'DIRECT_BANK_TRANSFER', label: 'Direct Bank Transfer' },
+                    { key: 'PAY_ON_PICKUP', label: 'Pay on Pickup' },
+                    { key: 'PAY_ON_DELIVERY', label: 'Pay on Delivery' },
+                  ] as const).map((pm) => (
+                    <TouchableOpacity
+                      key={pm.key}
+                      onPress={() => setCheckoutPaymentMethod(pm.key)}
+                      style={[styles.chip, checkoutPaymentMethod === pm.key && styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, checkoutPaymentMethod === pm.key && styles.chipTextActive]}>
+                        {pm.label}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                  <View style={[styles.chip, { opacity: 0.5, borderStyle: 'dashed' }]}>
+                    <Text style={styles.chipText}>Protected Payment (Coming Soon)</Text>
+                  </View>
+                </View>
+
+                <View style={{ backgroundColor: '#132A22', borderRadius: 10, padding: 10, marginTop: 10, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                  <Text style={{ color: '#CBD5E1', fontSize: 12 }}>
+                    Direct Transfer = pay seller directly. SmartStock does not hold money. Protected Payment (Escrow) = Coming Soon.
+                  </Text>
                 </View>
 
                 {/* Buyer Checkout Form */}
@@ -871,7 +1021,7 @@ export default function MarketplaceHubScreen() {
                 <Text style={styles.label}>PHONE NUMBER *</Text>
                 <TextInput style={styles.input} value={buyerPhone} onChangeText={setBuyerPhone} keyboardType="phone-pad" placeholder="080..." placeholderTextColor="#8AA99B" />
 
-                <Text style={styles.label}>EMAIL ADDRESS (FOR PAYSTACK) *</Text>
+                <Text style={styles.label}>EMAIL ADDRESS (OPTIONAL)</Text>
                 <TextInput style={styles.input} value={buyerEmail} onChangeText={setBuyerEmail} keyboardType="email-address" autoCapitalize="none" placeholder="you@example.com" placeholderTextColor="#8AA99B" />
 
                 {deliveryMode === 'Delivery' ? (
@@ -907,27 +1057,19 @@ export default function MarketplaceHubScreen() {
                   </View>
                 </View>
 
-                {!isPaystackCurrencySupported(cart.currency || 'NGN') ? (
-                  <View style={styles.warningBox}>
-                    <Text style={styles.warningText}>Online checkout is not available for {cart.currency} yet. Use Chat on WhatsApp with the seller.</Text>
-                  </View>
-                ) : !cart.storePaymentEnabled ? (
-                  <View style={styles.warningBox}>
-                    <Text style={styles.warningText}>Seller has not enabled online payment yet.</Text>
-                  </View>
-                ) : (
-                  <TouchableOpacity
-                    onPress={handlePayWithPaystack}
-                    disabled={checkingOut}
-                    style={[styles.primaryBtn, { marginTop: 16, opacity: checkingOut ? 0.6 : 1 }]}
-                  >
-                    {checkingOut ? (
-                      <ActivityIndicator color="#0B3B2E" />
-                    ) : (
-                      <Text style={styles.primaryBtnText}>Pay with Paystack</Text>
-                    )}
-                  </TouchableOpacity>
-                )}
+                <TouchableOpacity
+                  onPress={handlePlaceOrder}
+                  disabled={checkingOut}
+                  style={[styles.primaryBtn, { marginTop: 16, opacity: checkingOut ? 0.6 : 1 }]}
+                >
+                  {checkingOut ? (
+                    <ActivityIndicator color="#0B3B2E" />
+                  ) : (
+                    <Text style={styles.primaryBtnText}>
+                      {checkoutPaymentMethod === 'DIRECT_BANK_TRANSFER' ? 'Place Order & View Bank Details' : 'Place Order'}
+                    </Text>
+                  )}
+                </TouchableOpacity>
               </>
             )}
           </ScrollView>
@@ -949,10 +1091,71 @@ export default function MarketplaceHubScreen() {
               <View style={styles.orderCard}>
                 <Text style={styles.orderRef}>{selectedOrder.reference}</Text>
                 <Text style={styles.orderMeta}>Status: {selectedOrder.status}</Text>
+                <Text style={styles.orderMeta}>Payment Method: {selectedOrder.payment_method || 'PAYSTACK'}</Text>
                 <Text style={styles.orderMeta}>Store: {selectedOrder.storeName}</Text>
                 <Text style={styles.orderMeta}>Buyer: {selectedOrder.buyerName} ({selectedOrder.buyerPhone})</Text>
                 <Text style={styles.orderMeta}>Delivery: {selectedOrder.deliveryOption}{selectedOrder.buyerAddress ? ` • ${selectedOrder.buyerAddress}` : ''}</Text>
+                {selectedOrder.storeWhatsapp ? (
+                  <TouchableOpacity
+                    onPress={() => {
+                      const digits = String(selectedOrder.storeWhatsapp || '').replace(/[^\d]/g, '');
+                      if (!digits) return;
+                      const txt = encodeURIComponent(`Hello ${selectedOrder.storeName}, regarding order ${selectedOrder.reference}.`);
+                      Linking.openURL(`https://wa.me/${digits}?text=${txt}`).catch(() => {});
+                    }}
+                    style={[styles.secondaryBtn, { marginTop: 10, paddingVertical: 8 }]}
+                  >
+                    <Text style={styles.secondaryBtnText}>Chat on WhatsApp</Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
+
+              {/* Direct Bank Transfer Details for Buyer */}
+              {ordersSubTab === 'purchases' &&
+              selectedOrder.payment_method === 'DIRECT_BANK_TRANSFER' &&
+              selectedOrder.sellerBankDetails &&
+              ['AWAITING_PAYMENT', 'PAYMENT_REJECTED', 'PAYMENT_SUBMITTED'].includes(selectedOrder.status) ? (
+                <View style={[styles.totalBox, { borderColor: '#F59E0B' }]}>
+                  <Text style={styles.label}>DIRECT BANK TRANSFER DETAILS</Text>
+                  <Text style={{ color: '#CBD5E1', fontSize: 11, marginBottom: 8 }}>
+                    Direct Transfer = pay seller directly. SmartStock does not hold money.
+                  </Text>
+                  <Text style={styles.orderMeta}>Bank: {selectedOrder.sellerBankDetails.bankName}</Text>
+                  <Text style={styles.orderMeta}>Account Name: {selectedOrder.sellerBankDetails.accountName}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 6 }}>
+                    <Text style={{ color: '#FBBF24', fontSize: 18, fontWeight: '800' }}>
+                      {selectedOrder.sellerBankDetails.accountNumber}
+                    </Text>
+                    <TouchableOpacity
+                      onPress={async () => {
+                        await Clipboard.setStringAsync(selectedOrder.sellerBankDetails!.accountNumber);
+                        Alert.alert('Copied', 'Account number copied to clipboard.');
+                      }}
+                      style={[styles.chip, styles.chipActive]}
+                    >
+                      <Text style={[styles.chipText, styles.chipTextActive]}>Copy</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <Text style={[styles.orderMeta, { marginTop: 6 }]}>
+                    Amount: {formatMoney(selectedOrder.total, selectedOrder.currency || 'NGN')}
+                  </Text>
+                  <Text style={styles.orderMeta}>Narration / Reference: {selectedOrder.reference}</Text>
+                </View>
+              ) : null}
+
+              {selectedOrder.paymentRejectedReason ? (
+                <View style={{ backgroundColor: '#7F1D1D', borderRadius: 10, padding: 10, marginTop: 10 }}>
+                  <Text style={{ color: '#FCA5A5', fontSize: 12, fontWeight: '800' }}>Payment Not Received</Text>
+                  <Text style={{ color: '#FECACA', fontSize: 12, marginTop: 2 }}>{selectedOrder.paymentRejectedReason}</Text>
+                </View>
+              ) : null}
+
+              {selectedOrder.paymentProofUrl ? (
+                <View style={{ marginTop: 10 }}>
+                  <Text style={styles.label}>PAYMENT PROOF PHOTO</Text>
+                  <Image source={{ uri: selectedOrder.paymentProofUrl }} style={{ width: '100%', height: 180, borderRadius: 10 }} />
+                </View>
+              ) : null}
 
               <Text style={styles.label}>ITEMS</Text>
               {selectedOrder.items.map((it, idx) => (
@@ -1013,7 +1216,110 @@ export default function MarketplaceHubScreen() {
                 </View>
               ) : null}
 
-              {ordersSubTab === 'purchases' && ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(selectedOrder.status) ? (
+              {/* Buyer: I Have Paid (+ optional proof photo) */}
+              {ordersSubTab === 'purchases' && ['AWAITING_PAYMENT', 'PAYMENT_REJECTED'].includes(selectedOrder.status) ? (
+                <View style={{ marginTop: 14, gap: 8, backgroundColor: '#11271F', padding: 12, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                  <Text style={styles.label}>CONFIRM YOUR PAYMENT</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={transferNoteInput}
+                    onChangeText={setTransferNoteInput}
+                    placeholder="Sender name / transfer note (optional)"
+                    placeholderTextColor="#8AA99B"
+                  />
+                  <TouchableOpacity
+                    onPress={async () => {
+                      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.7 });
+                      if (!res.canceled && res.assets?.[0]?.uri) setProofPhotoUri(res.assets[0].uri);
+                    }}
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>
+                      {proofPhotoUri ? 'Proof Photo Selected (Tap to Replace)' : 'Attach Payment Proof Photo (Optional)'}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    disabled={updatingOrder}
+                    onPress={async () => {
+                      setUpdatingOrder(true);
+                      const r = await submitOrderPaymentProof({
+                        orderId: selectedOrder.id,
+                        proofUri: proofPhotoUri,
+                        transferNote: transferNoteInput,
+                      });
+                      setUpdatingOrder(false);
+                      if (r.success && r.order) {
+                        setProofPhotoUri(null);
+                        setTransferNoteInput('');
+                        setSelectedOrder(r.order);
+                        setBuyerOrders((prev) => prev.map((o) => (o.id === r.order!.id ? r.order! : o)));
+                        Alert.alert('Payment Submitted', 'Seller has been notified to confirm payment received.');
+                      } else {
+                        Alert.alert('Error', r.error || 'Could not submit payment confirmation.');
+                      }
+                    }}
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>{updatingOrder ? 'Submitting...' : 'I Have Paid'}</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
+              {/* Seller: Confirm Payment Received / Payment Not Received */}
+              {ordersSubTab === 'sales' && ['PAYMENT_SUBMITTED', 'AWAITING_PAYMENT'].includes(selectedOrder.status) ? (
+                <View style={{ marginTop: 14, gap: 8, backgroundColor: '#11271F', padding: 12, borderRadius: 12, borderWidth: 1, borderColor: '#2A4A3E' }}>
+                  <Text style={styles.label}>SELLER PAYMENT ACKNOWLEDGEMENT</Text>
+                  <TouchableOpacity
+                    disabled={updatingOrder}
+                    onPress={async () => {
+                      setUpdatingOrder(true);
+                      const r = await confirmOrderPaymentReceived({ orderId: selectedOrder.id, decision: 'RECEIVED' });
+                      setUpdatingOrder(false);
+                      if (r.success && r.order) {
+                        setSelectedOrder(r.order);
+                        setSellerOrders((prev) => prev.map((o) => (o.id === r.order!.id ? r.order! : o)));
+                        Alert.alert('Payment Confirmed', 'Order moved to PAID. You can now prepare and dispatch.');
+                      } else {
+                        Alert.alert('Error', r.error || 'Could not confirm payment.');
+                      }
+                    }}
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>Confirm Payment Received</Text>
+                  </TouchableOpacity>
+                  <TextInput
+                    style={styles.input}
+                    value={rejectReasonInput}
+                    onChangeText={setRejectReasonInput}
+                    placeholder="Reason if payment not received..."
+                    placeholderTextColor="#8AA99B"
+                  />
+                  <TouchableOpacity
+                    disabled={updatingOrder}
+                    onPress={async () => {
+                      setUpdatingOrder(true);
+                      const r = await confirmOrderPaymentReceived({
+                        orderId: selectedOrder.id,
+                        decision: 'NOT_RECEIVED',
+                        reason: rejectReasonInput,
+                      });
+                      setUpdatingOrder(false);
+                      if (r.success && r.order) {
+                        setRejectReasonInput('');
+                        setSelectedOrder(r.order);
+                        setSellerOrders((prev) => prev.map((o) => (o.id === r.order!.id ? r.order! : o)));
+                      } else {
+                        Alert.alert('Reason Required', r.error || 'Enter a reason why payment was not received.');
+                      }
+                    }}
+                    style={[styles.secondaryBtn, { borderColor: '#EF4444' }]}
+                  >
+                    <Text style={[styles.secondaryBtnText, { color: '#FCA5A5' }]}>Payment Not Received</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
+
+              {ordersSubTab === 'purchases' && ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED', 'DELIVERED'].includes(selectedOrder.status) ? (
                 <TouchableOpacity
                   disabled={updatingOrder}
                   onPress={async () => {
@@ -1030,12 +1336,12 @@ export default function MarketplaceHubScreen() {
                   style={[styles.primaryBtn, { marginTop: 14 }]}
                 >
                   <Text style={styles.primaryBtnText}>
-                    {selectedOrder.status === 'DELIVERED' ? 'Mark Order Completed' : 'Confirm Receipt'}
+                    {selectedOrder.status === 'DELIVERED' ? 'Mark Order Completed' : 'Item Received'}
                   </Text>
                 </TouchableOpacity>
               ) : null}
 
-              {ordersSubTab === 'purchases' && ['PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_EXPIRED'].includes(selectedOrder.status) ? (
+              {ordersSubTab === 'purchases' && ['AWAITING_PAYMENT', 'PAYMENT_REJECTED', 'PENDING_PAYMENT', 'PAYMENT_FAILED', 'PAYMENT_EXPIRED'].includes(selectedOrder.status) ? (
                 <TouchableOpacity
                   disabled={updatingOrder}
                   onPress={async () => {
@@ -1071,7 +1377,7 @@ export default function MarketplaceHubScreen() {
                 </View>
               ) : null}
 
-              {ordersSubTab === 'sales' && ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(selectedOrder.status) ? (
+              {ordersSubTab === 'sales' && ['READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED'].includes(selectedOrder.status) ? (
                 <View style={{ marginTop: 18, gap: 8 }}>
                   <Text style={styles.label}>ENTER BUYER 6-DIGIT DELIVERY CODE</Text>
                   <TextInput
@@ -1104,7 +1410,7 @@ export default function MarketplaceHubScreen() {
                 </View>
               ) : null}
 
-              {ordersSubTab === 'sales' && ['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'].includes(selectedOrder.status) ? (
+              {ordersSubTab === 'sales' && ['PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED'].includes(selectedOrder.status) ? (
                 <View style={{ marginTop: 18, gap: 8 }}>
                   <Text style={styles.label}>CANCEL PAID ORDER (FLAGS REFUND REQUIRED)</Text>
                   <TextInput
@@ -1134,9 +1440,213 @@ export default function MarketplaceHubScreen() {
                   </TouchableOpacity>
                 </View>
               ) : null}
+
+              {/* Seller: Manual Refund Confirmation for Direct Transfer */}
+              {ordersSubTab === 'sales' && ['REFUND_REQUIRED', 'DISPUTED', 'PAID'].includes(selectedOrder.status) ? (
+                <TouchableOpacity
+                  disabled={updatingOrder}
+                  onPress={async () => {
+                    setUpdatingOrder(true);
+                    const r = await markOrderRefunded(selectedOrder.id, 'Refunded by seller');
+                    setUpdatingOrder(false);
+                    if (r.success && r.order) {
+                      setSelectedOrder(r.order);
+                      setSellerOrders((prev) => prev.map((o) => (o.id === r.order!.id ? r.order! : o)));
+                      Alert.alert('Refund Recorded', 'Order marked as REFUNDED.');
+                    } else {
+                      Alert.alert('Error', r.error || 'Could not mark refunded.');
+                    }
+                  }}
+                  style={[styles.secondaryBtn, { marginTop: 12, borderColor: '#F59E0B' }]}
+                >
+                  <Text style={[styles.secondaryBtnText, { color: '#F59E0B' }]}>Confirm Manual Refund Completed</Text>
+                </TouchableOpacity>
+              ) : null}
+
+              {/* Report Problem / Dispute */}
+              {['PAYMENT_SUBMITTED', 'PAID', 'PREPARING', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY', 'DISPATCHED', 'DELIVERED'].includes(selectedOrder.status) ? (
+                <View style={{ marginTop: 16 }}>
+                  <TouchableOpacity
+                    onPress={() => setShowDisputeBox((v) => !v)}
+                    style={[styles.secondaryBtn, { borderColor: '#EF4444' }]}
+                  >
+                    <Text style={[styles.secondaryBtnText, { color: '#FCA5A5' }]}>Report Problem / Dispute</Text>
+                  </TouchableOpacity>
+                  {showDisputeBox ? (
+                    <View style={{ gap: 8, marginTop: 10 }}>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                        {['item_not_received', 'wrong_item', 'fake_payment_proof', 'fraud', 'abusive', 'other'].map((cat) => (
+                          <TouchableOpacity
+                            key={cat}
+                            onPress={() => setDisputeCategory(cat)}
+                            style={[styles.chip, disputeCategory === cat && styles.chipActive]}
+                          >
+                            <Text style={[styles.chipText, disputeCategory === cat && styles.chipTextActive]}>
+                              {cat.replace(/_/g, ' ')}
+                            </Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                      <TextInput
+                        style={styles.input}
+                        value={disputeDesc}
+                        onChangeText={setDisputeDesc}
+                        placeholder="Describe the problem..."
+                        placeholderTextColor="#8AA99B"
+                      />
+                      <TouchableOpacity
+                        onPress={async () => {
+                          const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], quality: 0.7 });
+                          if (!res.canceled && res.assets?.[0]?.uri) setDisputePhotoUri(res.assets[0].uri);
+                        }}
+                        style={styles.secondaryBtn}
+                      >
+                        <Text style={styles.secondaryBtnText}>{disputePhotoUri ? 'Evidence Photo Selected' : 'Attach Evidence Photo (Optional)'}</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        disabled={updatingOrder}
+                        onPress={async () => {
+                          setUpdatingOrder(true);
+                          const r = await reportOrderProblem({
+                            orderId: selectedOrder.id,
+                            category: disputeCategory,
+                            description: disputeDesc,
+                            evidenceUris: disputePhotoUri ? [disputePhotoUri] : [],
+                          });
+                          setUpdatingOrder(false);
+                          if (r.success && r.order) {
+                            setShowDisputeBox(false);
+                            setDisputeDesc('');
+                            setDisputePhotoUri(null);
+                            setSelectedOrder(r.order);
+                            Alert.alert('Dispute Opened', 'Your report has been recorded and the other party has been notified.');
+                          } else {
+                            Alert.alert('Error', r.error || 'Could not submit problem report.');
+                          }
+                        }}
+                        style={[styles.primaryBtn, { backgroundColor: '#EF4444' }]}
+                      >
+                        <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>Submit Problem Report</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {/* Buyer Rating (unlocked ONLY after COMPLETED or resolved dispute) */}
+              {ordersSubTab === 'purchases' &&
+              (selectedOrder.status === 'COMPLETED' || selectedOrder.dispute_status === 'RESOLVED') &&
+              !selectedOrder.buyerRating ? (
+                <View style={{ marginTop: 16, gap: 8, backgroundColor: '#11271F', padding: 12, borderRadius: 12 }}>
+                  <Text style={styles.label}>RATE THIS ORDER</Text>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {[1, 2, 3, 4, 5].map((s) => (
+                      <TouchableOpacity
+                        key={s}
+                        onPress={() => setRatingStars(s)}
+                        style={[styles.chip, ratingStars >= s && styles.chipActive]}
+                      >
+                        <Text style={[styles.chipText, ratingStars >= s && styles.chipTextActive]}>★ {s}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <TextInput
+                    style={styles.input}
+                    value={ratingComment}
+                    onChangeText={setRatingComment}
+                    placeholder="Optional review comment..."
+                    placeholderTextColor="#8AA99B"
+                  />
+                  <TouchableOpacity
+                    disabled={updatingOrder}
+                    onPress={async () => {
+                      setUpdatingOrder(true);
+                      const r = await rateMarketplaceOrder({ orderId: selectedOrder.id, rating: ratingStars, comment: ratingComment });
+                      setUpdatingOrder(false);
+                      if (r.success && r.order) {
+                        setRatingComment('');
+                        setSelectedOrder(r.order);
+                        setBuyerOrders((prev) => prev.map((o) => (o.id === r.order!.id ? r.order! : o)));
+                        Alert.alert('Thank You', 'Your rating has been saved.');
+                      } else {
+                        Alert.alert('Error', r.error || 'Could not submit rating.');
+                      }
+                    }}
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>Submit Rating</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : null}
             </ScrollView>
           </View>
         ) : null}
+      </Modal>
+
+      {/* REPORTS & APPEALS MODAL */}
+      <Modal visible={showReportsModal} animationType="slide" onRequestClose={() => setShowReportsModal(false)}>
+        <View style={[styles.container, { paddingTop: Math.max(insets.top, 14) }]}>
+          <View style={styles.header}>
+            <TouchableOpacity onPress={() => setShowReportsModal(false)} style={styles.iconBtn}>
+              <Ionicons name="close" size={20} color="#FDF6E9" />
+            </TouchableOpacity>
+            <Text style={styles.headerTitle}>Reports & Appeals</Text>
+            <View style={{ width: 36 }} />
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+            <Text style={styles.label}>REPORTS AGAINST YOU ({reportsAgainstMe.length})</Text>
+            {reportsAgainstMe.length === 0 ? (
+              <Text style={styles.orderMeta}>No reports against your account.</Text>
+            ) : (
+              reportsAgainstMe.map((rep) => (
+                <View key={rep.id} style={styles.orderCard}>
+                  <Text style={styles.orderRef}>{rep.category} • {rep.status}</Text>
+                  <Text style={styles.orderMeta}>{rep.description}</Text>
+                  {rep.appealStatus === 'SUBMITTED' ? (
+                    <Text style={{ color: '#34D399', fontSize: 12, marginTop: 6 }}>Appeal submitted: {rep.appealText}</Text>
+                  ) : (
+                    <View style={{ marginTop: 8, gap: 6 }}>
+                      <TextInput
+                        style={styles.input}
+                        value={appealDraft[rep.id] || ''}
+                        onChangeText={(t) => setAppealDraft((p) => ({ ...p, [rep.id]: t }))}
+                        placeholder="Write your appeal / response..."
+                        placeholderTextColor="#8AA99B"
+                      />
+                      <TouchableOpacity
+                        onPress={async () => {
+                          const r = await submitReportAppeal({ reportId: rep.id, appealText: appealDraft[rep.id] || '' });
+                          if (r.success && r.report) {
+                            setReportsAgainstMe((prev) => prev.map((x) => (x.id === rep.id ? r.report! : x)));
+                            Alert.alert('Appeal Submitted', 'Admin will review your response.');
+                          } else {
+                            Alert.alert('Error', r.error || 'Could not submit appeal.');
+                          }
+                        }}
+                        style={styles.primaryBtn}
+                      >
+                        <Text style={styles.primaryBtnText}>Submit Appeal</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+              ))
+            )}
+
+            <Text style={[styles.label, { marginTop: 18 }]}>REPORTS YOU FILED ({myFiledReports.length})</Text>
+            {myFiledReports.length === 0 ? (
+              <Text style={styles.orderMeta}>You have not filed any reports.</Text>
+            ) : (
+              myFiledReports.map((rep) => (
+                <View key={rep.id} style={styles.orderCard}>
+                  <Text style={styles.orderRef}>{rep.category} • {rep.status}</Text>
+                  <Text style={styles.orderMeta}>{rep.description}</Text>
+                  {rep.adminNote ? <Text style={styles.orderMeta}>Admin note: {rep.adminNote}</Text> : null}
+                </View>
+              ))
+            )}
+          </ScrollView>
+        </View>
       </Modal>
     </View>
   );

@@ -36,15 +36,30 @@ export interface MarketplaceStore {
   deliveryOption: string;
   deliveryFee?: number | null;
   hasDeliveryFeeSet?: boolean;
+  freeDeliveryThreshold?: number | null;
+  dispatchTime?: string;
+  returnPolicy?: string;
+  minimumOrder?: number | null;
+  paymentMethods?: string[];
+  fulfilmentOptions?: string[];
   currency?: string;
   settlementCurrency?: string;
   settlementCountry?: string;
   logoUrl: string | null;
   paymentSetupComplete?: boolean;
+  payoutMode?: string;
+  providerType?: string;
   bankName?: string;
   bankCode?: string;
   accountLast4?: string;
   accountName?: string;
+  verifiedStore?: boolean;
+  completedOrders?: number;
+  ratingAverage?: number;
+  ratingCount?: number;
+  scamAlertConfirmed?: boolean;
+  scamAlertNote?: string;
+  pendingSync?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,7 +70,20 @@ export interface ShopListing extends MarketplaceListing {
   storeDeliveryOption: string;
   storeDeliveryFee: number;
   hasDeliveryFeeSet: boolean;
+  storeFreeDeliveryThreshold?: number | null;
+  storeDispatchTime?: string;
+  storeReturnPolicy?: string;
+  storeMinimumOrder?: number | null;
+  storePaymentMethods?: string[];
+  storeFulfilmentOptions?: string[];
   storePaymentEnabled: boolean;
+  storeVerified?: boolean;
+  storeCompletedOrders?: number;
+  storeRatingAverage?: number;
+  storeRatingCount?: number;
+  storeMemberSince?: string | null;
+  storeScamAlertConfirmed?: boolean;
+  storeScamAlertNote?: string;
   storeLogoUrl: string | null;
 }
 
@@ -93,6 +121,9 @@ export interface PaystackBank {
 }
 
 export type MarketplaceOrderStatus =
+  | 'AWAITING_PAYMENT'
+  | 'PAYMENT_SUBMITTED'
+  | 'PAYMENT_REJECTED'
   | 'PENDING_PAYMENT'
   | 'PAID'
   | 'PAYMENT_FAILED'
@@ -101,9 +132,11 @@ export type MarketplaceOrderStatus =
   | 'PREPARING'
   | 'READY_FOR_PICKUP'
   | 'OUT_FOR_DELIVERY'
+  | 'DISPATCHED'
   | 'DELIVERED'
   | 'COMPLETED'
   | 'CANCELLED'
+  | 'DISPUTED'
   | 'REFUND_REQUIRED'
   | 'REFUNDED'
   | 'CHARGEBACK';
@@ -122,6 +155,28 @@ export interface MarketplaceOrder {
   id: string;
   reference: string;
   status: MarketplaceOrderStatus;
+  payment_method?: string;
+  payment_provider?: string;
+  provider_reference?: string;
+  escrow_status?: string;
+  release_status?: string;
+  dispute_status?: string;
+  sellerBankDetails?: {
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    settlementCurrency?: string;
+  } | null;
+  paymentProofUrl?: string | null;
+  paymentTransferNote?: string;
+  paymentRejectedReason?: string;
+  paymentSubmittedAt?: string;
+  paymentConfirmedAt?: string;
+  disputeCategory?: string;
+  buyerRating?: number;
+  buyerRatingComment?: string;
+  storeWhatsapp?: string;
+  pendingSync?: boolean;
   buyerId: string;
   sellerId: string;
   sellerOrgId?: string;
@@ -134,7 +189,7 @@ export interface MarketplaceOrder {
   subtotal: number;
   deliveryFee: number;
   total: number;
-  deliveryOption: 'Pickup' | 'Delivery';
+  deliveryOption: 'Pickup' | 'Delivery' | 'Buyer-arranged pickup';
   buyerName: string;
   buyerPhone: string;
   buyerEmail: string;
@@ -149,6 +204,27 @@ export interface MarketplaceOrder {
   paidAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MarketplaceReportRecord {
+  id: string;
+  reporterUid: string;
+  storeId?: string;
+  listingId?: string;
+  orderId?: string;
+  orderReference?: string;
+  targetUid?: string;
+  category: string;
+  description: string;
+  evidenceUrls?: string[];
+  status: 'Open' | 'Under Review' | 'Resolved' | 'Dismissed' | 'Action Taken';
+  appealStatus?: 'NONE' | 'SUBMITTED';
+  appealText?: string;
+  appealEvidenceUrls?: string[];
+  adminAction?: string;
+  adminNote?: string;
+  createdAt: string;
+  updatedAt?: string;
 }
 
 export interface MarketplaceListing {
@@ -365,9 +441,15 @@ export async function saveMyStore(input: {
   whatsapp: string;
   deliveryOption: string;
   deliveryFee?: number | null;
+  freeDeliveryThreshold?: number | null;
+  minimumOrder?: number | null;
+  dispatchTime?: string;
+  returnPolicy?: string;
+  paymentMethods?: string[];
+  fulfilmentOptions?: string[];
   currency?: string;
   logoUrl?: string | null;
-}): Promise<{ success: boolean; store?: MarketplaceStore; isValidation?: boolean; error?: string }> {
+}): Promise<{ success: boolean; store?: MarketplaceStore; pendingSync?: boolean; isValidation?: boolean; error?: string }> {
   const { token, user } = await getAuthSession();
   const uid = String(user?.uid || user?.id || '').trim();
   const orgId = String(user?.org_id || uid).trim();
@@ -389,24 +471,39 @@ export async function saveMyStore(input: {
   if (!String(input.deliveryOption || '').trim()) return { success: false, isValidation: true, error: 'Delivery option is required.' };
 
   const cleanLogo = input.logoUrl && !isQrImageUri(input.logoUrl) ? input.logoUrl : null;
-  const uploadedLogo = cleanLogo ? await uploadMarketplacePhoto(orgId, `store_${uid}`, cleanLogo) : null;
+  let uploadedLogo: string | null = cleanLogo;
+  if (cleanLogo && !cleanLogo.startsWith('https://')) {
+    try {
+      uploadedLogo = await uploadMarketplacePhoto(orgId, `store_${uid}`, cleanLogo);
+    } catch {
+      uploadedLogo = cleanLogo;
+    }
+  }
+
+  const payload = {
+    name: input.name.trim(),
+    category: input.category.trim(),
+    city: input.city.trim(),
+    area: input.area.trim(),
+    whatsapp: normalizedWa,
+    deliveryOption: input.deliveryOption.trim(),
+    deliveryFee: input.deliveryFee === undefined ? undefined : input.deliveryFee,
+    ...(input.freeDeliveryThreshold !== undefined ? { freeDeliveryThreshold: input.freeDeliveryThreshold } : {}),
+    ...(input.minimumOrder !== undefined ? { minimumOrder: input.minimumOrder } : {}),
+    ...(input.dispatchTime !== undefined ? { dispatchTime: input.dispatchTime } : {}),
+    ...(input.returnPolicy !== undefined ? { returnPolicy: input.returnPolicy } : {}),
+    ...(input.paymentMethods ? { paymentMethods: input.paymentMethods } : {}),
+    ...(input.fulfilmentOptions ? { fulfilmentOptions: input.fulfilmentOptions } : {}),
+    ...(input.currency ? { currency: input.currency.trim().toUpperCase() } : {}),
+    logoUrl: uploadedLogo && uploadedLogo.startsWith('https://') ? uploadedLogo : null,
+  };
 
   const path = '/api/marketplace/store/save';
   try {
     const res = await fetch(`${BACKEND_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        name: input.name.trim(),
-        category: input.category.trim(),
-        city: input.city.trim(),
-        area: input.area.trim(),
-        whatsapp: normalizedWa,
-        deliveryOption: input.deliveryOption.trim(),
-        deliveryFee: input.deliveryFee === undefined ? undefined : input.deliveryFee,
-        ...(input.currency ? { currency: input.currency.trim().toUpperCase() } : {}),
-        logoUrl: uploadedLogo,
-      }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data?.store) {
@@ -415,9 +512,35 @@ export async function saveMyStore(input: {
     }
     const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not save store');
     return { success: false, isValidation: formatted.isValidation, error: formatted.message };
-  } catch (e: any) {
-    console.warn(`[Marketplace API] POST ${path} -> NETWORK_ERROR`);
-    return { success: false, isValidation: false, error: `Could not save store (Network): ${e?.message || 'Connection failed.'}` };
+  } catch {
+    console.warn(`[Marketplace API] POST ${path} -> NETWORK_ERROR (saving offline Pending Sync)`);
+    const now = new Date().toISOString();
+    const offlineStore: MarketplaceStore = {
+      id: user?.org_id || uid,
+      ownerId: uid,
+      org_id: user?.org_id || '',
+      name: payload.name,
+      category: payload.category,
+      city: payload.city,
+      area: payload.area,
+      whatsapp: payload.whatsapp,
+      deliveryOption: payload.deliveryOption,
+      deliveryFee: payload.deliveryFee ?? null,
+      freeDeliveryThreshold: payload.freeDeliveryThreshold ?? null,
+      minimumOrder: payload.minimumOrder ?? null,
+      dispatchTime: payload.dispatchTime || '',
+      returnPolicy: payload.returnPolicy || '',
+      paymentMethods: payload.paymentMethods,
+      fulfilmentOptions: payload.fulfilmentOptions,
+      currency: payload.currency || 'NGN',
+      logoUrl: cleanLogo,
+      pendingSync: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await AsyncStorage.setItem(storeCacheKey(uid, user?.org_id), JSON.stringify(offlineStore)).catch(() => {});
+    await AsyncStorage.setItem(`smartstock_pending_store_sync_${cacheScope(uid, user?.org_id)}`, JSON.stringify(payload)).catch(() => {});
+    return { success: true, store: offlineStore, pendingSync: true };
   }
 }
 
@@ -733,27 +856,53 @@ function cartCacheKey(uid: string, orgId?: string): string {
   return `marketplace_cart_v1:${String(orgId || 'personal')}:${String(uid || 'anon')}`;
 }
 
+const SHOP_CACHE_KEY = 'smartstock_shop_listings_cache_v1';
+
 export async function fetchShopListings(filters?: {
   search?: string;
   category?: string;
   city?: string;
   area?: string;
   storeId?: string;
-}): Promise<{ success: boolean; listings: ShopListing[]; error?: string }> {
+}): Promise<{ success: boolean; listings: ShopListing[]; offline?: boolean; error?: string }> {
   const path = '/api/marketplace/shop/listings';
   try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     const res = await fetch(`${BACKEND_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(filters || {}),
+      ...(controller ? { signal: controller.signal } : {}),
     });
+    if (timeoutId) clearTimeout(timeoutId);
     const data = await res.json().catch(() => ({}));
     if (res.ok && Array.isArray(data?.listings)) {
-      return { success: true, listings: data.listings };
+      if (!filters || (!filters.search && !filters.category && !filters.storeId)) {
+        await AsyncStorage.setItem(SHOP_CACHE_KEY, JSON.stringify(data.listings)).catch(() => {});
+      }
+      return { success: true, listings: data.listings, offline: false };
     }
-    formatMarketplaceApiError('POST', path, res.status, data, 'Could not load products');
-    return { success: false, listings: [], error: 'Could not load products. Tap to retry.' };
-  } catch {
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not load products');
+    const cachedRaw = await AsyncStorage.getItem(SHOP_CACHE_KEY).catch(() => null);
+    if (cachedRaw) {
+      const cached = JSON.parse(cachedRaw);
+      if (Array.isArray(cached) && cached.length > 0) {
+        return { success: true, listings: cached, offline: true, error: formatted.message };
+      }
+    }
+    return { success: false, listings: [], error: formatted.message || 'Could not load products. Tap to retry.' };
+  } catch (e: any) {
+    console.warn(`[Marketplace API] POST ${path} -> ${e?.name === 'AbortError' ? 'TIMEOUT_12S' : 'NETWORK_ERROR'}`);
+    try {
+      const cachedRaw = await AsyncStorage.getItem(SHOP_CACHE_KEY);
+      if (cachedRaw) {
+        const cached = JSON.parse(cachedRaw);
+        if (Array.isArray(cached)) {
+          return { success: true, listings: cached, offline: true };
+        }
+      }
+    } catch {}
     return { success: false, listings: [], error: 'Could not load products. Tap to retry.' };
   }
 }
@@ -915,18 +1064,23 @@ export async function fetchPaystackBanks(options?: {
 }
 
 export async function saveSellerPaymentSetup(input: {
-  bankCode: string;
+  bankCode?: string;
   bankName: string;
   accountNumber: string;
-  accountName?: string;
+  accountName: string;
+  providerType?: 'bank' | 'wallet';
+  mode?: 'direct' | 'paystack';
   country?: string;
   settlementCurrency?: string;
 }): Promise<{ success: boolean; store?: MarketplaceStore; error?: string }> {
   const { token, user } = await getAuthSession();
   if (!token) return { success: false, error: 'Session expired. Please log in again.' };
-  if (!input.bankCode || !input.bankName) return { success: false, error: 'Select a bank.' };
+  if (!String(input.bankName || '').trim()) return { success: false, error: 'Enter or select a bank / wallet provider.' };
   const cleanAcct = String(input.accountNumber || '').replace(/\s+/g, '');
-  if (!/^\d{6,16}$/.test(cleanAcct)) return { success: false, error: 'Enter a valid account number.' };
+  if (!/^\d{6,16}$/.test(cleanAcct)) return { success: false, error: 'Account number must be 6 to 16 digits.' };
+  if (!String(input.accountName || '').trim() && !input.bankCode) {
+    return { success: false, error: 'Account name is required.' };
+  }
 
   const path = '/api/marketplace/store/payment-setup';
   try {
@@ -934,10 +1088,12 @@ export async function saveSellerPaymentSetup(input: {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
-        bankCode: input.bankCode,
-        bankName: input.bankName,
+        bankCode: String(input.bankCode || '').trim(),
+        bankName: input.bankName.trim(),
         accountNumber: cleanAcct,
         accountName: String(input.accountName || '').trim(),
+        providerType: input.providerType || 'bank',
+        mode: input.mode || (input.bankCode ? 'paystack' : 'direct'),
         ...(input.country ? { country: input.country } : {}),
         ...(input.settlementCurrency ? { settlementCurrency: input.settlementCurrency } : {}),
       }),
@@ -957,10 +1113,36 @@ export async function saveSellerPaymentSetup(input: {
   }
 }
 
+export async function deleteSellerPaymentSetup(): Promise<{ success: boolean; store?: MarketplaceStore; error?: string }> {
+  const { token, user } = await getAuthSession();
+  if (!token) return { success: false, error: 'Session expired. Please log in again.' };
+  const path = '/api/marketplace/store/payment-delete';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.store) {
+      const uid = String(user?.uid || user?.id || '').trim();
+      if (uid) {
+        await AsyncStorage.setItem(storeCacheKey(uid, user?.org_id), JSON.stringify(data.store)).catch(() => {});
+      }
+      return { success: true, store: data.store };
+    }
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not remove payment setup');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: `Could not remove payment setup: ${e?.message || 'Network error.'}` };
+  }
+}
+
 export async function createMarketplaceOrder(input: {
   storeId: string;
   items: Array<{ listingId: string; quantity: number }>;
-  deliveryOption: 'Pickup' | 'Delivery';
+  deliveryOption: 'Pickup' | 'Delivery' | 'Buyer-arranged pickup';
+  paymentMethod?: 'DIRECT_BANK_TRANSFER' | 'PAY_ON_PICKUP' | 'PAY_ON_DELIVERY' | 'PAYSTACK';
   buyerName: string;
   buyerPhone: string;
   buyerEmail: string;
@@ -968,41 +1150,79 @@ export async function createMarketplaceOrder(input: {
   buyerArea?: string;
   buyerCity?: string;
   idempotencyKey?: string;
+  clientReference?: string;
   expectedDeliveryFee?: number;
   expectedTotal?: number;
-}): Promise<{ success: boolean; order?: MarketplaceOrder; authorizationUrl?: string; reference?: string; error?: string }> {
-  const { token } = await getAuthSession();
+}): Promise<{ success: boolean; pendingSync?: boolean; order?: MarketplaceOrder; authorizationUrl?: string; reference?: string; error?: string }> {
+  const { token, user } = await getAuthSession();
   if (!token) return { success: false, error: 'Session expired. Please log in again.' };
 
   if (!input.buyerName.trim()) return { success: false, error: 'Full name is required.' };
   if (!input.buyerPhone.trim()) return { success: false, error: 'Phone number is required.' };
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.buyerEmail.trim())) {
+  const pm = input.paymentMethod || 'PAYSTACK';
+  if (pm === 'PAYSTACK' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.buyerEmail.trim())) {
     return { success: false, error: 'Valid email address is required for Paystack payment.' };
   }
   if (input.deliveryOption === 'Delivery' && !String(input.buyerAddress || '').trim()) {
     return { success: false, error: 'Delivery address is required when Delivery is selected.' };
   }
 
+  const clientReference = input.clientReference || `MKT-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
   const path = '/api/marketplace/orders/create';
   try {
     const res = await fetch(`${BACKEND_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify(input),
+      body: JSON.stringify({ ...input, paymentMethod: pm, clientReference }),
     });
     const data = await res.json().catch(() => ({}));
-    if (res.ok && data?.authorizationUrl && data?.order) {
+    if (res.ok && data?.order) {
       return {
         success: true,
         order: data.order,
-        authorizationUrl: data.authorizationUrl,
+        authorizationUrl: data.authorizationUrl || '',
         reference: data.reference || data.order.reference,
       };
     }
-    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not start checkout');
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not place order');
     return { success: false, error: formatted.message };
   } catch (e: any) {
-    return { success: false, error: `Could not start checkout: ${e?.message || 'Network error.'}` };
+    if (pm !== 'PAYSTACK' && user?.uid) {
+      // Queue direct/manual order offline with idempotency key + clientReference
+      const queueKey = `smartstock_pending_orders_${user.uid}`;
+      const existingRaw = await AsyncStorage.getItem(queueKey).catch(() => null);
+      const list = existingRaw ? JSON.parse(existingRaw) : [];
+      list.push({ ...input, paymentMethod: pm, clientReference, queuedAt: new Date().toISOString() });
+      await AsyncStorage.setItem(queueKey, JSON.stringify(list)).catch(() => {});
+      return {
+        success: true,
+        pendingSync: true,
+        reference: clientReference,
+        order: {
+          id: clientReference,
+          reference: clientReference,
+          status: 'AWAITING_PAYMENT',
+          payment_method: pm,
+          buyerId: user.uid,
+          sellerId: '',
+          storeId: input.storeId,
+          storeName: 'Store (Waiting for Connection)',
+          items: [],
+          subtotal: input.expectedTotal || 0,
+          deliveryFee: input.expectedDeliveryFee || 0,
+          total: input.expectedTotal || 0,
+          deliveryOption: input.deliveryOption,
+          buyerName: input.buyerName,
+          buyerPhone: input.buyerPhone,
+          buyerEmail: input.buyerEmail,
+          buyerAddress: input.buyerAddress,
+          pendingSync: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      };
+    }
+    return { success: false, error: `Could not place order: ${e?.message || 'Network error.'}` };
   }
 }
 
@@ -1171,6 +1391,260 @@ export async function reportMarketplaceListing(
     const data = await res.json().catch(() => ({}));
     if (res.ok && data?.success) return { success: true };
     const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit report');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function submitOrderPaymentProof(input: {
+  orderId: string;
+  proofUri?: string | null;
+  transferNote?: string;
+}): Promise<{ success: boolean; order?: MarketplaceOrder; error?: string }> {
+  const { token, user } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  let proofUrl: string | null = null;
+  if (input.proofUri) {
+    proofUrl = input.proofUri.startsWith('https://')
+      ? input.proofUri
+      : await uploadMarketplacePhoto(user?.org_id || 'proof', `proof_${input.orderId}`, input.proofUri);
+  }
+  const path = '/api/marketplace/orders/submit-payment-proof';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        orderId: input.orderId,
+        ...(proofUrl ? { proofUrl } : {}),
+        ...(input.transferNote ? { transferNote: input.transferNote } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.order) return { success: true, order: data.order };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit payment confirmation');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function confirmOrderPaymentReceived(input: {
+  orderId: string;
+  decision: 'RECEIVED' | 'NOT_RECEIVED';
+  reason?: string;
+}): Promise<{ success: boolean; order?: MarketplaceOrder; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  const path = '/api/marketplace/orders/confirm-payment-received';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.order) return { success: true, order: data.order };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not update payment status');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function markOrderRefunded(orderId: string, note?: string): Promise<{ success: boolean; order?: MarketplaceOrder; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  const path = '/api/marketplace/orders/mark-refunded';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ orderId, note }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.order) return { success: true, order: data.order };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not mark refunded');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function reportOrderProblem(input: {
+  orderId: string;
+  category: string;
+  description: string;
+  evidenceUris?: string[];
+}): Promise<{ success: boolean; order?: MarketplaceOrder; report?: MarketplaceReportRecord; error?: string }> {
+  const { token, user } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  let evidenceUrls: string[] = [];
+  if (Array.isArray(input.evidenceUris) && input.evidenceUris.length > 0) {
+    const up = await uploadMarketplacePhotosBatch(user?.org_id || 'dispute', `disp_${input.orderId}`, input.evidenceUris);
+    evidenceUrls = up.uploadedUrls;
+  }
+  const path = '/api/marketplace/orders/report-problem';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        orderId: input.orderId,
+        category: input.category,
+        description: input.description,
+        evidenceUrls,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.order) return { success: true, order: data.order, report: data.report };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit problem report');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function rateMarketplaceOrder(input: {
+  orderId: string;
+  rating: number;
+  comment?: string;
+}): Promise<{ success: boolean; order?: MarketplaceOrder; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  const path = '/api/marketplace/orders/rate';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.order) return { success: true, order: data.order };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit rating');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function createMarketplaceReport(input: {
+  storeId?: string;
+  listingId?: string;
+  orderId?: string;
+  targetUid?: string;
+  category: string;
+  description: string;
+  evidenceUris?: string[];
+}): Promise<{ success: boolean; report?: MarketplaceReportRecord; error?: string }> {
+  const { token, user } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  let evidenceUrls: string[] = [];
+  if (Array.isArray(input.evidenceUris) && input.evidenceUris.length > 0) {
+    const up = await uploadMarketplacePhotosBatch(user?.org_id || 'report', `rep_${Date.now()}`, input.evidenceUris);
+    evidenceUrls = up.uploadedUrls;
+  }
+  const path = '/api/marketplace/reports/create';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ ...input, evidenceUrls }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.report) return { success: true, report: data.report };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit report');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function fetchMyReports(): Promise<{ success: boolean; filed: MarketplaceReportRecord[]; againstMe: MarketplaceReportRecord[]; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, filed: [], againstMe: [], error: 'Please log in again.' };
+  const path = '/api/marketplace/reports/mine';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success) return { success: true, filed: data.filed || [], againstMe: data.againstMe || [] };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not load reports');
+    return { success: false, filed: [], againstMe: [], error: formatted.message };
+  } catch (e: any) {
+    return { success: false, filed: [], againstMe: [], error: e?.message || 'Network error.' };
+  }
+}
+
+export async function submitReportAppeal(input: {
+  reportId: string;
+  appealText: string;
+  evidenceUris?: string[];
+}): Promise<{ success: boolean; report?: MarketplaceReportRecord; error?: string }> {
+  const { token, user } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  let evidenceUrls: string[] = [];
+  if (Array.isArray(input.evidenceUris) && input.evidenceUris.length > 0) {
+    const up = await uploadMarketplacePhotosBatch(user?.org_id || 'appeal', `app_${input.reportId}`, input.evidenceUris);
+    evidenceUrls = up.uploadedUrls;
+  }
+  const path = '/api/marketplace/reports/appeal';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ reportId: input.reportId, appealText: input.appealText, evidenceUrls }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.report) return { success: true, report: data.report };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not submit appeal');
+    return { success: false, error: formatted.message };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Network error.' };
+  }
+}
+
+export async function fetchAdminReports(): Promise<{ success: boolean; reports: MarketplaceReportRecord[]; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, reports: [], error: 'Please log in again.' };
+  const path = '/api/marketplace/admin/reports/list';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && Array.isArray(data?.reports)) return { success: true, reports: data.reports };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not load admin reports');
+    return { success: false, reports: [], error: formatted.message };
+  } catch (e: any) {
+    return { success: false, reports: [], error: e?.message || 'Network error.' };
+  }
+}
+
+export async function reviewAdminReport(input: {
+  reportId: string;
+  status: 'Open' | 'Under Review' | 'Resolved' | 'Dismissed' | 'Action Taken';
+  action?: string;
+  adminNote?: string;
+}): Promise<{ success: boolean; report?: MarketplaceReportRecord; error?: string }> {
+  const { token } = await getAuthSession();
+  if (!token) return { success: false, error: 'Please log in again.' };
+  const path = '/api/marketplace/admin/reports/review';
+  try {
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.report) return { success: true, report: data.report };
+    const formatted = formatMarketplaceApiError('POST', path, res.status, data, 'Could not review report');
     return { success: false, error: formatted.message };
   } catch (e: any) {
     return { success: false, error: e?.message || 'Network error.' };

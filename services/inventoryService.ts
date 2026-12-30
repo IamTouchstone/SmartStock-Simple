@@ -5,6 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
+import * as Crypto from 'expo-crypto';
 import * as ImageManipulator from 'expo-image-manipulator';
 import {
   addToOutbox,
@@ -262,7 +263,65 @@ export async function saveAuthSession(token: string, user: any) {
   }
 }
 
-async function loadStoredUser(): Promise<any | null> {
+const OFFLINE_CRED_KEY = 'smartstock_offline_cred_v1';
+const OFFLINE_USER_BACKUP_KEY = 'smartstock_offline_user_v1';
+
+export async function saveOfflineCredentialVerifier(email: string, password: string, userProfile: any): Promise<void> {
+  try {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !password || !userProfile?.uid) return;
+    const salt = `${userProfile.uid}:${cleanEmail}`;
+    const digest = await Crypto.digestStringAsync(
+      Crypto.CryptoDigestAlgorithm.SHA256,
+      `${salt}:${password}`
+    );
+    const payload = JSON.stringify({ email: cleanEmail, hash: digest, uid: userProfile.uid, updatedAt: Date.now() });
+    const profileStr = JSON.stringify(userProfile);
+    if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
+      await SecureStore.setItemAsync(OFFLINE_CRED_KEY, payload);
+      await SecureStore.setItemAsync(OFFLINE_USER_BACKUP_KEY, profileStr);
+    } else {
+      await AsyncStorage.setItem(OFFLINE_CRED_KEY, payload);
+      await AsyncStorage.setItem(OFFLINE_USER_BACKUP_KEY, profileStr);
+    }
+  } catch {}
+}
+
+export async function verifyOfflineCredentials(
+  email: string,
+  password: string
+): Promise<{ valid: boolean; user?: any }> {
+  try {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!cleanEmail || !password) return { valid: false };
+    let raw: string | null = null;
+    let userRaw: string | null = null;
+    if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {
+      raw = await SecureStore.getItemAsync(OFFLINE_CRED_KEY);
+      userRaw = await SecureStore.getItemAsync(OFFLINE_USER_BACKUP_KEY);
+    } else {
+      raw = await AsyncStorage.getItem(OFFLINE_CRED_KEY);
+      userRaw = await AsyncStorage.getItem(OFFLINE_USER_BACKUP_KEY);
+    }
+    if (!raw || !userRaw) return { valid: false };
+    const parsed = JSON.parse(raw);
+    const user = JSON.parse(userRaw);
+    if (!parsed?.email || parsed.email !== cleanEmail || !parsed.hash || !user?.uid) {
+      return { valid: false };
+    }
+    const salt = `${user.uid}:${cleanEmail}`;
+    const digest = await Crypto.digestStringAsync(
+      Crypto.CryptoDigestAlgorithm.SHA256,
+      `${salt}:${password}`
+    );
+    if (digest !== parsed.hash) return { valid: false };
+    return { valid: true, user };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export async function loadStoredUser(): Promise<any | null> {
   try {
     let userStr: string | null = null;
     if (Platform.OS !== 'web' && await SecureStore.isAvailableAsync()) {

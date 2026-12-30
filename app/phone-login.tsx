@@ -8,7 +8,13 @@ import { Ionicons } from '@expo/vector-icons';
 import { signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db } from '../firebaseConfig';
-import { saveAuthSession, registerPushToken } from '../services/inventoryService';
+import {
+  saveAuthSession,
+  loadStoredUser,
+  saveOfflineCredentialVerifier,
+  verifyOfflineCredentials,
+  registerPushToken,
+} from '../services/inventoryService';
 
 const VALID_ROLES = ['Owner', 'Admin', 'Manager', 'Supervisor', 'Staff'] as const;
 
@@ -33,23 +39,27 @@ export default function LoginScreen() {
     setLoading(true);
     try {
       const cleanEmail = email.trim().toLowerCase();
-      // FIX 4: 15s timeout - Login never spins forever
+      // 5s max network timeout so offline/slow network never spins forever
       const cred = await Promise.race([
         signInWithEmailAndPassword(auth, cleanEmail, password),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Login timed out after 15s. Check internet and try again.')), 15000)),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('AUTH_TIMEOUT_5S')), 5000)),
       ]);
       const uid = cred.user.uid;
 
-      // Profile is REQUIRED. No fallback to Owner, no invented org_id.
+      // Profile is REQUIRED. Fall back to cached profile for same uid if network times out.
       let profile: any = null;
       try {
         const snap = await Promise.race([
           getDoc(doc(db, 'users', uid)),
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Profile load timed out.')), 15000)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('PROFILE_TIMEOUT_5S')), 5000)),
         ]);
         if (snap.exists()) profile = snap.data();
       } catch (e) {
-        console.warn('Could not fetch user profile:', e);
+        console.warn('Could not fetch user profile online, checking local cache:', e);
+        const cached = await loadStoredUser().catch(() => null);
+        if (cached && cached.uid === uid) {
+          profile = cached;
+        }
       }
 
       if (!profile) {
@@ -96,18 +106,35 @@ export default function LoginScreen() {
 
       const idToken = await cred.user.getIdToken();
       await saveAuthSession(idToken, userData);
+      await saveOfflineCredentialVerifier(cleanEmail, password, userData);
       registerPushToken(org_id).catch(() => {});
       // _layout.tsx onAuthStateChanged will redirect to dashboard
     } catch (e: any) {
+      const cleanEmail = email.trim().toLowerCase();
+      const isNetOrTimeout =
+        e?.code === 'auth/network-request-failed' ||
+        String(e?.message || '').includes('AUTH_TIMEOUT_5S') ||
+        String(e?.message || '').toLowerCase().includes('network');
+      if (isNetOrTimeout) {
+        const offline = await verifyOfflineCredentials(cleanEmail, password);
+        if (offline.valid && offline.user) {
+          await saveAuthSession('offline-session', offline.user);
+          Alert.alert('Offline Mode', 'Signed in using your saved offline credentials. Changes will sync when internet returns.');
+          router.replace('/dashboard');
+          return;
+        }
+      }
       let msg = e.message || 'Login failed.';
-      if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
+      if (msg === 'AUTH_TIMEOUT_5S') {
+        msg = 'Connection timed out after 5s. Connect to internet or log in with previously saved offline credentials.';
+      } else if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
         msg = 'Email or password is incorrect. Please try again.';
       } else if (e.code === 'auth/invalid-email') {
         msg = 'Enter a valid email address.';
       } else if (e.code === 'auth/too-many-requests') {
         msg = 'Too many failed attempts. Please wait a few minutes and try again.';
       } else if (e.code === 'auth/network-request-failed') {
-        msg = 'No internet. Check connection and try again.';
+        msg = 'No internet and no matching offline credentials found for this account.';
       }
       Alert.alert('Login Failed', msg);
     } finally {

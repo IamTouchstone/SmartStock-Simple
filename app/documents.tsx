@@ -537,9 +537,12 @@ export default function DocumentsScreen() {
                     </View>
                   </View>
                   <Text style={styles.customerText}>{inv.customerName}</Text>
-                  <View style={[styles.rowBetween, { marginTop: 6 }]}>
-                    <Text style={styles.metaText}>Date: {inv.invoiceDate}{inv.dueDate ? ` • Due: ${inv.dueDate}` : ''}</Text>
-                    <Text style={styles.amountText}>{fmt(inv.total)}</Text>
+                  <View style={[styles.rowBetween, { marginTop: 6, alignItems: 'flex-start', gap: 10 }]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.metaText}>Date: {inv.invoiceDate}</Text>
+                      {inv.dueDate ? <Text style={styles.metaText}>Due: {inv.dueDate}</Text> : null}
+                    </View>
+                    <Text style={[styles.amountText, { flexShrink: 0 }]}>{fmt(inv.total)}</Text>
                   </View>
                   {inv.outstandingBalance > 0 && inv.status !== 'Draft' ? (
                     <Text style={styles.balanceText}>Outstanding: {fmt(inv.outstandingBalance)}</Text>
@@ -562,9 +565,12 @@ export default function DocumentsScreen() {
                   </View>
                 </View>
                 <Text style={styles.customerText}>{r.payerName}</Text>
-                <View style={[styles.rowBetween, { marginTop: 6 }]}>
-                  <Text style={styles.metaText}>{r.paymentMethod} • {r.paymentDate}{r.invoiceNumber ? ` • ${r.invoiceNumber}` : ''}</Text>
-                  <Text style={styles.amountText}>{fmt(r.amountReceived)}</Text>
+                <View style={[styles.rowBetween, { marginTop: 6, alignItems: 'flex-start', gap: 10 }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.metaText}>{r.paymentMethod} • {r.paymentDate}</Text>
+                    {r.invoiceNumber ? <Text style={styles.metaText}>Invoice: {r.invoiceNumber}</Text> : null}
+                  </View>
+                  <Text style={[styles.amountText, { flexShrink: 0 }]}>{fmt(r.amountReceived)}</Text>
                 </View>
                 {r.remainingBalance > 0 ? (
                   <Text style={styles.balanceText}>Remaining Balance: {fmt(r.remainingBalance)}</Text>
@@ -712,7 +718,7 @@ export default function DocumentsScreen() {
       {/* Inventory Picker Modal */}
       <Modal visible={showInvPicker} transparent animationType="slide" onRequestClose={() => setShowInvPicker(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 16) + 10 }]}>
             <View style={styles.rowBetween}>
               <Text style={styles.modalTitle}>Select Stock Item</Text>
               <TouchableOpacity onPress={() => setShowInvPicker(false)}>
@@ -755,7 +761,7 @@ export default function DocumentsScreen() {
       {/* Invoice Detail Modal */}
       <Modal visible={!!selectedInvoice} transparent animationType="slide" onRequestClose={() => setSelectedInvoice(null)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 16) + 14 }]}>
             <View style={styles.rowBetween}>
               <Text style={styles.modalTitle}>{selectedInvoice?.invoiceNumber}</Text>
               <TouchableOpacity onPress={() => setSelectedInvoice(null)}>
@@ -763,7 +769,7 @@ export default function DocumentsScreen() {
               </TouchableOpacity>
             </View>
             {selectedInvoice ? (
-              <ScrollView style={{ maxHeight: 480 }}>
+              <ScrollView style={{ maxHeight: 500 }} contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
                 <Text style={styles.customerText}>{selectedInvoice.customerName}</Text>
                 <Text style={styles.metaText}>Status: {selectedInvoice.status} • Date: {selectedInvoice.invoiceDate}</Text>
                 <Text style={styles.metaText}>Total: {fmt(selectedInvoice.total)} • Paid: {fmt(selectedInvoice.amountPaid)} • Balance: {fmt(selectedInvoice.outstandingBalance)}</Text>
@@ -830,7 +836,7 @@ export default function DocumentsScreen() {
       {/* Correction Modal */}
       <Modal visible={showCorrection} transparent animationType="fade" onRequestClose={() => setShowCorrection(false)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 16) + 10 }]}>
             <Text style={styles.modalTitle}>Record Formal Correction</Text>
             <Text style={styles.metaText}>Original issuance is preserved in the audit log.</Text>
             <Text style={styles.label}>REASON *</Text>
@@ -934,7 +940,7 @@ export default function DocumentsScreen() {
       {/* Receipt Detail Modal */}
       <Modal visible={!!selectedReceipt} transparent animationType="slide" onRequestClose={() => setSelectedReceipt(null)}>
         <View style={styles.modalOverlay}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 16) + 14 }]}>
             <View style={styles.rowBetween}>
               <Text style={styles.modalTitle}>{selectedReceipt?.receiptNumber}</Text>
               <TouchableOpacity onPress={() => setSelectedReceipt(null)}>
@@ -942,7 +948,7 @@ export default function DocumentsScreen() {
               </TouchableOpacity>
             </View>
             {selectedReceipt ? (
-              <View>
+              <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
                 <Text style={styles.customerText}>{selectedReceipt.payerName}</Text>
                 <Text style={styles.metaText}>Amount Received: {fmt(selectedReceipt.amountReceived)} • Method: {selectedReceipt.paymentMethod}</Text>
                 <Text style={styles.metaText}>Remaining Balance: {fmt(selectedReceipt.remainingBalance)}</Text>
@@ -974,7 +980,7 @@ export default function DocumentsScreen() {
                     </TouchableOpacity>
                   ) : null}
                 </View>
-              </View>
+              </ScrollView>
             ) : null}
           </View>
         </View>

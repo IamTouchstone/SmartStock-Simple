@@ -223,7 +223,7 @@ export default function ProfileScreen() {
               await replayOnboardingTour();
             }}
           >
-            <Text style={styles.actionLabel}>Replay Tour</Text>
+            <Text style={styles.actionLabel}>User Guide</Text>
             <Text style={styles.actionArrow}>›</Text>
           </TouchableOpacity>
         </View>
