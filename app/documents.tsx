@@ -29,6 +29,7 @@ import {
   syncPendingInvoiceDrafts,
   calculateInvoiceTotals,
   validateAttachmentSelection,
+  hasRealUploadedAttachment,
   InvoiceRecord,
   PaymentReceiptRecord,
   InvoiceLineItem,
@@ -567,7 +568,7 @@ export default function DocumentsScreen() {
                 <Text style={styles.customerText}>{r.payerName}</Text>
                 <View style={[styles.rowBetween, { marginTop: 6, alignItems: 'flex-start', gap: 10 }]}>
                   <View style={{ flex: 1 }}>
-                    <Text style={styles.metaText}>{r.paymentMethod} • {r.paymentDate}</Text>
+                    <Text style={styles.metaText}>{r.paymentMethod} | {r.paymentDate}</Text>
                     {r.invoiceNumber ? <Text style={styles.metaText}>Invoice: {r.invoiceNumber}</Text> : null}
                   </View>
                   <Text style={[styles.amountText, { flexShrink: 0 }]}>{fmt(r.amountReceived)}</Text>
@@ -750,7 +751,7 @@ export default function DocumentsScreen() {
                   }}
                 >
                   <Text style={styles.lineDesc}>{item.name}</Text>
-                  <Text style={styles.lineMeta}>{item.sku} • {fmt(Number(item.price) || 0)}</Text>
+                  <Text style={styles.lineMeta}>{item.sku} | {fmt(Number(item.price) || 0)}</Text>
                 </TouchableOpacity>
               )}
             />
@@ -771,8 +772,8 @@ export default function DocumentsScreen() {
             {selectedInvoice ? (
               <ScrollView style={{ maxHeight: 500 }} contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
                 <Text style={styles.customerText}>{selectedInvoice.customerName}</Text>
-                <Text style={styles.metaText}>Status: {selectedInvoice.status} • Date: {selectedInvoice.invoiceDate}</Text>
-                <Text style={styles.metaText}>Total: {fmt(selectedInvoice.total)} • Paid: {fmt(selectedInvoice.amountPaid)} • Balance: {fmt(selectedInvoice.outstandingBalance)}</Text>
+                <Text style={styles.metaText}>Status: {selectedInvoice.status} | Date: {selectedInvoice.invoiceDate}</Text>
+                <Text style={styles.metaText}>Total: {fmt(selectedInvoice.total)} | Paid: {fmt(selectedInvoice.amountPaid)} | Balance: {fmt(selectedInvoice.outstandingBalance)}</Text>
 
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
                   {selectedInvoice.status === 'Draft' ? (
@@ -803,8 +804,11 @@ export default function DocumentsScreen() {
                   <TouchableOpacity onPress={() => handlePrint(selectedInvoice, 'invoice')} style={styles.actionChip}>
                     <Text style={styles.actionChipText}>Print</Text>
                   </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleExport(selectedInvoice, 'invoice', 'pdf', 'share')} style={styles.actionChip}>
+                    <Text style={styles.actionChipText}>View PDF</Text>
+                  </TouchableOpacity>
                   <TouchableOpacity onPress={() => handleExport(selectedInvoice, 'invoice', 'pdf', 'save')} style={styles.actionChip}>
-                    <Text style={styles.actionChipText}>PDF</Text>
+                    <Text style={styles.actionChipText}>Save PDF</Text>
                   </TouchableOpacity>
                   <TouchableOpacity onPress={() => handleExport(selectedInvoice, 'invoice', 'docx', 'share')} style={styles.actionChip}>
                     <Text style={styles.actionChipText}>DOCX</Text>
@@ -818,7 +822,7 @@ export default function DocumentsScreen() {
                   >
                     <Text style={[styles.actionChipText, { color: '#0B3B2E' }]}>Share File</Text>
                   </TouchableOpacity>
-                  {selectedInvoice.attachmentUrl ? (
+                  {hasRealUploadedAttachment(selectedInvoice as any) ? (
                     <TouchableOpacity
                       onPress={async () => {
                         const signed = await getSignedDocumentUrl({
@@ -961,14 +965,17 @@ export default function DocumentsScreen() {
             {selectedReceipt ? (
               <ScrollView style={{ maxHeight: 460 }} contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 12) + 8 }}>
                 <Text style={styles.customerText}>{selectedReceipt.payerName}</Text>
-                <Text style={styles.metaText}>Amount Received: {fmt(selectedReceipt.amountReceived)} • Method: {selectedReceipt.paymentMethod}</Text>
+                <Text style={styles.metaText}>Amount Received: {fmt(selectedReceipt.amountReceived)} | Method: {selectedReceipt.paymentMethod}</Text>
                 <Text style={styles.metaText}>Remaining Balance: {fmt(selectedReceipt.remainingBalance)}</Text>
                 <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 14 }}>
                   <TouchableOpacity onPress={() => handlePrint(selectedReceipt, 'receipt')} style={styles.actionChip}>
                     <Text style={styles.actionChipText}>Print</Text>
                   </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleExport(selectedReceipt, 'receipt', 'pdf', 'share')} style={styles.actionChip}>
+                    <Text style={styles.actionChipText}>View PDF</Text>
+                  </TouchableOpacity>
                   <TouchableOpacity onPress={() => handleExport(selectedReceipt, 'receipt', 'pdf', 'save')} style={styles.actionChip}>
-                    <Text style={styles.actionChipText}>PDF</Text>
+                    <Text style={styles.actionChipText}>Save PDF</Text>
                   </TouchableOpacity>
                   <TouchableOpacity onPress={() => handleExport(selectedReceipt, 'receipt', 'docx', 'share')} style={styles.actionChip}>
                     <Text style={styles.actionChipText}>DOCX</Text>
@@ -982,7 +989,7 @@ export default function DocumentsScreen() {
                   >
                     <Text style={[styles.actionChipText, { color: '#0B3B2E' }]}>Share File</Text>
                   </TouchableOpacity>
-                  {selectedReceipt.attachmentUrl ? (
+                  {hasRealUploadedAttachment(selectedReceipt as any) ? (
                     <TouchableOpacity
                       onPress={async () => {
                         const signed = await getSignedDocumentUrl({

@@ -17,6 +17,23 @@ export interface PendingAttachmentFile {
   size: number;
 }
 
+export function hasRealUploadedAttachment(doc?: {
+  attachmentUrl?: string | null;
+  attachmentPublicId?: string | null;
+  attachmentResourceType?: string | null;
+  attachmentDeliveryType?: string | null;
+} | null): boolean {
+  if (!doc || !doc.attachmentUrl || !String(doc.attachmentUrl).trim().startsWith('https://')) {
+    return false;
+  }
+  if (doc.attachmentPublicId || doc.attachmentResourceType || doc.attachmentDeliveryType) {
+    return true;
+  }
+  // Legacy image/upload PDF URLs remain tappable so the user sees the friendly re-upload message
+  const lower = String(doc.attachmentUrl).toLowerCase();
+  return lower.includes('/image/upload/') && lower.endsWith('.pdf');
+}
+
 export function validateAttachmentSelection(file: { name?: string; type?: string; size?: number }): string | null {
   const mime = String(file?.type || '').trim().toLowerCase();
   if (!ALLOWED_ATTACHMENT_TYPES.includes(mime as any)) {

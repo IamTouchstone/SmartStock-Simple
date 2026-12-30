@@ -367,7 +367,7 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
                   >
                     <Text style={styles.resultName}>{u.name}</Text>
                     <Text style={styles.resultMeta}>
-                      {u.org_name || u.org_id} • {u.email || u.phone}
+                      {u.org_name || u.org_id} | {u.email || u.phone}
                     </Text>
                   </TouchableOpacity>
                 )) : null}

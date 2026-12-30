@@ -230,3 +230,19 @@ test('fileShares validates PDF/DOCX/XLSX metadata and ShareDocumentModal dedupe 
   const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'backend', 'server.js'), 'utf8');
   assert.ok(srvSrc.includes('dedupeTokens'), 'backend /api/share/recipients/search must dedupe users');
 });
+
+test('Invoice/Receipt sheet UX: View PDF action, attachment visibility metadata, and clean separators (no bullet/mojibake glyphs)', () => {
+  const docSvcSrc = fs.readFileSync(path.join(__dirname, '..', 'services', 'documentService.ts'), 'utf8');
+  assert.ok(docSvcSrc.includes('export function hasRealUploadedAttachment'), 'hasRealUploadedAttachment helper must exist');
+
+  const docsSrc = fs.readFileSync(path.join(__dirname, '..', 'app', 'documents.tsx'), 'utf8');
+  assert.ok(docsSrc.includes('View PDF'), 'Invoice/Receipt detail sheet must include View PDF action');
+  assert.ok(docsSrc.includes('hasRealUploadedAttachment('), 'View Attachment must be gated by hasRealUploadedAttachment');
+  assert.ok(!docsSrc.includes('•'), 'documents.tsx must not contain bullet glyph separators');
+
+  for (const rel of ['app/documents.tsx', 'components/ShareDocumentModal.tsx', 'app/shared-files.tsx']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+    assert.ok(!src.includes('•'), `${rel} must not contain bullet glyph separators`);
+    assert.ok(!/[â€ðŸÃ\uFFFD]/.test(src.replace(/[^\x00-\x7F]/g, (c) => (c === '₦' || c === '✓' ? '' : c))), `${rel} must not contain mojibake/replacement glyphs`);
+  }
+});

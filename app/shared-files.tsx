@@ -182,8 +182,8 @@ export default function SharedFilesScreen() {
         </View>
 
         <Text style={styles.subText}>
-          {item.doc_type} • {formatBytes(item.file_size)} • {formatDate(item.created_at)}
-          {item.amount ? ` • ${item.currency_symbol || '₦'}${Number(item.amount).toLocaleString('en-GB')}` : ''}
+          {item.doc_type} | {formatBytes(item.file_size)} | {formatDate(item.created_at)}
+          {item.amount ? ` | ${item.currency_symbol || '₦'}${Number(item.amount).toLocaleString('en-GB')}` : ''}
         </Text>
         {item.note ? <Text style={styles.noteText}>"{item.note}"</Text> : null}
 
@@ -216,7 +216,7 @@ export default function SharedFilesScreen() {
         ) : (
           <View style={styles.actionsRow}>
             <Text style={styles.statsText}>
-              Views: {item.view_count || 0} • Expires: {formatDate(item.expires_at)}
+              Views: {item.view_count || 0} | Expires: {formatDate(item.expires_at)}
             </Text>
             {!isRevoked ? (
               <TouchableOpacity
