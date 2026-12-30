@@ -11,6 +11,8 @@ const { validateCloudinaryMediaUrl } = require('./uploads');
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10MB
 const ALLOWED_ATTACHMENT_TYPES = new Set([
   'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'image/jpeg',
   'image/jpg',
   'image/png',
@@ -44,6 +46,9 @@ function validateAttachmentFields(body) {
   }
   const name = String(b.attachmentName || 'attachment').trim().slice(0, 180);
   const publicId = b.attachmentPublicId ? String(b.attachmentPublicId).trim().slice(0, 200) : null;
+  const resourceType = b.attachmentResourceType ? String(b.attachmentResourceType).trim().slice(0, 20) : null;
+  const deliveryType = b.attachmentDeliveryType ? String(b.attachmentDeliveryType).trim().slice(0, 30) : null;
+  const format = b.attachmentFormat ? String(b.attachmentFormat).trim().slice(0, 20) : null;
   return {
     ok: true,
     present: true,
@@ -53,6 +58,9 @@ function validateAttachmentFields(body) {
       attachmentType: type === 'image/jpg' ? 'image/jpeg' : type,
       attachmentSize: size,
       ...(publicId ? { attachmentPublicId: publicId } : {}),
+      ...(resourceType ? { attachmentResourceType: resourceType } : {}),
+      ...(deliveryType ? { attachmentDeliveryType: deliveryType } : {}),
+      ...(format ? { attachmentFormat: format } : {}),
     },
   };
 }

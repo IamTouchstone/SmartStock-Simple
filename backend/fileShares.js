@@ -1,16 +1,28 @@
 const crypto = require('crypto');
+const {
+  getCloudinaryCloudName,
+  parseCloudinaryUrlInfo,
+  buildCloudinarySignedDownloadUrl,
+  resolveCloudinaryResourceType,
+} = require('./uploads');
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'image/jpeg',
   'image/png',
+  'image/webp',
 ]);
 const EXT_TO_MIME = {
   '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.png': 'image/png',
+  '.webp': 'image/webp',
 };
 
 function isRemoteUrl(value) {
@@ -40,7 +52,7 @@ function validateFileInput({ file_name, file_type, file_size, file_base64, file_
   const cleanName = sanitizeFileName(file_name);
   const mime = normalizeMimeType(file_type, cleanName);
   if (!mime || !ALLOWED_MIME_TYPES.has(mime)) {
-    return { ok: false, error: 'INVALID_FILE_TYPE: Only PDF, JPG, and PNG files are allowed.' };
+    return { ok: false, error: 'INVALID_FILE_TYPE: Only PDF, DOCX, XLSX, JPG, PNG, and WEBP files are allowed.' };
   }
 
   // CLOUDINARY FIX: frontend already uploaded to Cloudinary.
@@ -235,9 +247,30 @@ function createFileShareService(deps) {
     } catch {}
   }
 
-  async function createSignedReadUrl(storagePath, expiresMinutes = 15) {
-    // CLOUDINARY FIX: remote URL is already public - return it directly, no signing.
+  async function createSignedReadUrl(shareOrPath, expiresMinutes = 15) {
+    const shareObj = typeof shareOrPath === 'object' && shareOrPath !== null ? shareOrPath : null;
+    const storagePath = shareObj ? (shareObj.storage_path || shareObj.file_url || '') : String(shareOrPath || '');
     if (isRemoteUrl(storagePath)) {
+      const apiKey = String(process.env.CLOUDINARY_API_KEY || '').trim();
+      const apiSecret = String(process.env.CLOUDINARY_API_SECRET || '').trim();
+      const parsed = parseCloudinaryUrlInfo(storagePath);
+      const publicId = shareObj?.public_id || parsed?.publicId || '';
+      const resourceType = shareObj?.resource_type || parsed?.resourceType || 'raw';
+      const deliveryType = shareObj?.delivery_type || parsed?.deliveryType || 'authenticated';
+      const format = shareObj?.format || parsed?.format || '';
+      if (apiKey && apiSecret && publicId) {
+        const signed = buildCloudinarySignedDownloadUrl({
+          cloudName: parsed?.cloudName || getCloudinaryCloudName(),
+          apiKey,
+          apiSecret,
+          publicId,
+          resourceType,
+          deliveryType,
+          format,
+          expiresInSeconds: Math.max(60, Number(expiresMinutes || 15) * 60),
+        });
+        if (signed) return signed;
+      }
       return String(storagePath).trim();
     }
     const bucket = getBucket();
@@ -522,6 +555,13 @@ function createFileShareService(deps) {
     const sender_org_name = String(user?.profile?.org_name || org_id).trim();
     const shareUrl = buildPublicShareUrl(shareToken);
 
+    const inferredMeta = resolveCloudinaryResourceType({
+      uploadType: 'document',
+      fileName: fileCheck.file_name,
+      mimeType: fileCheck.file_type,
+    });
+    const parsedRemote = isRemoteUrl(uploadRes.storage_path) ? parseCloudinaryUrlInfo(uploadRes.storage_path) : null;
+
     const shareDoc = {
       id: shareId,
       org_id,
@@ -534,8 +574,14 @@ function createFileShareService(deps) {
       recipient_email: recipient_email || null,
       recipient_org_id: recipient_org_id || null,
       file_name: fileCheck.file_name,
+      original_filename: String(body.original_filename || fileCheck.file_name).slice(0, 180),
       file_type: fileCheck.file_type,
       file_size: fileCheck.file_size,
+      bytes: Number(body.bytes) || fileCheck.file_size,
+      resource_type: String(body.resource_type || parsedRemote?.resourceType || inferredMeta.resourceType),
+      delivery_type: String(body.delivery_type || parsedRemote?.deliveryType || 'upload'),
+      public_id: body.public_id ? String(body.public_id).trim().slice(0, 240) : (parsedRemote?.publicId || null),
+      format: String(body.format || parsedRemote?.format || inferredMeta.format || ''),
       doc_type: String(body.doc_type || (body.invoice_id ? 'Invoice' : body.order_id ? 'LPO' : 'Document')).trim(),
       storage_path: uploadRes.storage_path,
       file_url: uploadRes.storage_path,
@@ -799,7 +845,7 @@ function createFileShareService(deps) {
       return { status: 410, body: { ok: false, error: 'SHARE_EXPIRED', message: 'Link expired - ask sender to resend.' } };
     }
 
-    const downloadUrl = await createSignedReadUrl(share.storage_path || share.file_url, 15);
+    const downloadUrl = await createSignedReadUrl(share, 15);
     const now = new Date().toISOString();
     const nextStatus = share.status === 'New' ? 'Viewed' : share.status;
 
@@ -959,7 +1005,7 @@ function createFileShareService(deps) {
         err.statusCode = 410;
         throw err;
       }
-      signedUrl = await createSignedReadUrl(share.storage_path || share.file_url, 15);
+      signedUrl = await createSignedReadUrl(share, 15);
     }
 
     return { ok: true, id: docSnap.id, status: nextStatus, ...(signedUrl ? { signedUrl } : {}) };

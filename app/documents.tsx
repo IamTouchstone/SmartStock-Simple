@@ -18,7 +18,7 @@ import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
-import { getAuthSession, getInventory, getCompanySettings, formatShareFileSize } from '../services/inventoryService';
+import { getAuthSession, getInventory, getCompanySettings, formatShareFileSize, getSignedDocumentUrl } from '../services/inventoryService';
 import {
   listInvoices,
   listPaymentReceipts,
@@ -820,7 +820,18 @@ export default function DocumentsScreen() {
                   </TouchableOpacity>
                   {selectedInvoice.attachmentUrl ? (
                     <TouchableOpacity
-                      onPress={() => Linking.openURL(selectedInvoice.attachmentUrl!).catch(() => Alert.alert('Error', 'Could not open attachment URL.'))}
+                      onPress={async () => {
+                        const signed = await getSignedDocumentUrl({
+                          invoiceId: selectedInvoice.id,
+                          url: selectedInvoice.attachmentUrl || undefined,
+                          publicId: (selectedInvoice as any).attachmentPublicId || undefined,
+                        });
+                        if (!signed.success || !signed.signedUrl) {
+                          Alert.alert('Attachment Unavailable', signed.error || 'This older attachment cannot be opened. Please re-share or re-upload the document.');
+                          return;
+                        }
+                        Linking.openURL(signed.signedUrl).catch(() => Alert.alert('Error', 'Could not open attachment URL.'));
+                      }}
                       style={[styles.actionChip, { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#F59E0B' }]}
                     >
                       <Text style={[styles.actionChipText, { color: '#F59E0B' }]}>View Attachment</Text>
@@ -973,7 +984,18 @@ export default function DocumentsScreen() {
                   </TouchableOpacity>
                   {selectedReceipt.attachmentUrl ? (
                     <TouchableOpacity
-                      onPress={() => Linking.openURL(selectedReceipt.attachmentUrl!).catch(() => Alert.alert('Error', 'Could not open attachment URL.'))}
+                      onPress={async () => {
+                        const signed = await getSignedDocumentUrl({
+                          receiptId: selectedReceipt.id,
+                          url: selectedReceipt.attachmentUrl || undefined,
+                          publicId: (selectedReceipt as any).attachmentPublicId || undefined,
+                        });
+                        if (!signed.success || !signed.signedUrl) {
+                          Alert.alert('Attachment Unavailable', signed.error || 'This older attachment cannot be opened. Please re-share or re-upload the document.');
+                          return;
+                        }
+                        Linking.openURL(signed.signedUrl).catch(() => Alert.alert('Error', 'Could not open attachment URL.'));
+                      }}
                       style={[styles.actionChip, { backgroundColor: '#1E3A30', borderWidth: 1, borderColor: '#F59E0B' }]}
                     >
                       <Text style={[styles.actionChipText, { color: '#F59E0B' }]}>View Attachment</Text>

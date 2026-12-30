@@ -23,6 +23,26 @@ import {
   FileShareRecipient,
 } from '../services/inventoryService';
 
+export function dedupeShareRecipients(list: FileShareRecipient[]): FileShareRecipient[] {
+  const out: FileShareRecipient[] = [];
+  const seen = new Set<string>();
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item) continue;
+    const uid = String(item.uid || '').trim();
+    const email = String(item.email || '').trim().toLowerCase();
+    const phone = String(item.phone || '').replace(/[^\d+]/g, '').trim();
+    const keys = [
+      uid ? `uid:${uid}` : '',
+      email ? `email:${email}` : '',
+      phone ? `phone:${phone}` : '',
+    ].filter(Boolean);
+    if (keys.some((k) => seen.has(k))) continue;
+    keys.forEach((k) => seen.add(k));
+    out.push(item);
+  }
+  return out;
+}
+
 export interface ShareDocumentModalProps {
   visible: boolean;
   onClose: () => void;
@@ -107,7 +127,8 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
     }
     setSearching(true);
     try {
-      const list = await searchShareRecipients(orgId, searchQuery);
+      const rawList = await searchShareRecipients(orgId, searchQuery);
+      const list = dedupeShareRecipients(rawList);
       setResults(list);
       if (list.length === 1) {
         setSelectedUser(list[0]);
@@ -125,14 +146,28 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
   const handlePickDocument = async () => {
     try {
       const res = await DocumentPicker.getDocumentAsync({
-        type: ['application/pdf', 'image/*'],
+        type: [
+          'application/pdf',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'image/*',
+        ],
         copyToCacheDirectory: true,
         multiple: false,
       });
       if (res.canceled || !res.assets?.length) return;
       const asset = res.assets[0];
       const cleanName = cleanShareFileName(asset.name || 'document');
-      const mime = asset.mimeType || (cleanName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+      const lowerName = cleanName.toLowerCase();
+      const mime = asset.mimeType || (
+        lowerName.endsWith('.pdf')
+          ? 'application/pdf'
+          : lowerName.endsWith('.docx')
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : lowerName.endsWith('.xlsx')
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : 'image/jpeg'
+      );
 
       let detectedSize = Number(asset.size) || 0;
       try {
@@ -392,7 +427,7 @@ export default function ShareDocumentModal(props: ShareDocumentModalProps) {
               </View>
             )}
 
-            <Text style={styles.label}>FILE (PDF, JPG, PNG — MAX 10MB)</Text>
+            <Text style={styles.label}>FILE (PDF, DOCX, XLSX, JPG, PNG - MAX 10MB)</Text>
             {onGeneratePdfUri ? (
               <TouchableOpacity
                 onPress={() => {

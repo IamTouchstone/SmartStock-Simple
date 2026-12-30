@@ -50,6 +50,7 @@ app.use('/api/activity', createActivityRouter({
   handleRouteError,
 }));
 app.use('/api/uploads', createUploadsRouter({
+  getDb: () => db,
   verifyUser,
   handleRouteError,
 }));
@@ -2324,10 +2325,11 @@ app.post('/api/share/recipients/search', async (req, res) => {
     const qPhone = normalizeE164Phone(q);
     const snap = await db.collection('users').get();
     const matches = [];
+    const seenKeys = new Set();
     snap.forEach((d) => {
       const u = d.data() || {};
-      const uid = u.uid || d.id;
-      const email = String(u.email || '').toLowerCase();
+      const uid = String(u.uid || d.id || '').trim();
+      const email = String(u.email || '').trim().toLowerCase();
       const orgId = String(u.org_id || '').toLowerCase();
       const orgName = String(u.org_name || '').toLowerCase();
       const name = String(u.fullName || u.name || '').toLowerCase();
@@ -2341,6 +2343,13 @@ app.post('/api/share/recipients/search', async (req, res) => {
         rawPhone.toLowerCase().includes(q) ||
         (qPhone && uPhone === qPhone);
       if (hit) {
+        const dedupeTokens = [
+          uid ? `uid:${uid}` : '',
+          email ? `email:${email}` : '',
+          uPhone ? `phone:${uPhone}` : '',
+        ].filter(Boolean);
+        if (dedupeTokens.some((k) => seenKeys.has(k))) return;
+        dedupeTokens.forEach((k) => seenKeys.add(k));
         matches.push({
           uid,
           name: u.fullName || u.name || email || 'SmartStock User',

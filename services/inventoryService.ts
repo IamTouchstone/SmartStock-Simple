@@ -1430,21 +1430,65 @@ async function blobToDataUri(blob: Blob): Promise<string> {
   });
 }
 
+export function getCloudinaryUploadMeta(
+  fileName?: string,
+  mimeType?: string,
+  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product'
+): { resourceType: 'raw' | 'image'; format?: string } {
+  if (uploadType !== 'document') {
+    return { resourceType: 'image' };
+  }
+  const clean = String(fileName || '').trim().toLowerCase().split(/[?#]/)[0];
+  const ext = clean.includes('.') ? clean.slice(clean.lastIndexOf('.') + 1) : '';
+  const mime = String(mimeType || '').trim().toLowerCase();
+  if (
+    ext === 'pdf' ||
+    ext === 'docx' ||
+    ext === 'xlsx' ||
+    mime === 'application/pdf' ||
+    mime.includes('wordprocessingml') ||
+    mime.includes('spreadsheetml')
+  ) {
+    const fmt = ext === 'pdf' || ext === 'docx' || ext === 'xlsx'
+      ? ext
+      : mime === 'application/pdf'
+      ? 'pdf'
+      : mime.includes('wordprocessingml')
+      ? 'docx'
+      : 'xlsx';
+    return { resourceType: 'raw', format: fmt };
+  }
+  return { resourceType: 'image', format: ext || undefined };
+}
+
 async function uploadBlobWithMetaToCloudinary(
   blob: Blob,
   folder: string,
   publicId: string,
-  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product'
-): Promise<{ secureUrl: string; publicId: string }> {
+  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product',
+  fileName?: string,
+  mimeType?: string
+): Promise<{
+  secureUrl: string;
+  publicId: string;
+  resourceType: 'raw' | 'image';
+  deliveryType: string;
+  format?: string;
+  bytes: number;
+  originalFilename?: string;
+}> {
   const dataUri = await blobToDataUri(blob);
+  const localMeta = getCloudinaryUploadMeta(fileName || publicId, mimeType || blob.type, uploadType);
 
   let cloudName = CLOUDINARY_CLOUD_NAME;
+  let resourceType: 'raw' | 'image' = localMeta.resourceType;
+  let deliveryType = 'upload';
+  let uploadEndpoint = `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
   let uploadBody: Record<string, any> = {
     file: dataUri,
     upload_preset: CLOUDINARY_PRESET,
     folder,
     public_id: publicId,
-    resource_type: 'auto',
   };
 
   try {
@@ -1456,11 +1500,19 @@ async function uploadBlobWithMetaToCloudinary(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ uploadType }),
+        body: JSON.stringify({
+          uploadType,
+          fileName: fileName || publicId,
+          mimeType: mimeType || blob.type,
+          fileSize: blob.size,
+        }),
       });
       const signData = await signRes.json().catch(() => ({}));
       if (signRes.ok && signData?.signed && signData?.signature && signData?.apiKey) {
         cloudName = signData.cloudName || CLOUDINARY_CLOUD_NAME;
+        resourceType = signData.resourceType === 'raw' ? 'raw' : 'image';
+        deliveryType = String(signData.deliveryType || 'upload');
+        uploadEndpoint = signData.uploadEndpoint || `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
         uploadBody = {
           file: dataUri,
           api_key: signData.apiKey,
@@ -1468,31 +1520,48 @@ async function uploadBlobWithMetaToCloudinary(
           signature: signData.signature,
           folder: signData.folder,
           public_id: signData.publicId,
-          allowed_formats: Array.isArray(signData.allowedFormats) ? signData.allowedFormats.join(',') : undefined,
+          ...(deliveryType !== 'upload' ? { type: deliveryType } : {}),
+          ...(resourceType === 'image' && Array.isArray(signData.allowedFormats)
+            ? { allowed_formats: signData.allowedFormats.join(',') }
+            : {}),
         };
       } else if (signRes.ok && signData?.folder) {
         cloudName = signData.cloudName || CLOUDINARY_CLOUD_NAME;
+        resourceType = signData.resourceType === 'raw' ? 'raw' : resourceType;
+        deliveryType = String(signData.deliveryType || 'upload');
+        uploadEndpoint = signData.uploadEndpoint || `https://api.cloudinary.com/v1_1/${cloudName}/${resourceType}/upload`;
         uploadBody.folder = signData.folder;
         uploadBody.public_id = signData.publicId || publicId;
         if (signData.uploadPreset) uploadBody.upload_preset = signData.uploadPreset;
+      } else if (!signRes.ok && signData?.error) {
+        throw new Error(signData.error);
       }
     }
-  } catch {
+  } catch (err: any) {
+    if (err?.message && (err.message.includes('Unsupported') || err.message.includes('File size'))) {
+      throw err;
+    }
     // Fallback to default unsigned preset if sign endpoint is unreachable
   }
 
-  const up = await fetch(`https://api.cloudinary.com/v1_1/${cloudName}/auto/upload`, {
+  const up = await fetch(uploadEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(uploadBody),
   });
   const upData = await up.json().catch(() => ({}));
   if (!up.ok || !upData?.secure_url) {
-    throw new Error(upData?.error?.message || 'Upload failed. Check preset smartstock_share is Unsigned.');
+    console.warn('[Cloudinary upload error]', up.status, upData?.error?.message || 'unknown');
+    throw new Error('Could not upload document. Please check your connection and try again.');
   }
   return {
     secureUrl: String(upData.secure_url),
     publicId: String(upData.public_id || uploadBody.public_id || publicId),
+    resourceType,
+    deliveryType,
+    format: upData.format ? String(upData.format) : localMeta.format,
+    bytes: Number(upData.bytes) || blob.size,
+    originalFilename: fileName || upData.original_filename || undefined,
   };
 }
 
@@ -1500,9 +1569,11 @@ async function uploadBlobToCloudinary(
   blob: Blob,
   folder: string,
   publicId: string,
-  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product'
+  uploadType: 'product' | 'store' | 'listing' | 'document' = 'product',
+  fileName?: string,
+  mimeType?: string
 ): Promise<string> {
-  const res = await uploadBlobWithMetaToCloudinary(blob, folder, publicId, uploadType);
+  const res = await uploadBlobWithMetaToCloudinary(blob, folder, publicId, uploadType, fileName, mimeType);
   return res.secureUrl;
 }
 
@@ -1511,7 +1582,16 @@ export async function uploadAttachmentFileToCloudinary(
   fileUri: string,
   fileName: string,
   mimeType: string
-): Promise<{ attachmentUrl: string; attachmentPublicId?: string; attachmentName: string; attachmentType: string; attachmentSize: number }> {
+): Promise<{
+  attachmentUrl: string;
+  attachmentPublicId?: string;
+  attachmentResourceType?: string;
+  attachmentDeliveryType?: string;
+  attachmentFormat?: string;
+  attachmentName: string;
+  attachmentType: string;
+  attachmentSize: number;
+}> {
   const cleanName = cleanShareFileName(fileName || 'attachment');
   const response = await fetch(fileUri);
   const blob = await response.blob();
@@ -1526,15 +1606,52 @@ export async function uploadAttachmentFileToCloudinary(
     blob,
     `smartstock/documents/${orgId}`,
     `doc_${Date.now()}_${cleanName.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
-    'document'
+    'document',
+    cleanName,
+    mimeType
   );
   return {
     attachmentUrl: uploaded.secureUrl,
     attachmentPublicId: uploaded.publicId,
+    attachmentResourceType: uploaded.resourceType,
+    attachmentDeliveryType: uploaded.deliveryType,
+    attachmentFormat: uploaded.format,
     attachmentName: cleanName,
     attachmentType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
     attachmentSize: size,
   };
+}
+
+export async function getSignedDocumentUrl(params: {
+  shareId?: string;
+  invoiceId?: string;
+  receiptId?: string;
+  url?: string;
+  publicId?: string;
+}): Promise<{ success: boolean; signedUrl?: string; isLegacyBlocked?: boolean; error?: string }> {
+  try {
+    const { token } = await getAuthSession();
+    if (!token) return { success: false, error: 'Please log in again.' };
+    const res = await withTimeout(fetch(`${BACKEND_URL}/api/uploads/signed-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(params),
+    }), 'POST /api/uploads/signed-url');
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.signedUrl) {
+      return { success: true, signedUrl: data.signedUrl };
+    }
+    const isLegacyBlocked = res.status === 410 || data?.code === 'LEGACY_ATTACHMENT_UNAVAILABLE';
+    return {
+      success: false,
+      isLegacyBlocked,
+      error: isLegacyBlocked
+        ? 'This older attachment cannot be opened. Please re-share or re-upload the document.'
+        : (data?.error || 'Could not open document.'),
+    };
+  } catch (e: any) {
+    return { success: false, error: e?.message || 'Could not open document.' };
+  }
 }
 
 export async function sendFileShare(input: SendFileShareInput): Promise<{
@@ -1572,18 +1689,23 @@ export async function sendFileShare(input: SendFileShareInput): Promise<{
 
     // 1. Upload to Cloudinary - NO Firebase Storage, NO billing, NO FormData.
     // Uses JSON + base64 data URI, so Hermes FormData crash cannot happen.
-    let fileUrl = '';
+    let uploadMeta: Awaited<ReturnType<typeof uploadBlobWithMetaToCloudinary>>;
     try {
-      fileUrl = await uploadBlobToCloudinary(
+      uploadMeta = await uploadBlobWithMetaToCloudinary(
         blobToUpload,
-        'smartstock_shares/' + input.org_id,
-        clientId + '_' + cleanName.replace(/[^a-zA-Z0-9._-]/g, '_')
+        'smartstock/documents/' + input.org_id,
+        clientId + '_' + cleanName.replace(/[^a-zA-Z0-9._-]/g, '_'),
+        'document',
+        cleanName,
+        finalMime
       );
     } catch (upErr: any) {
-      return { success: false, error: 'Cloudinary upload failed: ' + (upErr?.message || 'Upload failed') };
+      console.warn('[Share upload failed]', upErr?.message);
+      return { success: false, error: 'Could not upload document. Please check your connection and try again.' };
     }
+    const fileUrl = uploadMeta.secureUrl;
 
-    // 2. Send JSON ONLY to backend. storage_path = Cloudinary URL.
+    // 2. Send JSON ONLY to backend. storage_path = Cloudinary URL + document metadata.
     const { token } = await getAuthSession();
     const executeRequest = async (authToken: string | null) => {
       const res = await withTimeout(fetch(BACKEND_URL + '/api/share/send', {
@@ -1600,8 +1722,14 @@ export async function sendFileShare(input: SendFileShareInput): Promise<{
           storage_path: fileUrl,
           file_url: fileUrl,
           file_name: cleanName,
+          original_filename: uploadMeta.originalFilename || cleanName,
           file_type: finalMime,
           file_size: finalSize,
+          bytes: uploadMeta.bytes || finalSize,
+          resource_type: uploadMeta.resourceType,
+          delivery_type: uploadMeta.deliveryType,
+          public_id: uploadMeta.publicId,
+          format: uploadMeta.format,
           doc_type: input.doc_type,
           invoice_id: input.invoice_id,
           order_id: input.order_id,
