@@ -336,28 +336,42 @@ export function MarketplaceStorePanel({ embedded = false }: { embedded?: boolean
       Alert.alert('Validation Error', 'Enter the account holder name.');
       return;
     }
-    setSavingPayment(true);
-    try {
-      const res = await saveSellerPaymentSetup({
-        bankCode: selectedBank?.code || '',
-        bankName,
-        accountNumber: cleanAcct,
-        accountName: cleanAcctName,
-        providerType,
-        mode: selectedBank?.code && isPaystackCurrencySupported(settlementCurrency) ? 'paystack' : 'direct',
-        settlementCurrency,
-      });
-      if (!res.success || !res.store) {
-        Alert.alert('Payment Setup Failed', res.error || 'Could not save payment setup.');
-        return;
+    const performSave = async () => {
+      setSavingPayment(true);
+      try {
+        const res = await saveSellerPaymentSetup({
+          bankCode: selectedBank?.code || '',
+          bankName,
+          accountNumber: cleanAcct,
+          accountName: cleanAcctName,
+          providerType,
+          mode: selectedBank?.code && isPaystackCurrencySupported(settlementCurrency) ? 'paystack' : 'direct',
+          settlementCurrency,
+        });
+        if (!res.success || !res.store) {
+          Alert.alert('Payment Setup Failed', res.error || 'Could not save payment setup.');
+          return;
+        }
+        setStore(res.store);
+        setAccountNumberInput('');
+        setShowPaymentForm(false);
+        Alert.alert('Payment Setup Saved', `${res.store.bankName} • ****${res.store.accountLast4} (${res.store.settlementCurrency || settlementCurrency})`);
+      } finally {
+        setSavingPayment(false);
       }
-      setStore(res.store);
-      setAccountNumberInput('');
-      setShowPaymentForm(false);
-      Alert.alert('Payment Setup Saved', `${res.store.bankName} • ****${res.store.accountLast4} (${res.store.settlementCurrency || settlementCurrency})`);
-    } finally {
-      setSavingPayment(false);
+    };
+    if (store?.paymentSetupComplete) {
+      Alert.alert(
+        'Confirm Payout Account Change',
+        `Replace existing payout account (${store.bankName} • ****${store.accountLast4}) with ${bankName} • ****${cleanAcct.slice(-4)}?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Confirm Change', onPress: performSave },
+        ]
+      );
+      return;
     }
+    await performSave();
   };
 
   const handleDeletePaymentSetup = () => {

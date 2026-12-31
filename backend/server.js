@@ -12,7 +12,32 @@ const { createUploadsRouter } = require('./uploads');
 const { getPaystackMode, normalizeCurrencyCode } = require('./currency');
 
 const app = express();
-app.use(cors());
+const ALLOWED_CORS_ORIGINS = new Set(
+  [
+    'https://smartstock-simple-backend.vercel.app',
+    'https://web.lwappstore.com',
+    ...String(process.env.CORS_ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ]
+);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin) return cb(null, true); // Native mobile / server-to-server
+    if (ALLOWED_CORS_ORIGINS.has(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+      return cb(null, true);
+    }
+    return cb(null, false);
+  },
+}));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-XSS-Protection', '0');
+  next();
+});
 app.use(express.json({
   limit: '20mb',
   verify: (req, _res, buf) => {
@@ -190,7 +215,7 @@ function handleRouteError(res, e, fallbackCode = 'REQUEST_FAILED') {
     return res.status(401).json({ ok: false, success: false, code: errCode, error: errCode, message: msg === 'NO_TOKEN' ? 'Session missing. Please log in again.' : 'Session expired. Please log in again.' });
   }
   if (msg === 'APPROVAL_NAME_REQUIRED') return res.status(400).json({ ok: false, success: false, code: 'APPROVAL_NAME_REQUIRED', error: 'APPROVAL_NAME_REQUIRED', message: 'Approval name is required.' });
-  if (['NO_PROFILE', 'NO_ORG', 'WRONG_ORG', 'WRONG_BRANCH', 'NOT_YOUR_PO', 'NOT_YOUR_RECEIPT', 'NOT_INTENDED_BUYER', 'SUPPLIER_CANNOT_RECEIVE_OWN_SUPPLY'].includes(msg)) {
+  if (['NO_PROFILE', 'NO_ORG', 'WRONG_ORG', 'WRONG_BRANCH', 'NOT_YOUR_PO', 'NOT_YOUR_RECEIPT', 'NOT_INTENDED_BUYER', 'SUPPLIER_CANNOT_RECEIVE_OWN_SUPPLY', 'OWNER_ONLY_ACTION', 'OWNER_OR_ADMIN_REQUIRED', 'ADMIN_REQUIRED'].includes(msg)) {
     return res.status(403).json({ ok: false, success: false, code: msg, error: msg, message: msg });
   }
   if (['PRODUCT_NOT_FOUND', 'SUPPLY_NOT_FOUND', 'RECEIPT_NOT_FOUND', 'PO_NOT_FOUND'].includes(msg)) {
@@ -495,6 +520,10 @@ app.post('/api/company/settings', async (req, res) => {
   try {
     if (!db) return res.status(500).json({ ok: false, error: 'SERVER_NOT_CONFIGURED' });
     const user = await verifyUser(req);
+    const roleLower = String(user?.role || '').trim().toLowerCase();
+    if (roleLower !== 'owner' && roleLower !== 'admin') {
+      return res.status(403).json({ ok: false, success: false, code: 'OWNER_OR_ADMIN_REQUIRED', error: 'OWNER_OR_ADMIN_REQUIRED', message: 'Only Owner or Admin can update company settings.' });
+    }
     const body = req.body || {};
     const org_id = assertOrgMatch(user, body.org_id);
     const now = new Date().toISOString();

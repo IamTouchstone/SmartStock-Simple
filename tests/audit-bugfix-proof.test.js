@@ -195,7 +195,7 @@ test('Audit Proof 2: Store save validation returns exact field error, accepts 08
   assert.equal(saveOk.data.store.whatsapp, '+2348068850871');
   assert.equal(saveOk.data.store.id, 'ORG-ALPHA');
 
-  // Staff in same ORG-ALPHA sees and edits the same org store (not a 2nd store)
+  // Staff in same ORG-ALPHA can view store, but cannot overwrite store settings (Owner/Admin only)
   const staffFetch = await callServer(app, 'POST', '/api/marketplace/store/me', {}, 'tok-staff-a');
   assert.equal(staffFetch.status, 200);
   assert.equal(staffFetch.data.store.id, 'ORG-ALPHA');
@@ -208,7 +208,18 @@ test('Audit Proof 2: Store save validation returns exact field error, accepts 08
     whatsapp: '08068850871',
     deliveryOption: 'Both',
   }, 'tok-staff-a');
-  assert.equal(staffEdit.status, 200);
+  assert.equal(staffEdit.status, 403);
+  assert.equal(staffEdit.data.code, 'OWNER_OR_ADMIN_REQUIRED');
+
+  const ownerEdit = await callServer(app, 'POST', '/api/marketplace/store/save', {
+    name: 'Test Store Updated',
+    category: 'Other',
+    city: 'Lagos',
+    area: 'Ikeja',
+    whatsapp: '08068850871',
+    deliveryOption: 'Both',
+  }, 'tok-owner-a');
+  assert.equal(ownerEdit.status, 200);
   assert.equal(store.stores.size, 1);
 });
 

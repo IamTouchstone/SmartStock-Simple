@@ -344,6 +344,19 @@ function canAccessStoreOrListing(user, doc) {
   return String(doc.ownerId || '') === String(user?.uid || '');
 }
 
+function isStoreOwner(user, store) {
+  if (!user || !store) return false;
+  if (store.ownerId && String(store.ownerId) === String(user.uid)) return true;
+  if (!canAccessStoreOrListing(user, store)) return false;
+  return String(user.role || '').trim().toLowerCase() === 'owner';
+}
+
+function isStoreOwnerOrAdmin(user, store) {
+  if (isStoreOwner(user, store)) return true;
+  if (!canAccessStoreOrListing(user, store)) return false;
+  return String(user.role || '').trim().toLowerCase() === 'admin';
+}
+
 function createMarketplaceRouter({
   getDb,
   verifyUser,
@@ -356,6 +369,9 @@ function createMarketplaceRouter({
   const normalizePhone = typeof normalizeE164Phone === 'function' ? normalizeE164Phone : defaultNormalizePhone;
   const doFetch = (...args) => (typeof paystackFetchImpl === 'function' ? paystackFetchImpl(...args) : fetch(...args));
   const checkOrderRateLimit = createRateLimiter(15, 60 * 1000);
+  const checkPaymentSetupRateLimit = createRateLimiter(10, 60 * 1000);
+  const checkProofRateLimit = createRateLimiter(15, 60 * 1000);
+  const checkReportRateLimit = createRateLimiter(10, 60 * 1000);
 
   async function callPaystack(method, path, body) {
     const secret = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
@@ -726,8 +742,20 @@ function createMarketplaceRouter({
       const store = await db.runTransaction(async (t) => {
         const snap = await t.get(storeRef);
         const existing = snap.exists ? (snap.data() || {}) : {};
-        if (snap.exists && !canAccessStoreOrListing(user, existing)) {
-          throw new Error('WRONG_ORG');
+        if (snap.exists && !isStoreOwnerOrAdmin(user, existing)) {
+          const err = new Error('Only the store Owner or Admin can edit store settings.');
+          err.statusCode = 403;
+          err.code = 'OWNER_OR_ADMIN_REQUIRED';
+          throw err;
+        }
+        if (!snap.exists) {
+          const rLower = String(user.role || '').trim().toLowerCase();
+          if (rLower && rLower !== 'owner' && rLower !== 'admin') {
+            const err = new Error('Only the business Owner or Admin can create a store.');
+            err.statusCode = 403;
+            err.code = 'OWNER_OR_ADMIN_REQUIRED';
+            throw err;
+          }
         }
         const rawPaymentMethods = Array.isArray(b.paymentMethods)
           ? b.paymentMethods.map((x) => String(x || '').trim()).filter((x) => ALLOWED_SELLER_PAYMENT_METHODS.has(x))
@@ -824,6 +852,9 @@ function createMarketplaceRouter({
       const db = getDb();
       if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
       const user = await verifyUser(req);
+      if (!checkPaymentSetupRateLimit(`uid:${user.uid}`)) {
+        return sendErr(res, 429, 'RATE_LIMITED', 'Too many payment setup attempts. Please wait a minute and try again.');
+      }
       const b = req.body || {};
 
       const storeKey = getStoreKeyForUser(user);
@@ -835,6 +866,9 @@ function createMarketplaceRouter({
       const store = { id: storeSnap.id, ...storeSnap.data() };
       if (!canAccessStoreOrListing(user, store)) {
         return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+      }
+      if (!isStoreOwner(user, store)) {
+        return sendErr(res, 403, 'OWNER_ONLY_ACTION', 'Only the store Owner can configure or change payout details.');
       }
 
       const settlementCurrency = normalizeCurrencyCode(b.settlementCurrency || b.currency || store.currency || 'NGN');
@@ -937,6 +971,14 @@ function createMarketplaceRouter({
         updatedAt: now,
       };
       await storeRef.set(paymentPatch, { merge: true });
+      await writeAuditLog(db, {
+        actorUid: user.uid,
+        orderId: store.id,
+        action: 'payment_setup_updated',
+        oldStatus: store.accountLast4 || 'none',
+        newStatus: accountNumber.slice(-4),
+        note: `${bankName} (${payoutMode})`,
+      });
 
       await recordActivity(db, user, {
         orgId: store.org_id || store.id,
@@ -974,6 +1016,9 @@ function createMarketplaceRouter({
       if (!storeSnap.exists) return sendErr(res, 404, 'NO_STORE', 'Store not found.');
       const store = { id: storeSnap.id, ...storeSnap.data() };
       if (!canAccessStoreOrListing(user, store)) return sendErr(res, 403, 'WRONG_ORG', 'Access denied.');
+      if (!isStoreOwner(user, store)) {
+        return sendErr(res, 403, 'OWNER_ONLY_ACTION', 'Only the store Owner can remove payout details.');
+      }
 
       const now = new Date().toISOString();
       const clearPatch = {
@@ -1617,17 +1662,6 @@ function createMarketplaceRouter({
           (sellerOrg && buyerOrg && buyerOrg === sellerOrg)
         )
       );
-
-      // Temporary debug logging on checkout (no tokens/secrets)
-      console.log('[Marketplace Checkout Debug]', JSON.stringify({
-        buyer_user_id: buyerUid,
-        buyer_email: authEmail,
-        store_id: store.id,
-        store_owner_user_id: sellerUid,
-        store_business_id: sellerOrg,
-        business_owner_user_id: businessOwnerUserId || sellerUid,
-        is_team_member: isTeamMember,
-      }));
 
       if (isOwner) {
         return sendErr(res, 403, 'SELF_PURCHASE_NOT_ALLOWED', 'You cannot purchase from your own store.');
@@ -2319,6 +2353,9 @@ function createMarketplaceRouter({
       const db = getDb();
       if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
       const user = await verifyUser(req);
+      if (!checkProofRateLimit(`uid:${user.uid}`)) {
+        return sendErr(res, 429, 'RATE_LIMITED', 'Too many payment confirmation attempts. Please wait a minute.');
+      }
       const b = req.body || {};
       const orderId = String(b.orderId || '').trim();
       if (!orderId) return sendErr(res, 400, 'VALIDATION_ORDER_ID_REQUIRED', 'orderId is required.');
@@ -2722,6 +2759,9 @@ function createMarketplaceRouter({
       const db = getDb();
       if (!db) return sendErr(res, 500, 'SERVER_NOT_CONFIGURED', 'Database not configured.');
       const user = await verifyUser(req);
+      if (!checkReportRateLimit(`uid:${user.uid}`)) {
+        return sendErr(res, 429, 'RATE_LIMITED', 'Too many report submissions. Please wait a minute.');
+      }
       const b = req.body || {};
       const storeId = String(b.storeId || '').trim();
       const listingId = String(b.listingId || '').trim();

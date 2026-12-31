@@ -351,3 +351,61 @@ test('SmartStock 1.2.1 UI & Offline Login Contracts: Safe-Area Sheets, 24-Step T
   const srvApp = require('../backend/server');
   assert.equal(typeof srvApp, 'function');
 });
+
+test('Security Audit Hardening: Owner-only payment setup/delete, Staff blocked from company/store settings, Firestore anti-escalation & security headers', async () => {
+  const db = createMockDb();
+  const users = {
+    'tok-owner': { uid: 'owner-1', org_id: 'ORG-SEC', email: 'owner@sec.com', role: 'Owner', profile: { fullName: 'Owner Sec' } },
+    'tok-staff': { uid: 'staff-1', org_id: 'ORG-SEC', email: 'staff@sec.com', role: 'Staff', profile: { fullName: 'Staff Sec' } },
+  };
+  const app = createTestApp(db, users);
+
+  // Staff cannot create store
+  const staffStore = await callApi(app, '/api/marketplace/store/save', {
+    name: 'Sec Shop',
+    category: 'Supermarket',
+    city: 'Lagos',
+    area: 'Ikeja',
+    whatsapp: '08068850871',
+    deliveryOption: 'Pickup only',
+  }, 'tok-staff');
+  assert.equal(staffStore.status, 403);
+  assert.equal(staffStore.data.code, 'OWNER_OR_ADMIN_REQUIRED');
+
+  // Owner creates store
+  const ownerStore = await callApi(app, '/api/marketplace/store/save', {
+    name: 'Sec Shop',
+    category: 'Supermarket',
+    city: 'Lagos',
+    area: 'Ikeja',
+    whatsapp: '08068850871',
+    deliveryOption: 'Pickup only',
+  }, 'tok-owner');
+  assert.equal(ownerStore.status, 200);
+
+  // Staff cannot modify or delete payment setup
+  const staffPay = await callApi(app, '/api/marketplace/store/payment-setup', {
+    bankName: 'OPay',
+    accountNumber: '8012345678',
+    accountName: 'Staff Hijack',
+    mode: 'direct',
+  }, 'tok-staff');
+  assert.equal(staffPay.status, 403);
+  assert.equal(staffPay.data.code, 'OWNER_ONLY_ACTION');
+
+  const staffDel = await callApi(app, '/api/marketplace/store/payment-delete', {}, 'tok-staff');
+  assert.equal(staffDel.status, 403);
+  assert.equal(staffDel.data.code, 'OWNER_ONLY_ACTION');
+
+  // Firestore rules & server security headers check
+  const rulesSrc = fs.readFileSync(path.join(__dirname, '..', 'firestore.rules'), 'utf8');
+  assert.ok(rulesSrc.includes("request.resource.data.role == 'Owner'"), 'firestore.rules must lock self-create role to Owner');
+  assert.ok(rulesSrc.includes('isOwnerOrAdmin()'), 'firestore.rules must enforce Owner/Admin on company_settings');
+
+  const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'backend', 'server.js'), 'utf8');
+  assert.ok(serverSrc.includes('X-Content-Type-Options'), 'server.js must set security headers');
+  assert.ok(serverSrc.includes('OWNER_OR_ADMIN_REQUIRED'), 'server.js /api/company/settings must block Staff');
+
+  const mktSrc = fs.readFileSync(path.join(__dirname, '..', 'backend', 'marketplace.js'), 'utf8');
+  assert.ok(!mktSrc.includes('[Marketplace Checkout Debug]'), 'Temporary checkout debug log must be removed');
+});

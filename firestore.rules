@@ -47,11 +47,16 @@ service cloud.firestore {
           request.auth.uid == userId
           && request.resource.data.org_id is string
           && request.resource.data.org_id.size() > 0
+          && request.resource.data.role == 'Owner'
+          && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false)
+          && (!('admin' in request.resource.data) || request.resource.data.admin == false)
         )
         || (
           isOwnerOrAdmin()
           && isSameOrg(request.resource.data.org_id)
           && request.resource.data.role == 'Staff'
+          && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == false)
+          && (!('admin' in request.resource.data) || request.resource.data.admin == false)
         )
       );
 
@@ -60,22 +65,27 @@ service cloud.firestore {
           request.auth.uid == userId
           && (!('org_id' in resource.data) || request.resource.data.org_id == resource.data.org_id)
           && (!('role' in resource.data) || request.resource.data.role == resource.data.role)
+          && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == resource.data.isAdmin)
+          && (!('admin' in request.resource.data) || request.resource.data.admin == resource.data.admin)
         )
         || (
           isOwnerOrAdmin()
           && resource != null
           && isSameOrg(resource.data.org_id)
           && request.resource.data.org_id == resource.data.org_id
+          && (!('isAdmin' in request.resource.data) || request.resource.data.isAdmin == resource.data.isAdmin)
+          && (!('admin' in request.resource.data) || request.resource.data.admin == resource.data.admin)
         )
       );
 
       allow delete: if false;
     }
 
-    // Organization company settings & scanned contacts
+    // Organization company settings & scanned contacts (Owner/Admin write only)
     match /company_settings/{orgId} {
       allow read: if isSameOrg(orgId);
       allow create, update: if isSameOrg(orgId)
+        && isOwnerOrAdmin()
         && (!('org_id' in request.resource.data) || request.resource.data.org_id == orgId);
       allow delete: if false;
     }
